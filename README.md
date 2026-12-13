@@ -4,6 +4,8 @@
 
 A Pi extension that gives you one endless chat per profile, remembered through a summary tree instead of compaction. It implements [Victor Taelin's OptChat recipe](https://gist.github.com/VictorTaelin/91837951a5ce5b38f341ec1ba1df6449).
 
+> 🖥️ **Prefer a desktop app?** [OptChat for macOS and Linux](https://github.com/jonaslsaa/optchat-app) uses the same profiles and memory as your terminal.
+
 - **Memory**: every message is kept, and each turn starts from a fresh context holding a bounded view of everything so far.
 - **Profiles**: separate memories and instructions, such as `work` and `personal`.
 - **Subagents**: delegate tasks to background agents, watch them live, and send them guidance.

@@ -19,7 +19,7 @@ export interface RunInfo {
   state: RunState; report?: string;
   connected?: boolean;
   /** A connected window whose agent runs in its own Pi process (an RPC host's second session on a busy profile): `pid` is that
-   * process, `session` its Pi session file, read when the window ends. The record is all this process has of it. `after`: a window
+   * process, `session` its live Pi session file, copied when the window ends. The record is all this process has of it. `after`: a window
    * that went on after /complete shares that session with the conversations before it, so only its messages from then on are its. */
   window?: { pid: number; session?: string; after?: number };
   /** `unread`: reports its subagents sent while it was paused, which it never read; its handoff includes them. */

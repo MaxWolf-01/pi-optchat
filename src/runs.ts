@@ -1,6 +1,6 @@
 import { existsSync, readFileSync, readdirSync, rmSync } from 'node:fs';
 import { join } from 'node:path';
-import { SessionManager } from '@earendil-works/pi-coding-agent';
+import { parseSessionEntries, SessionManager } from '@earendil-works/pi-coding-agent';
 import type { AgentMessage } from '@earendil-works/pi-agent-core';
 import { atomicWrite } from './store.ts';
 import { record } from './core/cache.ts';
@@ -54,9 +54,11 @@ export function isRemoteWindow(value: unknown): value is RemoteWindow {
     && (value.receives === undefined || typeof value.receives === 'boolean')
     && (value.completing === undefined || typeof value.completing === 'boolean');
 }
-/** A finished run's saved messages: for a window, only its own conversation (see `RunInfo.window`). */
+/** Only the run's own conversation (see `RunInfo.window`). Once a window ends, only read the copy: Pi can reuse the live file. */
 export function runMessages(run: RunInfo): AgentMessage[] {
-  const messages = run.sessionFile ? sessionMessages(run.sessionFile) : [], after = run.window?.after;
+  const file = run.sessionFile ?? (runsElsewhere(run) ? run.window?.session : undefined);
+  if (!file || !existsSync(file)) return [];
+  const messages = sessionMessages(file), after = run.window?.after;
   return after === undefined ? messages : messages.filter(message => message.timestamp >= after);
 }
 /** What a window that ended with `/complete` sends the owner (or queues for the next one): its handoff text plus any unread guidance/reports. */
@@ -98,7 +100,8 @@ const windowOf = (details: unknown) => typeof details === 'object' && details !=
  * window ID whose subsequent delivered guidance is always kept.
  */
 export function sessionMessages(file: string): AgentMessage[] {
-  const entries = SessionManager.open(file).getEntries();
+  // A live agent may still be writing. SessionManager.open can initialize or migrate the file.
+  const entries = parseSessionEntries(readFileSync(file, 'utf8'));
   let handoffWindow: string | null | undefined;
   return entries.flatMap(entry => {
     if (entry.type === 'custom_message' && entry.customType === HANDOFF_TYPE) { handoffWindow = windowOf(entry.details) ?? null; return []; }

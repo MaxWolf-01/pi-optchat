@@ -1,6 +1,6 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdtempSync } from 'node:fs';
+import { mkdtempSync, readFileSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import type { AgentMessage } from '@earendil-works/pi-agent-core';
@@ -12,13 +12,13 @@ import { Memory } from '../src/memory.ts';
 import { PAGE } from '../src/core/memory.ts';
 import { memoryTools } from '../src/tools.ts';
 import { result } from '../src/core/tools.ts';
-import { sessionMessages } from '../src/runs.ts';
+import { runMessages, sessionMessages, type RunInfo } from '../src/runs.ts';
 import { COMPLETED_TYPE, HANDOFF_TYPE, MAIN_GUIDANCE, REPORT_TYPE, runTranscript, textContent } from '../src/transcript.ts';
 import { reportParts } from '../src/report-message.ts';
 import { removeDir } from './support.ts';
 
 const at = { timestamp: 0 };
-const assistant = (content: Extract<AgentMessage, { role: 'assistant' }>['content']): AgentMessage => ({ role: 'assistant', content, api: 'anthropic-messages', provider: 'p', model: 'm',
+const assistant = (content: AssistantMessage['content']): AssistantMessage => ({ role: 'assistant', content, api: 'anthropic-messages', provider: 'p', model: 'm',
   stopReason: 'toolUse', usage: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, totalTokens: 0, cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 } }, ...at });
 const chat: AgentMessage[] = [
   { role: 'user', content: '<chat>\n0+1|a long memory view\n</chat>\n\nYour task:\nRun the tests.', ...at },
@@ -160,6 +160,37 @@ test('live zoom retains compacted evidence, its page offsets and the unsaved tai
     assert.equal(runTranscript(children.transcript(id)!), finished);
     assert.deepEqual(warnings, []);
   } finally { clearTimeout(deadline); releaseFirst(); releaseLast(); await children.close(); await memory.close(); removeDir(dir); }
+});
+
+test('reading a live subagent leaves empty and partially written session files untouched', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'optchat-live-'));
+  try {
+    const file = join(dir, 'agent.jsonl');
+    writeFileSync(file, '');
+    assert.deepEqual(sessionMessages(file), []);
+    assert.equal(readFileSync(file).length, 0);
+
+    // Opening this older session for migration would rewrite the header and drop the unfinished line.
+    const header = { type: 'session', version: 2, id: 'agent', cwd: dir };
+    const partial = Buffer.from(`${JSON.stringify(header)}\n${JSON.stringify({ type: 'message', message: chat[0] })}\n{"type":"message",`);
+    writeFileSync(file, partial);
+    assert.deepEqual(sessionMessages(file), [chat[0]]);
+    assert.deepEqual(readFileSync(file), partial);
+  } finally { removeDir(dir); }
+});
+
+test('a completed window without a saved copy never reads the reused Pi session', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'optchat-reuse-'));
+  try {
+    const manager = SessionManager.create(dir, dir);
+    manager.appendMessage({ role: 'user', content: 'New topic', ...at });
+    manager.appendMessage(assistant([{ type: 'text', text: 'New answer' }]));
+    const session = manager.getSessionFile();
+    assert.ok(session && sessionMessages(session).length > 0);
+    const run: RunInfo = { id: 'win1', task: 'First topic', cwd: dir, model: 'fixture', thinking: 'off', parentSession: 'main', started: 0,
+      depth: 1, state: 'completed', guidance: [], connected: true, window: { pid: process.pid, session } };
+    assert.deepEqual(runMessages(run), []);
+  } finally { removeDir(dir); }
 });
 
 test('sessionMessages drops guidance drained into a /complete handoff turn by position and window ID, never an earlier delivered copy (#349)', () => {

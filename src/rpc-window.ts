@@ -150,13 +150,10 @@ export async function openRemoteWindow(pi: ExtensionAPI, ctx: ExtensionContext, 
     id, profile, session: ctx.sessionManager.getSessionId(),
     get completed() { return completed; },
     memory: (): Memory => memory,
-    /** A subagent's chat, for zoom: the owner's run record names its transcript. */
+    /** A subagent or window's chat, for zoom: the owner's run record names its transcript. */
     transcript(run: string): AgentMessage[] | undefined {
       if (!/^[\w-]+$/.test(run)) return undefined;
-      try {
-        const saved = readRun(dir, run);
-        return saved.sessionFile ? runMessages(saved) : undefined;
-      } catch { return undefined; }
+      try { return runMessages(readRun(dir, run)); } catch { return undefined; }
     },
     async beforeRun(event: BeforeAgentStartEvent) {
       const config = loadConfig(dir);

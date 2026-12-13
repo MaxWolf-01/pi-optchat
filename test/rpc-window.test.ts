@@ -413,6 +413,29 @@ test('a window\'s agent messages the main agent with tell_main, which only a win
   } finally { await window.close(); await owner.close(); }
 });
 
+test('main and another window can zoom a live window without reading its previous conversation', async () => {
+  const name = profile(), owner = await rpc(name), window = await rpc(name), peer = await rpc(name);
+  try {
+    await window.ask('First topic.');
+    const first = window.role();
+    assert.ok(first?.role === 'window');
+    await owner.ask('Drain start notice.');
+    const live = await owner.ask(`CALL zoom ${JSON.stringify({ id: first.id })}`);
+    assert.match(live ?? '', /user\|First topic\.\ntalk\|Reply: First topic\./);
+
+    await window.ask('/complete');
+    await window.ask('Current topic.');
+    const next = window.role();
+    assert.ok(next?.role === 'window' && next.id !== first.id);
+    const zoomed = await peer.ask(`CALL zoom ${JSON.stringify({ id: next.id })}`);
+    assert.match(zoomed ?? '', /user\|Current topic\.\ntalk\|Reply: Current topic\./);
+    assert.doesNotMatch(zoomed ?? '', /First topic/);
+    const saved = await peer.ask(`CALL zoom ${JSON.stringify({ id: first.id })}`);
+    assert.match(saved ?? '', /user\|First topic\./);
+    assert.doesNotMatch(saved ?? '', /Current topic/);
+  } finally { await peer.close(); await window.close(); await owner.close(); }
+});
+
 test('the main agent can message a connected remote window with tell, keeps it in handoff and zoom, and gets clear errors when disconnected, completing, or outdated', async () => {
   const name = profile(), owner = await rpc(name), window = await rpc(name);
   try {

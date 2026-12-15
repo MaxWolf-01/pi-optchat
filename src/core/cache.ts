@@ -1,4 +1,5 @@
 import { isView } from './memory.ts';
+import { viewEnd } from './messages.ts';
 import { AT_WORK } from './prompts.ts';
 
 export function record(value: unknown): value is Record<string, unknown> {
@@ -59,10 +60,8 @@ export function cachePayload(payload: unknown, { end: markEnd = true, system = f
     const at = message.content.findIndex((block: unknown) => record(block) && block.type === 'text' && typeof block.text === 'string' && isView(block.text));
     if (at < 0) continue;
     if (system) prompt = systemBlock(payload, system);
-    // Text after the view (a subagent's task, an app's afterView) may follow it in the same text. Lines never hold a newline, so the
-    // first one before </chat> ends the view; that text goes in its own block, so the view's marks fall on lines its siblings share and
-    // they can read one another's entry.
-    const text: string = message.content[at].text, close = text.indexOf('\n</chat>'), end = close < 0 ? text.length : close + '\n</chat>'.length;
+    // Text after the view (a subagent's task, an app's afterView) goes in its own block, so siblings share the view's marks.
+    const text: string = message.content[at].text, end = viewEnd(text) ?? text.length;
     const pieces = splitView(text.slice(0, end)), marked = new Set(MARKS.slice(0, LIMIT - Number(markEnd) - (prompt ? 1 : 0)).map(back => pieces.length - 2 - back));
     const blocks = pieces.map((text, j) => ({ type: 'text', text, ...(marked.has(j) ? { cache_control: { type: 'ephemeral' } } : {}) }));
     message.content.splice(at, 1, ...blocks, ...(end < text.length ? [{ type: 'text', text: text.slice(end) }] : []));

@@ -11,6 +11,7 @@ import { batchPeers, windowHandoff, CONNECTED, cutOffChildren, delegation, NO_DE
 import { memoryTools } from './tools.ts';
 import { searchTool } from './core/tools.ts';
 import { isView, VIEW } from './core/memory.ts';
+import { childView } from './child-view.ts';
 import { expandSkills } from './skills.ts';
 import { noteLimits, noteRefusal } from './limits.ts';
 import type { Memory } from './memory.ts';
@@ -56,6 +57,7 @@ const STOPPED: Record<StopCause, string> = {
 };
 const stoppedReport = (cause: StopCause, text = '') => `${STOPPED[cause]}${text ? `\n\nIts last message before the stop:\n${text}` : ''}`;
 interface Options { parentSession?: string; usage?: UsageLedger; createSession?: typeof createAgentSession;
+  now?: () => number;
   /** The profile's folder where the children's answers keep the subscription's limits (limits.ts): the headers of each, and the refusal one ends in. */
   limits?: string;
   /** Names of the built-in extensions the main session loaded (see `loadedBuiltins`). */
@@ -353,6 +355,7 @@ export class Children {
       extensionFactories: [...builtinExtensions(this.options.builtins?.() ?? []), pi => {
         const provider = this.registry.getRegisteredProviderConfig(o.model.provider);
         if (provider) pi.registerProvider(o.model.provider, provider);
+        if (!connected) childView(pi, o.sessionManager, () => this.memory.render(), this.options.now);
         // Same multi-skill and mid-message `/skill:` expansion as the main session (for steered/resumed messages and connected windows).
         // Skip `source: 'extension'` (requeued steers, interrupt continuations, child reports, handoffs), which are already prepared.
         // On the first prompt, expand skills only in this child's task, not the memory view or sibling labels.

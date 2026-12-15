@@ -1,5 +1,5 @@
 import type { ImageContent, Message, TextContent, UserMessage } from '@earendil-works/pi-ai';
-import { CAP, cap, type Kind, type Memory } from './memory.ts';
+import { CAP, cap, isView, type Kind, type Memory } from './memory.ts';
 import { isImage, refName } from './images.ts';
 
 /** A turn's messages as core reads them: pi-ai's, plus a host's own (Pi's custom messages), which pass through untouched. */
@@ -52,11 +52,25 @@ export function childInput({ view, previous = [], run = [], note, task }: { view
   };
   return `${[view, ...part('The exchange before this run', previous), ...part('This run so far', run), ...(note ? [note] : [])].join('\n\n')}${TASK_HEADER}${task}`;
 }
+const VIEW_CLOSE = '\n</chat>';
+/** View lines contain no newlines. The first closing line ends the view, even if the task quotes another. */
+export function viewEnd(text: string) {
+  const close = text.indexOf(VIEW_CLOSE);
+  return close < 0 ? undefined : close + VIEW_CLOSE.length;
+}
+/** Keep the original suffix (sibling notes, expanded skills, etc.) and give the cache marker a text block. */
+export function replaceView(message: UserMessage, view: string): UserMessage | undefined {
+  const [block, ...rest] = typeof message.content === 'string' ? [{ type: 'text' as const, text: message.content }] : message.content;
+  if (block?.type !== 'text' || !isView(block.text)) return;
+  const end = viewEnd(block.text);
+  if (end === undefined) return;
+  return { ...message, content: [{ ...block, text: view + block.text.slice(end) }, ...rest] };
+}
 /** Pi's subagent input has just a view and possibly a single-line note before the task.
  * Only the task expands skills; zoom keeps its heading but omits the view and note. */
 export function splitChildTask(text: string) {
-  const end = text.indexOf('\n</chat>');
-  if (end < 0) return;
+  const end = viewEnd(text);
+  if (end === undefined) return;
   const header = text.indexOf(TASK_HEADER, end);
   if (header < 0) return;
   const at = header + TASK_HEADER.length;

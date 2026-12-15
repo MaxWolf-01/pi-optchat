@@ -1,0 +1,34 @@
+export interface ChildReport { id: string; text: string }
+export type HoldReports = (batch: string, texts: string[]) => void;
+
+/** Each child has one slot in spawn order. A pause fills it with a note; the child reports independently afterwards. */
+export class ReportBatch {
+  private readonly key: string;
+  private readonly slots = new Map<string, ChildReport | undefined>();
+  private heldBy?: HoldReports;
+
+  constructor(ids: readonly string[]) {
+    if (!ids.length) throw new Error('A report batch cannot be empty.');
+    this.key = ids[0];
+    for (const id of ids) this.slots.set(id, undefined);
+  }
+
+  /** Only the last child gets the full batch. Until then, Main journals the reports collected so far. */
+  collect(report: ChildReport, hold?: HoldReports) {
+    if (!this.slots.has(report.id)) throw new Error(`${report.id} is not in this report batch.`);
+    if (this.slots.get(report.id) !== undefined) throw new Error(`${report.id} already reported.`);
+    this.slots.set(report.id, report);
+    const reports = [...this.slots.values()].filter(slot => slot !== undefined);
+    if (reports.length === this.slots.size) return reports;
+    if (hold) {
+      hold(this.key, reports.map(r => r.text));
+      this.heldBy = hold;
+    }
+  }
+
+  /** Clear only a hold we actually wrote, under its original key. */
+  delivered() {
+    this.heldBy?.(this.key, []);
+    this.heldBy = undefined;
+  }
+}

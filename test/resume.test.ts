@@ -33,7 +33,7 @@ async function until(condition: () => boolean) {
 async function setup(prefix: string) {
   const dir = mkdtempSync(join(tmpdir(), prefix));
   const releases = new Map<string, () => void>();
-  const hooks: { beforeSession?: () => Promise<void>; opened?: (session: AgentSession) => void } = {};
+  const hooks: { hold?: (key: string, texts: string[]) => void; beforeSession?: () => Promise<void>; opened?: (session: AgentSession) => void } = {};
   const runtime = await ModelRuntime.create({ authPath: join(dir, 'auth.json'), modelsPath: null, modelsStorePath: join(dir, 'models-cache.json'), refreshOnCreate: false });
   runtime.registerProvider('optchat-test', {
     baseUrl: 'https://invalid.local', apiKey: 'synthetic', api: 'openai-completions',
@@ -71,7 +71,7 @@ async function setup(prefix: string) {
       const created = await createAgentSession({ ...options, modelRuntime: runtime });
       hooks.opened?.(created.session);
       return created;
-    } });
+    }, hold: hooks.hold });
   const cleanup = async (...all: Children[]) => {
     for (const release of releases.values()) release();
     for (const children of all) await children.close();
@@ -402,7 +402,9 @@ test('two resumes of the cut-off subagents at once (a start and a host, two page
 });
 
 test('with grouped reports, the main agent is told that resumed subagents now report on their own', async () => {
-  const { dir, releases, reports, make, cleanup } = await setup('optchat-resume-restart-group-');
+  const { dir, releases, reports, hooks, make, cleanup } = await setup('optchat-resume-restart-group-');
+  const journal = new Map<string, string[]>();
+  hooks.hold = (key, texts) => { journal.set(key, texts.map(withoutFullChat)); };
   const grouped = () => ({ ...nested(), groupReports: true });
   const first = make('first-session', grouped);
   let later: Children | undefined;
@@ -411,6 +413,7 @@ test('with grouped reports, the main agent is told that resumed subagents now re
     await until(() => releases.has('hold on') && first.history.records.get(done)?.state === 'completed');
     await first.close();
     assert.deepEqual(reports, [], 'the finished report was held for its sibling');
+    assert.deepEqual(journal.get(held), [`[${done}] done first report`], 'the unfinished batch is left in the journal for recovery');
 
     later = make('second-session', grouped);
     await later.resumeCutOff();

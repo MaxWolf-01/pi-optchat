@@ -23,10 +23,21 @@ export function atomicWrite(file: string, text: string | Uint8Array) {
   // One read-write handle: Windows refuses fsync on a read-only one, and it cannot open a directory at all, so there the file flush is the whole guarantee.
   const fd = openSync(temporary, 'w+', 0o600);
   try { writeFileSync(fd, text); fsyncSync(fd); } finally { closeSync(fd); }
-  renameSync(temporary, file);
+  replace(temporary, file);
   if (process.platform === 'win32') return;
   const parent = openSync(resolve(file, '..'), 'r');
   try { fsyncSync(parent); } finally { closeSync(parent); }
+}
+/** Windows refuses to replace a file while another process briefly has it open (a virus scan of a file just written, the app reading
+ * it) with EPERM, EACCES or EBUSY. That passes within milliseconds, so the rename is retried for about a second, as graceful-fs does. */
+function replace(from: string, to: string) {
+  for (let wait = 10; ; wait *= 2) {
+    try { return renameSync(from, to); } catch (error) {
+      const code = (error as NodeJS.ErrnoException).code;
+      if (process.platform !== 'win32' || wait > 640 || !(code === 'EPERM' || code === 'EACCES' || code === 'EBUSY')) throw error;
+      Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, wait);
+    }
+  }
 }
 const otherWriter = (file: string) => new Error(`Another process wrote ${file}. Close every other Pi on this profile and restart Pi; nothing was written.`);
 /** With `size`, refuses to append unless the file still has that size. A last line left without its newline is ended first. A write

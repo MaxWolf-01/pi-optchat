@@ -29,7 +29,8 @@ test('usage keeps roles/sessions separate, includes caches, and survives replay 
     assert.equal(total.total.cacheRead, 300);
     assert.equal(total.groups.length, 3);
     assert.ok(Math.abs(total.total.cost.total - 0.183) < 1e-9);
-    assert.equal(ledger.select('Last hour', '', now + 1000).length, 3);
+    // compression() stamps the clock when it runs, which a slow runner puts seconds after `now`.
+    assert.equal(ledger.select('Last hour', '', Date.now() + 1000).length, 3);
     assert.equal(ledger.select('All time', '', now + 1000).length, 4);
     assert.equal(ledger.select('This session', 'unrelated-session').length, 0);
     ledger = new UsageLedger(dir);

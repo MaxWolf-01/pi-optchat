@@ -7,6 +7,7 @@ import { createAssistantMessageEventStream, getCurrentSystemPrompt, type Assista
 import { createAgentSession, CustomMessageComponent, DefaultResourceLoader, initTheme, ModelRuntime, SessionManager, SettingsManager,
   UserMessageComponent, type ExtensionAPI, type MessageRenderer } from '@earendil-works/pi-coding-agent';
 import optchat from '../src/index.ts';
+import { readMemory } from '../src/memory.ts';
 import { createProfile, loadConfig, profilePath, saveConfig } from '../src/profiles.ts';
 import { registerReportRenderer, reportParts } from '../src/report-message.ts';
 import { REPORT_TYPE, textContent, withoutFullChat } from '../src/transcript.ts';
@@ -45,7 +46,7 @@ test('subagent messages render as a dark labelled box, never in the user-message
   for (const bg of userBg) assert.ok(!reportBg.has(bg), 'the report must not use the user-message background');
 });
 
-test('a report reaches an idle or busy main agent as a user message to the model, as work in memory, with the same system prompt', async () => {
+test('a report reaches an idle or busy main agent as a user message to the model, as work in memory, with the same system prompt', async t => {
   const dir = mkdtempSync(join(tmpdir(), 'optchat-report-'));
   const oldHome = process.env.OPTCHAT_HOME;
   process.env.OPTCHAT_HOME = dir;
@@ -93,11 +94,18 @@ test('a report reaches an idle or busy main agent as a user message to the model
     manager.appendCustomEntry('optchat.profile', { name: 'fixture' });
     session = (await createAgentSession({ modelRuntime: runtime, model: runtime.getModel('fixture', 'fixture'),
       resourceLoader: loader, settingsManager, sessionManager: manager, tools: ['zoom', 'date'] })).session;
+    // Hold a quiet report back from Pi's next turn. Typing the same text must not acknowledge it.
+    const journal = join(profilePath('fixture'), 'pending-reports.json');
+    const pending = [{ text: 'Start a subagent.', quiet: true }];
+    writeFileSync(journal, JSON.stringify(pending));
+    const hold = t.mock.method(session, 'sendCustomMessage', async () => {});
     const errors: string[] = [];
     await session.bindExtensions({ onError: error => errors.push(error.error) });
+    hold.mock.restore();
     const report = (text: string) => session!.sendCustomMessage({ customType: REPORT_TYPE, content: text, display: true }, { triggerTurn: true, deliverAs: 'steer' });
 
     await session.prompt('Start a subagent.');
+    assert.deepEqual(JSON.parse(readFileSync(journal, 'utf8')), pending);
     // Idle: the report starts its own run.
     await report('[8964a512] Message from subagent (still running): step 1 done');
     await session.agent.waitForIdle();
@@ -138,7 +146,7 @@ test('a report reaches an idle or busy main agent as a user message to the model
   }
 });
 
-test('reports a crash held back with unfinished siblings are delivered at the next start', async () => {
+test('a restart delivers a partial batch and both same-text events with distinct receipts', async () => {
   const dir = mkdtempSync(join(tmpdir(), 'optchat-held-'));
   const oldHome = process.env.OPTCHAT_HOME;
   process.env.OPTCHAT_HOME = dir;
@@ -149,13 +157,16 @@ test('reports a crash held back with unfinished siblings are delivered at the ne
     const profile = profilePath('fixture');
     saveConfig(profile, { ...loadConfig(profile), compactor: { provider: 'fixture', model: 'fixture', thinking: 'off' } });
     // Pi died after one child of a two-child spawn finished: its report was journaled, held for its sibling.
-    writeFileSync(join(profile, 'pending-reports.json'), JSON.stringify([{ text: '[8964a512] a done', count: 1, batch: '8964a512' }]));
+    writeFileSync(join(profile, 'pending-reports.json'), JSON.stringify([
+      { text: '[8964a512] a done', count: 1, batch: '8964a512' },
+      { text: 'Progress', id: 'one', quiet: true }, { text: 'Progress', id: 'two', quiet: true },
+    ]));
     const runtime = await ModelRuntime.create({ authPath: join(dir, 'auth.json'), modelsPath: null, modelsStorePath: join(dir, 'models-cache.json'), refreshOnCreate: false });
     runtime.registerProvider('fixture', {
       baseUrl: 'https://invalid.local', apiKey: 'synthetic', api: 'openai-completions',
       models: [{ id: 'fixture', name: 'Fixture', reasoning: false, input: ['text'], cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 }, contextWindow: 100000, maxTokens: 1000 }],
       streamSimple(model, context) {
-        if (!context.messages.some(m => m.role === 'system' && m.content === COMPACT)) asked.push(textContent(context.messages.at(-1)?.content));
+        if (!context.messages.some(m => m.role === 'system' && m.content === COMPACT)) asked.push(...context.messages.flatMap(m => m.role === 'user' ? [textContent(m.content)] : []));
         const reply: AssistantMessage = { role: 'assistant', content: [{ type: 'text', text: 'ok' }], timestamp: Date.now(), stopReason: 'stop', api: model.api, provider: model.provider, model: model.id, usage: emptyUsage() };
         const stream = createAssistantMessageEventStream();
         queueMicrotask(() => { stream.push({ type: 'done', reason: 'stop', message: reply }); stream.end(); });
@@ -177,6 +188,10 @@ test('reports a crash held back with unfinished siblings are delivered at the ne
       await new Promise(r => setTimeout(r, 10));
     }
     await session.agent.waitForIdle();
+    assert.equal(asked.filter(text => text.endsWith('Progress')).length, 2);
+    const memory = await readMemory(profile);
+    const progress = memory.entries().filter(e => e.kind === 'work' && e.text === 'Progress');
+    assert.deepEqual(progress.map(e => e.receipt), ['report:id:one', 'report:id:two']);
     assert.deepEqual(JSON.parse(readFileSync(join(profile, 'pending-reports.json'), 'utf8')), [], 'logged to memory, it leaves the journal');
     assert.deepEqual(errors, []);
   } finally {

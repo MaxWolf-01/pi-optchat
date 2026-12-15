@@ -14,7 +14,7 @@ import { allowSearch, CONTINUITY, IMPORT_GUIDANCE, SEARCH_DOC, TURN_REFRESHED, V
 import { MASTER, modelsHint } from './prompts.ts';
 import { cachePayload, record } from './core/cache.ts';
 import { saveImages } from './images.ts';
-import { asUser, atWork, buildContext, logMessage, previousExchange, refreshFraction, REPORT_RECEIPT, REPORT_TYPE, RUN_BOUNDARY, textContent, typedText } from './transcript.ts';
+import { asUser, atWork, buildContext, logMessage, previousExchange, refreshFraction, REPORT_TYPE, RUN_BOUNDARY, textContent, typedText } from './transcript.ts';
 import { boundedMessage, refreshedRun, refreshBudget, refreshPoint } from './core/messages.ts';
 import { registerReportRenderer, type ReportDetails } from './report-message.ts';
 import { memoryTools } from './tools.ts';
@@ -23,7 +23,7 @@ import { Children, loadedBuiltins, modelsTool, refreshContextFiles, TASKS } from
 import { isActiveRun, isHandingOff, type RunInfo } from './runs.ts';
 import { exportBrowser } from './browser.ts';
 import { Inbox } from './inbox.ts';
-import { PendingReports, type Report, type ReportOptions } from './pending-reports.ts';
+import { PendingReports, REPORT_RECEIPT, type Report, type ReportOptions } from './pending-reports.ts';
 import { expandSkills, parseSkillBlocks } from './skills.ts';
 import { checkpoint } from './checkpoint.ts';
 import { pendingImport, prepareImport, runImport, discardImport, type ImportJob, type ImportProgress } from './import/job.ts';
@@ -195,15 +195,15 @@ export default function optchat(pi: ExtensionAPI) {
       const message = run[logged];
       const receipt = receipts.get(message);
       logMessage(active.memory, message, receipt); logged++;
-      if (receipt && !receipt.startsWith(REPORT_RECEIPT)) active.inbox.acknowledge(receipt);
+      if (receipt?.startsWith(REPORT_RECEIPT)) active.reports.acknowledge(receipt);
+      else if (receipt) active.inbox.acknowledge(receipt);
       receipts.delete(message);
-      if (message.role === 'user') active.reports.acknowledge(textContent(message.content));
     }
   };
   // Shown as a dark background box, not as the user's own message.
   const sendReport = (reports: PendingReports, report: Report) => {
-    for (const { text, count } of reports.beginSend(report, !idle())) {
-      pi.sendMessage<ReportDetails>({ customType: REPORT_TYPE, content: text, display: true, details: { count } },
+    for (const { text, count, id } of reports.beginSend(report, !idle())) {
+      pi.sendMessage<ReportDetails>({ customType: REPORT_TYPE, content: text, display: true, details: { count, id } },
         report.quiet ? { deliverAs: 'nextTurn' } : { triggerTurn: true, deliverAs: 'steer' });
     }
   };
@@ -504,12 +504,13 @@ export default function optchat(pi: ExtensionAPI) {
         const text = textContent(message.content);
         if (bounded.role === 'custom' && bounded.customType === REPORT_TYPE) {
           const { reports, memory } = active;
-          const receipt = reports.receiptFor(text, memory, [...receipts.values()]);
+          const id = record(bounded.details) && typeof bounded.details.id === 'string' ? bounded.details.id : undefined;
+          const receipt = reports.receiptFor({ text, id }, memory, [...receipts.values()]);
           if (!receipt) return { message: { ...bounded, content: DUPLICATE_REPORT, display: false } };
           receipts.set(message, receipt);
           // Pi puts a quiet report it held (a window's start) after the report that starts the turn (its handoff): it goes first.
-          if (logged === 0 && reports.isQuiet(text)) {
-            const at = run.findLastIndex(m => m.role === 'user' && !reports.isQuiet(textContent(m.content)));
+          if (logged === 0 && reports.isQuiet(receipt)) {
+            const at = run.findLastIndex(m => m.role === 'user' && !reports.isQuiet(receipts.get(m)));
             if (receipts.get(run[at])?.startsWith(REPORT_RECEIPT)) ahead = at;
           }
         } else {

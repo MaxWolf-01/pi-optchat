@@ -1,4 +1,3 @@
-import { createHash } from 'node:crypto';
 import type { AgentMessage } from '@earendil-works/pi-agent-core';
 import type { SessionEntry } from '@earendil-works/pi-coding-agent';
 import { getCurrentSystemMessage, type SystemMessage } from '@earendil-works/pi-ai';
@@ -7,6 +6,7 @@ import { completedExchange, logMessage as log, splitChildTask, textContent as te
 import { AT_WORK } from './core/prompts.ts';
 import { record } from './core/cache.ts';
 import { DEFAULT_SETTINGS } from './settings.ts';
+import { REPORT_RECEIPT } from './pending-reports.ts';
 import { imageRef } from './images.ts';
 
 export const RUN_BOUNDARY = 'optchat.run';
@@ -18,9 +18,6 @@ export const REPORT_TYPE = 'optchat-report';
 export const HANDOFF_TYPE = 'optchat-handoff-request';
 /** Marks where a remote window's conversation completed in its Pi session (see `RunInfo.window.after`). */
 export const COMPLETED_TYPE = 'optchat-window-completed';
-export const REPORT_RECEIPT = 'report:';
-/** A report's receipt in memory: it marks the entry as `work` and keeps a restart from delivering the report twice. */
-export const reportReceipt = (text: string) => REPORT_RECEIPT + createHash('sha256').update(text).digest('hex');
 
 /** A message's text, its images named by `imageRef` unless `images` is false. */
 export const textContent = (content: unknown, images = true) => text(content, images ? imageRef : undefined);

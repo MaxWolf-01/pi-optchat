@@ -7,6 +7,7 @@ export { defaults, loadConfig, readInstructions, saveInstructions, THINKING, typ
 export { percent, SETTING_KEYS, SETTINGS } from './settings.ts';
 export { fingerprint, readImage } from './store.ts';
 export { readMemory, type Memory } from './memory.ts';
+export { hasPendingReports } from './pending-reports.ts';
 export { readRuns, type RunInfo, type RunState } from './run-record.ts';
 export { LIMIT_WINDOWS, readLimits, type Limit, type Limits } from './limits.ts';
 export { cacheShare, ranges as USAGE_RANGES, readUsage, selectUsage, summarizeUsage, type UsageEntry, type UsageRange, type UsageRole, type UsageTotals } from './usage-record.ts';

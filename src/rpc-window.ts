@@ -58,8 +58,10 @@ export async function openRemoteWindow(pi: ExtensionAPI, ctx: ExtensionContext, 
   const publish = () => {
     if (closed) return; // Pi's context is gone with the session.
     const show = (key: string, text: string) => { if (shown.get(key) !== text) { shown.set(key, text); ctx.ui.setStatus(key, text); } };
-    if (ctx.mode === 'rpc') show(ROLE_STATUS, JSON.stringify({ role: 'window', profile, id, connected: !!connection, completed, ...(after === undefined ? {} : { after }) } satisfies Role));
-    show('optchat', `OptChat: ${profile} · ${completed ? 'completed' : `connected window${connection ? '' : ' · main window not reachable'}`}`);
+    // A restarted owner can't route messages to an existing window until it accepts registration.
+    const connected = !!connection && (task === undefined || registered);
+    if (ctx.mode === 'rpc') show(ROLE_STATUS, JSON.stringify({ role: 'window', profile, id, connected, completed, ...(after === undefined ? {} : { after }) } satisfies Role));
+    show('optchat', `OptChat: ${profile} · ${completed ? 'completed' : `connected window${connected ? '' : ' · main window not reachable'}`}`);
   };
   /** `required`: only when the window opens with --optchat-connect join; later it falls back to the queue like any window. */
   const connect = async (required = false) => {
@@ -80,7 +82,6 @@ export async function openRemoteWindow(pi: ExtensionAPI, ctx: ExtensionContext, 
       }, 2000);
       connection = opened;
     } catch (error) { if (required) throw error; }
-    publish();
   };
   const self = (): RemoteWindow => {
     const model = ctx.model, session = ctx.sessionManager.getSessionFile();
@@ -107,7 +108,7 @@ export async function openRemoteWindow(pi: ExtensionAPI, ctx: ExtensionContext, 
         } catch (error) { if (!quiet) ctx.ui.notify(`OptChat could not register this window with the main one: ${error instanceof Error ? error.message : String(error)}`, 'warning'); }
       }
       if (!registered && !queued) { queueWindow(dir, self()); queued = true; }
-    } finally { syncing = undefined; }
+    } finally { syncing = undefined; publish(); }
   })();
   // An owner that opens or restarts later gets this window too, so its socket can tell it when the window dies.
   const reconnect = setInterval(() => { if (!connection || task !== undefined && !registered) void register({ quiet: true }); }, RECONNECT_MS);

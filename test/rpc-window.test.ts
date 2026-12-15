@@ -5,6 +5,7 @@ import { join } from 'node:path';
 import { tmpdir } from 'node:os';
 import { createAgentSession, DefaultResourceLoader, ModelRuntime, SessionManager, SettingsManager, type ExtensionUIContext } from '@earendil-works/pi-coding-agent';
 import optchat from '../src/index.ts';
+import { Children } from '../src/agents.ts';
 import { createProfile, loadConfig, lockProfile, profilePath, saveConfig } from '../src/profiles.ts';
 import { textContent } from '../src/transcript.ts';
 import { ROLE_STATUS, type Role } from '../src/rpc-window.ts';
@@ -517,6 +518,29 @@ test('tell refuses a disconnected remote window before reconnect and delivers on
     assert.equal(window.sent.filter(s => s.last === '[Main agent guidance]\nAlso check the tag.').length, 1);
     assert.ok(!window.sent.some(s => s.last.includes('While away.')), 'refused tell was never delivered');
   } finally { await unlock().catch(() => {}); await window.close(); await owner?.close(); }
+});
+
+test('a reconnecting window stays offline until the restarted owner accepts registration', async t => {
+  const name = profile();
+  let owner = await rpc(name);
+  const window = await rpc(name);
+  try {
+    await window.ask('Keep going.');
+    await owner.close();
+    await until(() => { const r = window.role(); return r?.role === 'window' && !r.connected; });
+    const offline = window.roles.length;
+    // The socket opens, but the owner isn't ready to take the window back yet.
+    const refusal = t.mock.method(Children.prototype, 'adopt', async () => { throw new Error('Not ready'); });
+    owner = await rpc(name);
+    await window.ask('Try reconnecting.');
+    assert.ok(refusal.mock.callCount() > 0);
+    assert.ok(!window.roles.slice(offline).some(r => r.role === 'window' && r.connected));
+
+    refusal.mock.restore();
+    await window.ask('Try again.');
+    const role = window.role();
+    assert.ok(role?.role === 'window' && role.connected);
+  } finally { await window.close(); await owner.close(); }
 });
 
 test('tell refuses a remote window that is completing, even after the real window reconnects to a restarted owner mid-/complete', async () => {

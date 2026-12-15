@@ -56,18 +56,20 @@ async function fixture(contextWindow = 1_000_000, maxTokens = 64_000) {
       const stream = createAssistantMessageEventStream();
       const last = context.messages.at(-1);
       const text = textContent(last && 'content' in last ? last.content : '');
+      // Match fixture commands only in the assigned task, not a sibling's label.
+      const task = text.split('Your task:\n').at(-1)!;
       const summary = text.includes('Prior handoff:'), handoff = context.messages.some(m => m.role === 'user' && textContent(m.content).startsWith(HANDOFF_REQUEST));
       contexts.push({ messages: context.messages.map(m => JSON.stringify(m)), handoff });
       if (summary) summaries.push(text); else if (!handoff) requests.push(text);
       if (summary) summaryOptions.push({ maxTokens: options?.maxTokens, systemPrompt: textContent(context.messages.find(m => m.role === 'system')?.content) });
-      const message: AssistantMessage = { role: 'assistant', content: [{ type: 'text', text: summary ? control.summaryText : `Reply: ${text.split('Your task:\n').at(-1)}` }],
+      const message: AssistantMessage = { role: 'assistant', content: [{ type: 'text', text: summary ? control.summaryText : `Reply: ${task}` }],
         api: model.api, model: model.id, provider: model.provider, stopReason: 'stop', timestamp: Date.now(), usage: emptyUsage() };
       if (summary && control.truncateSummary) message.stopReason = 'length';
-      if (!summary && text.split('Your task:\n').at(-1) === 'provider-failure') {
+      if (!summary && task === 'provider-failure') {
         message.stopReason = 'error'; message.errorMessage = 'Synthetic provider error';
         message.content = [{ type: 'text', text: 'PARTIAL_FINAL_TEXT' }];
       }
-      if (!summary && last?.role === 'user' && text.includes('descendant-evidence-task')) {
+      if (!summary && last?.role === 'user' && task.includes('descendant-evidence-task')) {
         message.stopReason = 'toolUse';
         message.content = [{ type: 'toolCall', id: 'evidence', name: 'bash', arguments: { command: "printf 'DESCENDANT_TESTS_PASSED_123\\n'" } }];
       }
@@ -84,18 +86,18 @@ async function fixture(contextWindow = 1_000_000, maxTokens = 64_000) {
         message.content = [{ type: 'toolCall', id: 'spawn-one', name: 'spawn', arguments: { tasks: [{ task: 'hold work descendant' }] } }];
         message.stopReason = 'toolUse';
       }
-      if (last?.role === 'user' && text.split('Your task:\n').at(-1) === 'spawn quick') {
+      if (last?.role === 'user' && task === 'spawn quick') {
         message.content = [{ type: 'toolCall', id: 'spawn-quick', name: 'spawn', arguments: { tasks: [{ task: 'slow descendant' }] } }];
         message.stopReason = 'toolUse';
       }
-      if (!summary && text.split('Your task:\n').at(-1) === 'long reply') message.content = [{ type: 'text', text: `${'x'.repeat(300_000)}END` }];
+      if (!summary && task === 'long reply') message.content = [{ type: 'text', text: `${'x'.repeat(300_000)}END` }];
       if (text === 'ask main') {
         message.content = [{ type: 'toolCall', id: 'tell-main', name: 'tell_parent', arguments: { message: 'Need a decision from the main agent.' } }];
         message.stopReason = 'toolUse';
       }
       void (async () => {
         stream.push({ type: 'start', partial: message });
-        const hold = summary || handoff ? control.holdSummary : text.includes('hold work') || last?.role === 'toolResult' && text.includes('DESCENDANT_TESTS_PASSED_123');
+        const hold = summary || handoff ? control.holdSummary : task.includes('hold work') || last?.role === 'toolResult' && text.includes('DESCENDANT_TESTS_PASSED_123');
         // A held reply is mid-stream, as a real one would be while the model is still writing.
         if (hold) stream.push({ type: 'text_delta', contentIndex: 0, delta: 'Reply', partial: message });
         // Outlasts a few window status ticks, so its parent is seen waiting on it.
@@ -1621,8 +1623,12 @@ test('a parent guides only its own children, and only a window running its own a
     const id = events.find(e => e.name === 'started')?.text; assert.ok(id);
     for (const action of ['spawn', 'tell', 'models'] as const)
       await assert.rejects(client.request(action, JSON.stringify([{ task: 'x' }]), f.dir), new RegExp(`Only a window running its own agent asks for ${action}`));
+    assert.ok(!f.children.live(id)!.session.getActiveToolNames().includes('peers'));
     const [other] = await f.children.spawn([{ task: 'not yours' }], f.dir);
+    const peers = f.children.live(other)!.session.agent.state.tools.find(tool => tool.name === 'peers')!;
+    assert.equal(textContent((await peers.execute('test', {})).content), 'No active siblings.');
     await until(() => f.children.history.records.get(other)?.state === 'completed');
+    assert.equal(f.children.transcript(id, other), undefined, 'a top-level subagent cannot read a connected window as a sibling');
     await assert.rejects(f.children.guide(id, other, 'Do more.'), /only guide your own children/);
   } finally { client.close(); await close(); await f.close(); }
 });

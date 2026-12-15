@@ -7,7 +7,7 @@ import * as sdk from '@earendil-works/pi-coding-agent';
 import type { AgentMessage } from '@earendil-works/pi-agent-core';
 import type { Api, Model } from '@earendil-works/pi-ai';
 import { allowSearch, SEARCH_DOC, VIEW_DOC } from './core/prompts.ts';
-import { windowHandoff, CONNECTED, cutOffChildren, delegation, NO_DELEGATION, NOT_CONNECTED, RESTARTED, STEERABLE, SUBAGENT } from './prompts.ts';
+import { batchPeers, windowHandoff, CONNECTED, cutOffChildren, delegation, NO_DELEGATION, NOT_CONNECTED, RESTARTED, STEERABLE, SUBAGENT } from './prompts.ts';
 import { memoryTools } from './tools.ts';
 import { searchTool } from './core/tools.ts';
 import { isView, VIEW } from './core/memory.ts';
@@ -16,10 +16,10 @@ import { noteLimits, noteRefusal } from './limits.ts';
 import type { Memory } from './memory.ts';
 import type { ModelChoice } from './profiles.ts';
 import { cachePayload } from './core/cache.ts';
-import { childInput, TASK_HEADER } from './core/messages.ts';
-import { alive, runMessages, runsElsewhere, CUT_OFF, reportHead, RunHistory, isActiveRun, isRunning, transition, savedSession, undelivered, sentText, queuedWindows, unqueueWindow, type Guidance, type RemoteHandoff, type RemoteWindow, type RunInfo, type RunState, type FinishReason } from './runs.ts';
+import { childInput, splitChildTask } from './core/messages.ts';
+import { alive, runMessages, runsElsewhere, CUT_OFF, reportHead, RunHistory, isActiveRun, isRunning, isSibling, transition, savedSession, undelivered, sentText, queuedWindows, unqueueWindow, type Guidance, type RemoteHandoff, type RemoteWindow, type RunInfo, type RunState, type FinishReason } from './runs.ts';
 import { UsageLedger } from './usage.ts';
-import { fullChat, refreshFraction, textContent } from './transcript.ts';
+import { fullChat, refreshFraction, runLabel, textContent } from './transcript.ts';
 import { Type, type Static } from 'typebox';
 import { result } from './core/tools.ts';
 import { HANDOFF_TIMEOUT, handoffText, withUndelivered, type HandoffEvidence } from './handoff.ts';
@@ -135,7 +135,6 @@ const answering = (session: AgentSession) => new Promise<void>(resolve => {
 /** What a run interrupted with messages queued continues with: the user's interrupt, so windows show it as theirs. */
 export const INTERRUPTED = 'Interrupted by the user:\n\n';
 const interruptedWith = (texts: string[]) => `${INTERRUPTED}${texts.join('\n\n')}`;
-const TASK_ANCHOR = `\n</chat>${TASK_HEADER}`;
 
 /** Pi reads AGENTS.md/CLAUDE.md only at session start and /reload. Re-reading the files Pi loaded picks up edits each run and keeps
  * the session's own choices (`-nc`, its agent dir); a file that can't be read is skipped, as Pi does. A new file still needs /reload. */
@@ -207,10 +206,9 @@ export class Children {
     const live = this.running.get(id);
     return live ? live.session.sessionManager.getEntries().flatMap(e => e.type === 'message' ? [e.message] : []) : this.messages(id);
   }
-  /** A run's messages for zoom, live or finished; undefined for no such run. A subagent `reader` sees only its own descendants, as with tell. */
+  /** A run's messages for zoom, live or finished. */
   transcript(id: string, reader?: string) {
-    const known = reader ? this.history.descendants(reader).some(run => run.id === id) : this.running.has(id) || this.history.records.has(id);
-    if (!known) return undefined;
+    if (!this.history.canRead(reader, id)) return undefined;
     const live = this.running.get(id);
     if (!live) return this.messages(id);
     const retained = this.retained(id);
@@ -285,7 +283,8 @@ export class Children {
     const [first] = launched, answered = launched.length > 1 && first.session.model?.api === 'anthropic-messages' ? answering(first.session) : undefined;
     for (const live of launched) {
       live.batch = batch;
-      const work = this.execute(live, childInput({ view, task: live.info.task })).catch(error => this.warn(`Subagent completion failed: ${String(error)}`))
+      const note = batchPeers(launched.filter(other => isSibling(live.info, other.info)).map(other => runLabel(other.info)));
+      const work = this.execute(live, childInput({ view, note, task: live.info.task })).catch(error => this.warn(`Subagent completion failed: ${String(error)}`))
         .finally(() => { this.completions.delete(work); this.changed(); });
       if (live === first && answered) for (const sibling of launched.slice(1)) if ((['model', 'thinking', 'cwd'] as const).every(k => sibling.info[k] === first.info[k])) sibling.primed = Promise.race([answered, work]);
       this.completions.add(work);
@@ -353,16 +352,15 @@ export class Children {
         if (provider) pi.registerProvider(o.model.provider, provider);
         // Same multi-skill and mid-message `/skill:` expansion as the main session (for steered/resumed messages and connected windows).
         // Skip `source: 'extension'` (requeued steers, interrupt continuations, child reports, handoffs), which are already prepared.
-        // For a child's first prompt (`<chat>...\n\nYour task:\n...`), only scan the task after `TASK_HEADER` so historical `/skill:` lines in `<chat>` aren't expanded.
+        // On the first prompt, expand skills only in this child's task, not the memory view or sibling labels.
         pi.on('input', event => {
           if (event.source === 'extension') return { action: 'continue' };
           const onError = (path: string, error: unknown) => this.warn(`Could not read skill ${path}: ${String(error)}`);
           if (isView(event.text)) {
-            const at = event.text.indexOf(TASK_ANCHOR);
-            if (at < 0) return { action: 'continue' };
-            const prefix = event.text.slice(0, at + TASK_ANCHOR.length), task = event.text.slice(at + TASK_ANCHOR.length);
-            const expanded = expandSkills(task, pi.getCommands(), { onError, expandLeading: true });
-            return expanded ? { action: 'transform', text: `${prefix}${expanded}` } : { action: 'continue' };
+            const input = splitChildTask(event.text);
+            if (!input) return { action: 'continue' };
+            const expanded = expandSkills(input.task, pi.getCommands(), { onError, expandLeading: true });
+            return expanded ? { action: 'transform', text: `${input.prefix}${expanded}` } : { action: 'continue' };
           }
           const expanded = expandSkills(event.text, pi.getCommands(), { onError });
           return expanded ? { action: 'transform', text: expanded } : { action: 'continue' };
@@ -386,13 +384,30 @@ export class Children {
     await loader.reload();
     const { session } = await (this.options.createSession ?? createAgentSession)({ cwd: directory, resourceLoader: loader, settingsManager,
       model: o.model, thinkingLevel: o.thinking, sessionManager: o.sessionManager,
-      customTools: [...memoryTools(() => this.memory, run => this.transcript(run, id)), ...(memorySearch ? [searchTool(() => this.memory)] : []), ...(delegates ? [...this.delegationTools(id, directory, subagentLevels, maxAgents), modelsTool(provider => this.models(provider))] : []), this.parentTool(id, parentId, connected)],
+      customTools: [
+        ...memoryTools(() => this.memory, run => this.transcript(run, id)),
+        ...(memorySearch ? [searchTool(() => this.memory)] : []),
+        ...(connected ? [] : [this.peersTool(id)]),
+        ...(delegates ? [...this.delegationTools(id, directory, subagentLevels, maxAgents), modelsTool(provider => this.models(provider))] : []),
+        this.parentTool(id, parentId, connected),
+      ],
       excludeTools: delegates ? [] : ['spawn', 'tell', 'models'],
     });
     // Callers track the session only after this returns: clean up here if its extensions fail to start.
     try { await session.bindExtensions({}); }
     catch (error) { await this.shutdown(session); this.dispose(session); throw error; }
     return session;
+  }
+  private peersTool(id: string) {
+    return { name: 'peers', label: 'List sibling agents',
+      description: 'List active subagents with the same parent, their short task labels and working directories. Read their chats with zoom(id), even after they finish. Coordinate through your parent, not by polling.',
+      parameters: Type.Object({}), execute: async () => {
+        const self = this.history.records.get(id);
+        if (!self) return result('No active siblings.');
+        const peers = [...this.running.values()].map(live => live.info).filter(run => isSibling(self, run) && isActiveRun(run));
+        return result(peers.map(run => `${runLabel(run)} · ${run.state} · ${run.cwd}`).join('\n') || 'No active siblings.');
+      },
+    };
   }
   private delegationTools(parentId: string, cwd: string, levels: number, maxAgents: number) {
     return [{ name: 'spawn', label: 'Delegate task', description: `Delegate parts of your task. Results arrive automatically after this run; never poll or sleep waiting. models() lists the ids a task's model may name. Maximum depth ${levels} and ${maxAgents} active agents per profile.`,

@@ -42,15 +42,25 @@ export function logMessage(memory: Memory, message: AnyMessage, { kind, receipt,
   for (const [k, text] of said(message, { kind, imageRef })) memory.append(k, text, date, receipt);
 }
 /** Ends a child conversation's first input, before its task. */
-export const TASK_HEADER = '\n\nYour task:\n';
+const TASK_HEADER = '\n\nYour task:\n';
 /** A child conversation's first input: the view, then optionally the exchange before the run and the run so far as `kind: text`
- * lines (each image as `[image]`), then its task. With the view and task alone, it is what Pi's subagents get. */
-export function childInput({ view, previous = [], run = [], task }: { view: string; previous?: readonly AnyMessage[]; run?: readonly AnyMessage[]; task: string }) {
+ * lines (each image as `[image]`), an optional note (e.g. batch mates), then its task. */
+export function childInput({ view, previous = [], run = [], note, task }: { view: string; note?: string; previous?: readonly AnyMessage[]; run?: readonly AnyMessage[]; task: string }) {
   const part = (title: string, messages: readonly AnyMessage[]) => {
     const lines = messages.flatMap(m => said(m, { imageRef: () => '[image]' })).map(([kind, text]) => `${kind}: ${text}`);
     return lines.length ? [`${title}:\n${lines.join('\n')}`] : [];
   };
-  return `${[view, ...part('The exchange before this run', previous), ...part('This run so far', run)].join('\n\n')}${TASK_HEADER}${task}`;
+  return `${[view, ...part('The exchange before this run', previous), ...part('This run so far', run), ...(note ? [note] : [])].join('\n\n')}${TASK_HEADER}${task}`;
+}
+/** Pi's subagent input has just a view and possibly a single-line note before the task.
+ * Only the task expands skills; zoom keeps its heading but omits the view and note. */
+export function splitChildTask(text: string) {
+  const end = text.indexOf('\n</chat>');
+  if (end < 0) return;
+  const header = text.indexOf(TASK_HEADER, end);
+  if (header < 0) return;
+  const at = header + TASK_HEADER.length;
+  return { prefix: text.slice(0, at), task: text.slice(at), withHeader: text.slice(header).trimStart() };
 }
 /** A text block that is only an image's ref, which a host may send in the image's place until the request is built (durable). */
 const isRef = (block: TextContent | ImageContent) => block.type === 'text' && refName(block.text) !== undefined;

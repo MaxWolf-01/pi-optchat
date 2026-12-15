@@ -121,6 +121,21 @@ test('tell resumes a finished child with its earlier conversation, also from an 
   } finally { await cleanup(children, ...(later ? [later] : [])); }
 });
 
+test('a resumed subagent can still zoom a sibling that finished in an earlier Pi session', async () => {
+  const { dir, make, cleanup } = await setup('optchat-resume-peers-');
+  const first = make('first-session');
+  let later: Children | undefined;
+  try {
+    const [done, reader] = await first.spawn([{ task: 'Build' }, { task: 'Test' }], dir);
+    await until(() => !first.active);
+    await first.close();
+    later = make('second-session');
+    await later.tell(reader, 'Check the build.');
+    const zoom = later.live(reader)!.session.agent.state.tools.find(tool => tool.name === 'zoom')!;
+    assert.match(textContent((await zoom.execute('test', { id: done })).content), /Build first report/);
+  } finally { await cleanup(first, ...(later ? [later] : [])); }
+});
+
 test('only the parent resumes a nested child, and the resumed child reports to that parent', async () => {
   const { dir, releases, reports, warnings, make, cleanup } = await setup('optchat-resume-nested-');
   const children = make('session');

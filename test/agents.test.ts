@@ -68,7 +68,8 @@ test('by default (Group subagent reports off), real SDK children stream, deliver
     assert.ok(JSON.stringify(children.messages(slow)).includes('Working on slow'));
     assert.match(runTranscript(children.transcript(slow) ?? []), /^user\|Your task:\nslow\ntalk\|Working on slow$/, 'a running child\'s chat so far');
     assert.equal(children.transcript('gone0000'), undefined);
-    assert.equal(children.transcript(slow, fast), undefined, 'a child cannot read a sibling\'s chat');
+    assert.match(runTranscript(children.transcript(slow, fast)!), /Working on slow/, 'a sibling can read the streaming reply');
+    await assert.rejects(children.guide(fast, slow, 'Do something else.'), /only guide your own children/);
     await children.tell(slow, 'Please include tests.');
     assert.equal(children.history.records.get(slow)?.guidance[0].state, 'queued');
     releases.get('fast')!();
@@ -76,6 +77,7 @@ test('by default (Group subagent reports off), real SDK children stream, deliver
     assert.ok(reports[0].startsWith(`[${fast} · Quick label] Working on fast`), 'the report starts with the id and the title, on one line');
     assert.ok(reports[0].endsWith(`\n\nFull chat: zoom("${fast}")`), 'the report says how to read the whole chat');
     assert.equal(children.history.records.get(slow)?.state, 'running', 'fast must report before slow finishes');
+    assert.match(runTranscript(children.transcript(fast, slow)!), /Working on fast/, 'a finished sibling can still be read by id');
     await children.tell(stopped, 'This should remain undelivered.');
     await children.stop(stopped);
     await until(() => children.history.records.get(stopped)?.state === 'stopped');
@@ -582,6 +584,37 @@ async function busyChildren(dir: string, reports: string[], options: { settings?
     async text => { reports.push(withoutFullChat(text)); options.onReport?.(text); }, () => {}, join(dir, 'profile'), { settings: options.settings ?? nested, createSession: options => createAgentSession({ ...options, modelRuntime: runtime }) });
   return { children, asked, memory };
 }
+
+test('batch hints stay outside the view and skill expansion; peers lists active siblings across spawns, not other branches', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'optchat-peers-'));
+  reviewSkill(dir);
+  const { children, asked, memory } = await busyChildren(dir, [], { settings: () => ({ subagentLevels: 2 }) });
+  try {
+    const [parent, other] = await children.spawn([{ task: 'Build' }, { task: 'Test' }], dir);
+    const [writer, reviewer] = await children.spawn([{ task: 'Write code' }, { task: 'Use /skill:review here' }], dir, undefined, parent);
+    const [cousin] = await children.spawn([{ task: 'Other branch' }], dir, undefined, other);
+    const [later] = await children.spawn([{ task: 'Check output', title: 'Verify' }], dir, undefined, parent);
+    await until(() => asked.length === 6);
+    const first = (id: string) => textContent(children.messages(id).find(m => m.role === 'user')!.content);
+    assert.ok(first(writer).startsWith(`${memory.render()}\n\nStarted alongside you: ${reviewer} "Use /skill:review here"`));
+    assert.ok(first(writer).endsWith('Your task:\nWrite code'), 'a batch mate cannot invoke a skill for me');
+    assert.ok(first(reviewer).includes('REVIEW_SKILL_BODY'));
+    assert.equal(first(later), `${memory.render()}\n\nYour task:\nCheck output`, 'a single spawn has no batch hint');
+
+    const tools = children.live(writer)!.session.agent.state.tools;
+    const call = async (name: string, args = {}) => textContent((await tools.find(t => t.name === name)!.execute('test', args)).content);
+    assert.equal(await call('peers'), `${reviewer} "Use /skill:review here" · running · ${dir}\n${later} "Verify" · running · ${dir}`);
+    assert.match(await call('zoom', { id: later }), /^user\|Your task:\nCheck output/);
+    await assert.rejects(call('zoom', { id: cousin }), /No run/);
+    assert.equal(children.transcript(writer, other), undefined, 'a sibling cannot see my children');
+    assert.equal(await children.interrupt(later), 'paused');
+    await until(() => children.live(later)?.info.state === 'paused');
+    assert.ok((await call('peers')).includes(`${later} "Verify" · paused ·`));
+    await children.stop(later);
+    await children.live(later)?.completion;
+    assert.ok(!(await call('peers')).includes(later));
+  } finally { await children.close(); await memory.close(); removeDir(dir); }
+});
 
 test('interrupting a child aborts its step and continues with the queued messages; with none queued it waits for the next one', async () => {
   const dir = mkdtempSync(join(tmpdir(), 'optchat-interrupt-'));

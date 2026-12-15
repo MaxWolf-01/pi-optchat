@@ -55,7 +55,13 @@ In the main chat, subagent messages and reports appear in a dark grey box labell
 
 Every report ends with `Full chat: zoom("<id>")`, so the agent can check it against what the child actually did. The report box leaves this trailer out.
 
-`zoom` with a run ID returns that child's chat so far as `kind|text` lines: its task without the memory view, replies, tool calls, tool results cut to their first and last ~500 characters, and what it was told. It comes in 25,000-character pages that say which `offset` to go on from. It works on running children too. A subagent can read only its own descendants' chats, as with `tell`.
+`zoom` with a run ID returns that child's chat so far as `kind|text` lines: its task without the memory view, replies, tool calls, tool results cut to their first and last ~500 characters, and what it was told. It comes in 25,000-character pages that say which `offset` to go on from. It works on running children too. A subagent can read its descendants' and siblings' chats, but not a sibling's children.
+
+### Siblings
+
+Subagents started together see each other's IDs and short task labels just after the shared memory view. `peers()` lists active siblings (including paused ones) across spawns, with their state and working directory. A sibling is another subagent of the same parent run, or another direct child of the main agent. Connected windows aren't siblings.
+
+This is read-only: a sibling can use `zoom` with a known ID even after the other finishes, but siblings cannot guide or resume each other with `tell`.
 
 ## The "agents at work" status line
 

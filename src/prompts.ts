@@ -69,6 +69,9 @@ export const WINDOW_STEERABLE = 'Never block in a single command for more than a
 export const CONNECTED = 'You are speaking directly with the user in a connected window. Continue this conversation across requests. Use tell_parent for questions or findings the main agent needs now. A handoff will be generated when the user completes or disconnects the window.';
 export const NOT_CONNECTED = 'Use tell_parent only when your parent needs something now (a blocking question, an important early finding, or when asked to). Your final answer is delivered automatically; do not repeat it with tell_parent.';
 
+/** Between the shared memory view and the task, outside the words scanned for skill requests. */
+export const batchPeers = (labels: string[]) => labels.length ? `Started alongside you: ${labels.join(', ')}. If your work may overlap theirs, peers() lists active siblings.` : undefined;
+
 // The message a subagent is resumed with after a Pi restart cut it off.
 export const RESTARTED = 'Pi restarted while you were working. Your last tool call may have been cut off; check its effect before redoing it. Continue your task.';
 /** Added to a resume message when the resumed agent's own children were cut off too. */

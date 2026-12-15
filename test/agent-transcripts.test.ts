@@ -147,7 +147,7 @@ test('live zoom retains compacted evidence, its page offsets and the unsaved tai
     assert.equal(retained.split('FINAL_STREAMING').length - 1, 1);
     assert.equal((await page()).slice(0, PAGE), before.slice(0, PAGE), 'compaction preserves the existing page prefix');
     assert.match(await page(PAGE), /EVIDENCE_1/, 'a pre-compaction continuation still reaches the old evidence');
-    assert.equal(children.transcript(id, id), undefined, 'a reader still sees only descendants');
+    assert.equal(children.transcript(id, id), undefined, 'a reader cannot zoom into itself');
     assert.equal(children.transcript('missing'), undefined);
     releaseLast(); await live.completion;
     assert.equal(children.history.records.get(id)?.state, 'completed');

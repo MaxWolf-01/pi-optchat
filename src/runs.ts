@@ -118,6 +118,9 @@ export function sessionMessages(file: string): AgentMessage[] {
   });
 }
 
+/** Top-level subagents share the same main agent across Pi sessions. Connected windows are parents, not peers. */
+export const isSibling = (a: RunInfo, b: RunInfo) => a.id !== b.id && !a.connected && !b.connected && a.parentId === b.parentId;
+
 /** Metadata sits beside the SDK's canonical child transcripts, inside this profile. */
 export class RunHistory {
   readonly records = new Map<string, RunInfo>();
@@ -168,6 +171,21 @@ export class RunHistory {
     if (file) rmSync(file, { force: true });
     rmSync(join(this.directory, `${id}.optchat.json`), { force: true });
     this.records.delete(id);
+  }
+  /** Main can read any run. A subagent can read siblings and descendants, not its siblings' children. */
+  canRead(readerId: string | undefined, targetId: string) {
+    const target = this.records.get(targetId);
+    if (!target || readerId === targetId) return false;
+    if (readerId === undefined) return true;
+    const reader = this.records.get(readerId);
+    if (!reader) return false;
+    if (isSibling(reader, target)) return true;
+    const seen = new Set([targetId]);
+    for (let id = target.parentId; id && !seen.has(id); id = this.records.get(id)?.parentId) {
+      if (id === readerId) return true;
+      seen.add(id);
+    }
+    return false;
   }
   descendants(id: string) {
     const result: RunInfo[] = [], visited = new Set([id]);

@@ -35,7 +35,7 @@ Each child reports to its parent as soon as it finishes, as one message starting
 
 - A failed child reports its error text.
 - A child whose request aborts with no stop (a provider abort) still reports `Task aborted: ...`.
-- A stopped child's report says who stopped it (you, the agent that started it, or Pi closing while it was paused) and that `tell` resumes it, followed by its last message when it has one.
+- A stopped child's report says who stopped it (you, its parent, or Pi closing while it was paused) and that `tell` resumes it, followed by its last message when it has one.
 
 ### Grouped reports
 
@@ -58,6 +58,15 @@ In the main chat, subagent messages and reports appear in a dark grey box labell
 Every report ends with `Full chat: zoom("<id>")`, so the agent can check it against what the child actually did. The report box leaves this trailer out.
 
 `zoom` with a run ID returns that child's chat so far as `kind|text` lines: its task without the memory view, replies, tool calls, tool results cut to their first and last ~500 characters, and what it was told. It comes in 25,000-character pages that say which `offset` to go on from. It works on running children too. A subagent can read its descendants' and siblings' chats, but not a sibling's children.
+
+### Hand work to a new parent
+
+`spawn({ tasks: [{ task: "Once both reviews finish, address the findings and run the tests." }], adopt: ["aabbccdd", "11223344"] })` starts one coordinator. It receives the workers' IDs and states before its first turn. It can `tell` them, gets their `tell_parent` messages and reports, and waits for them automatically. The old parent stops waiting for them. Messages already sent stay where they went.
+
+- Pick distinct subagents in your own subtree, not connected windows. Each moves with its descendants, so only list the roots. The new tree must fit **Subagent levels** (at least 2), and the coordinator uses an active slot.
+- A result already sent to the old parent is copied into the coordinator's prompt; that finished run keeps its original parent. A worker that finishes during launch reports directly to the coordinator. If launch fails, the old parent keeps the workers.
+- With **Group subagent reports** on, workers still running form a new group in the order listed. The old group delivers as soon as its remaining members are done. Paused workers wait for guidance and report separately after resuming.
+- Ownership survives a restart. As for other nested runs, groups do not: the resumed parent is told which children were cut off and can resume them with `tell`.
 
 ### Siblings
 

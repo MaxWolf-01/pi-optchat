@@ -377,6 +377,34 @@ test('a window on a missing profile is refused, and nothing is created', async (
   } finally { await missing.close(); }
 });
 
+test('a window can give its worker to a coordinator that starts a follow-up only after the worker reports', async () => {
+  const name = profile(), dir = profilePath(name);
+  saveConfig(dir, { ...loadConfig(dir), subagentLevels: 2 });
+  const held = Promise.withResolvers<string>();
+  const spawn = (task: string, adopt?: string[]) => `CALL spawn ${JSON.stringify({ tasks: [{ task }], adopt })}`;
+  const owner = await rpc(name, undefined, 'rpc', true, request => {
+    if (request.endsWith('Your task:\nworker')) return held.promise;
+    if (/^\[\w+\] work done/.test(request)) return spawn('review');
+    if (/^\[\w+\] reviewed/.test(request)) return 'final verdict';
+    if (request.endsWith('Your task:\nreview')) return 'reviewed';
+  });
+  const window = await rpc(name);
+  const find = (task: string) => readRuns(dir).find(run => run.task === task);
+  try {
+    await window.ask(spawn('worker'));
+    const id = find('worker')!.id;
+    assert.match(await window.ask(spawn('coordinate', [id])) ?? '', /Started:/);
+    const boss = find('coordinate')!.id;
+    await until(() => find('coordinate')?.state === 'waiting');
+    assert.equal(find('worker')!.parentId, boss);
+    assert.equal(find('review'), undefined);
+    held.resolve('work done');
+    await until(() => window.sent.some(s => s.last.startsWith(`[${boss}] final verdict`)));
+    assert.equal(find('review')?.parentId, boss);
+    assert.ok(!window.sent.some(s => s.last.startsWith(`[${id}] work done`)));
+  } finally { held.resolve('work done'); await window.close(); await owner.close(); }
+});
+
 test('a window\'s spawn starts its subagents on the owner, as their parent: their reports reach the window, and once it has ended the main chat', async () => {
   const name = profile();
   let release = () => {};

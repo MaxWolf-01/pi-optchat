@@ -19,7 +19,7 @@ import { boundedMessage, refreshedRun, refreshBudget, refreshPoint } from './cor
 import { registerReportRenderer, type ReportDetails } from './report-message.ts';
 import { memoryTools } from './tools.ts';
 import { result, searchTool } from './core/tools.ts';
-import { Children, loadedBuiltins, modelsTool, refreshContextFiles, TASKS } from './agents.ts';
+import { Children, loadedBuiltins, modelsTool, refreshContextFiles, SPAWN } from './agents.ts';
 import { isActiveRun, isHandingOff, type RunInfo } from './runs.ts';
 import { exportBrowser } from './browser.ts';
 import { Inbox } from './inbox.ts';
@@ -615,10 +615,10 @@ export default function optchat(pi: ExtensionAPI) {
   };
   pi.registerTool({ name: 'spawn', label: 'Spawn background agents',
     description: 'Start background subagents, returning IDs immediately. Use only when the user asks. Give each task the cwd of the project it works on, so the subagent starts there with that project\'s AGENTS.md. Leave a task\'s model unset for the profile\'s default; name one only when the user asks, with an id from models(). Each receives the current memory view and read-only zoom/date. Whether children may delegate further, and how many agents may run at once, is set per profile. Completion reports arrive automatically; never poll or sleep waiting for them.',
-    parameters: Type.Object({ tasks: TASKS }),
+    parameters: SPAWN,
     async execute(_id, args, signal, _update, ctx) {
-      if (rpcWindow) return result(await rpcWindow.delegate('spawn', JSON.stringify(args.tasks)));
-      const text = await required().children.start(args.tasks, ctx.cwd, signal); status(ctx);
+      if (rpcWindow) return result(await rpcWindow.delegate('spawn', JSON.stringify(args.adopt ? args : args.tasks)));
+      const text = await required().children.start(args.tasks, ctx.cwd, signal, undefined, args.adopt); status(ctx);
       return result(text);
     },
   });

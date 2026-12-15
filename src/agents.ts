@@ -20,6 +20,7 @@ import type { ModelChoice } from './profiles.ts';
 import { cachePayload } from './core/cache.ts';
 import { childInput, splitChildTask } from './core/messages.ts';
 import { alive, runMessages, runsElsewhere, CUT_OFF, reportHead, RunHistory, isActiveRun, isRunning, isSibling, transition, savedSession, undelivered, sentText, queuedWindows, unqueueWindow, type Guidance, type RemoteHandoff, type RemoteWindow, type RunInfo, type RunState, type FinishReason } from './runs.ts';
+import { Adoption } from './adoption.ts';
 import { ReportBatch, type ChildReport, type HoldReports } from './report-batch.ts';
 import { UsageLedger } from './usage.ts';
 import { fullChat, refreshFraction, runLabel, textContent } from './transcript.ts';
@@ -44,15 +45,17 @@ export interface LiveRun {
   requeueing?: Promise<void>;
   /** Shared by the children of one spawn whose reports are delivered together, in spawn order. */
   batch?: ReportBatch;
+  /** Final delivery waits for the new parent to open or fail. */
+  adoption?: Promise<void>;
   /** Why stop() ended it; the first stop wins. Unset for a connected run: its handoff says how it ended, and it cannot be resumed. */
   stoppedBy?: StopCause;
 }
-/** `parent`: the agent that started it was stopped, or ended while it still worked. `pi`: Pi closed or reloaded while it was paused (working runs are cut off and resumed instead); a paused child whose parent still works gets `parent`, since close() stops that parent, which marks its descendants first. */
+/** `parent`: its parent agent was stopped, or ended while it still worked. `pi`: Pi closed or reloaded while it was paused (working runs are cut off and resumed instead); a paused child whose parent still works gets `parent`, since close() stops that parent, which marks its descendants first. */
 type StopCause = 'user' | 'parent' | 'pi';
 // Said plainly: the aborted request's own error names no cause and reads as a failure.
 const STOPPED: Record<StopCause, string> = {
   user: 'Stopped by the user. They ended it on purpose, so it did not fail: do not redo or delegate this task again unless they ask. Its chat is kept, so tell resumes it where it stopped.',
-  parent: 'Stopped because the agent that started it stopped or ended. Its chat is kept, so tell resumes it where it stopped.',
+  parent: 'Stopped because its parent agent stopped or ended. Its chat is kept, so tell resumes it where it stopped.',
   pi: 'Stopped because Pi closed or reloaded while it waited for the user. It is not resumed on its own; its chat is kept, so tell resumes it where it stopped.',
 };
 const stoppedReport = (cause: StopCause, text = '') => `${STOPPED[cause]}${text ? `\n\nIts last message before the stop:\n${text}` : ''}`;
@@ -91,6 +94,8 @@ const CWD_DOC = 'Project directory the subagent works in (~ allowed); its AGENTS
 export const TASKS = Type.Array(Type.Object({ task: Type.String(), title: Type.Optional(Type.String({ description: TITLE_DOC })), cwd: Type.Optional(Type.String({ description: CWD_DOC })),
   model: Type.Optional(Type.String({ description: 'Leave unset for the profile\'s subagent model (named in your instructions). Set only when the user asks for a model, as provider/id from models().' })),
   thinking: Type.Optional(Type.Unsafe<typeof THINKING[number]>({ type: 'string', enum: [...THINKING], description: 'Leave unset for the profile\'s subagent level. Set only when the user asks for one.' })) }), { minItems: 1 });
+export const SPAWN = Type.Object({ tasks: TASKS, adopt: Type.Optional(Type.Array(Type.String(), { minItems: 1,
+  description: 'Give one new task ownership of these subagent IDs from your subtree. Their reports go to it instead of you. Needs room for another level. Already finished results are included.' })) });
 export type Task = Static<typeof TASKS>[number];
 export type { ReportOptions };
 /** The tool beside spawn that lists what a task's `model` may be. */
@@ -253,11 +258,22 @@ export class Children {
     return (await this.launch(tasks, cwd, signal, parentId, connected)).ids;
   }
   /** The spawn tools' answer, saying how this spawn's reports will come back. */
-  async start(tasks: Task[], cwd: string, signal?: AbortSignal, parentId?: string) {
+  async start(tasks: Task[], cwd: string, signal?: AbortSignal, parentId?: string, adopt?: string[]) {
+    if (adopt) {
+      if (tasks.length !== 1) throw new Error('With adopt, supply exactly one task to manage the adopted subagents.');
+      const adoption = new Adoption(this.history, adopt, parentId, id => {
+        if (this.deleting.has(id) || this.resuming.has(id)) throw new Error(`${id} is being deleted or resumed.`);
+        return this.live(id);
+      });
+      try {
+        const { ids } = await this.launch(tasks, cwd, signal, parentId, false, adoption);
+        return `Started: ${ids[0]}. It takes over active work from ${adopt.join(', ')} and receives any finished results. Its report will arrive automatically.`;
+      } finally { adoption.release(); }
+    }
     const { ids, grouped } = await this.launch(tasks, cwd, signal, parentId);
     return `Started: ${ids.join(', ')}. ${grouped && ids.length > 1 ? 'Their reports will arrive together, as one message, once all of them have finished.' : 'Reports will arrive automatically.'}`;
   }
-  private async launch(tasks: Task[], cwd: string, signal: AbortSignal | undefined, parentId: string | undefined, connected = false) {
+  private async launch(tasks: Task[], cwd: string, signal: AbortSignal | undefined, parentId: string | undefined, connected = false, adoption?: Adoption) {
     for (const directory of tasks.map(t => taskDirectory(cwd, t.cwd))) if (!existsSync(directory) || !statSync(directory).isDirectory()) throw new Error(`No such directory: ${directory}`);
     const profile = this.choice();
     const runs = tasks.map(task => {
@@ -270,15 +286,17 @@ export class Children {
     this.settling++;
     try { await this.memory.settle(signal); } finally { this.settling--; }
     const parent = parentId ? this.parentRun(parentId) : undefined;
-    const cancelled = () => this.closing || (parentId !== undefined && this.parentRun(parentId)?.state !== 'running');
     if (parentId && (!parent || parent.state !== 'running')) throw new Error('The parent is no longer running.');
     const depth = parent ? level(parent) + 1 : 1;
+    const cancelled = () => this.closing || !!parent && (this.parentRun(parent.id)?.state !== 'running' || level(parent) + 1 !== depth);
     const { subagentLevels, maxAgents, groupReports } = this.settings;
+    adoption?.plan(depth, subagentLevels);
     if (depth > subagentLevels) throw new Error(`Delegation depth limit reached: this profile allows ${subagentLevels} level${subagentLevels === 1 ? '' : 's'} of subagents.`);
     if (this.closing) throw new Error('Profile is closing.');
     if (this.full(tasks.length)) throw new Error(`Profile limit: at most ${maxAgents} active agents, including parents and descendants. Reduce the batch or continue without delegating.`);
     const view = this.memory.render();
-    const launched = await this.track(this.launchBatch({ tasks: runs, cwd, depth, parentId, connected, signal, cancelled }));
+    const { launched, adopted } = await this.track(this.launchBatch({ tasks: runs, cwd, depth, parentId, connected, signal, cancelled,
+      ready: parent => adoption?.commit(parent, subagentLevels, groupReports, (child, owner, nextBatch) => this.detach(child, owner, nextBatch)) }));
     // Grouped, the last child of this spawn to finish delivers every report; otherwise each reports on its own.
     const ids = launched.map(c => c.info.id);
     // Even a single grouped child queues a pause note as a report instead of steering a busy parent.
@@ -288,7 +306,7 @@ export class Children {
     const [first] = launched, answered = launched.length > 1 && first.session.model?.api === 'anthropic-messages' ? answering(first.session) : undefined;
     for (const live of launched) {
       live.batch = batch;
-      const note = batchPeers(launched.filter(other => isSibling(live.info, other.info)).map(other => runLabel(other.info)));
+      const note = adopted ?? batchPeers(launched.filter(other => isSibling(live.info, other.info)).map(other => runLabel(other.info)));
       const work = this.execute(live, childInput({ view, note, task: live.info.task })).catch(error => this.warn(`Subagent completion failed: ${String(error)}`))
         .finally(() => { this.completions.delete(work); this.changed(); });
       if (live === first && answered) for (const sibling of launched.slice(1)) if ((['model', 'thinking', 'cwd'] as const).every(k => sibling.info[k] === first.info[k])) sibling.primed = Promise.race([answered, work]);
@@ -305,8 +323,8 @@ export class Children {
     launch.then(done, done);
     return launch;
   }
-  private async launchBatch({ tasks, cwd, depth, parentId, connected, signal, cancelled }: { tasks: (Omit<Task, 'model' | 'thinking'> & { model: Model<Api>; thinking: ModelChoice['thinking'] })[]; cwd: string; depth: number;
-    parentId?: string; connected: boolean; signal?: AbortSignal; cancelled: () => boolean }) {
+  private async launchBatch({ tasks, cwd, depth, parentId, connected, signal, cancelled, ready }: { tasks: (Omit<Task, 'model' | 'thinking'> & { model: Model<Api>; thinking: ModelChoice['thinking'] })[]; cwd: string; depth: number;
+    parentId?: string; connected: boolean; signal?: AbortSignal; cancelled: () => boolean; ready: (parent: RunInfo) => string | undefined }) {
     const launched: LiveRun[] = [];
     let reserved = tasks.length;
     this.launching += reserved;
@@ -315,7 +333,7 @@ export class Children {
         signal?.throwIfAborted();
         if (cancelled()) throw new Error('Parent or profile is stopping.');
         const id = randomUUID().slice(0, 8), directory = taskDirectory(cwd, task.cwd);
-        const session = await this.open({ id, directory, depth, parentId, connected, model: task.model, thinking: task.thinking,
+        const session = await this.open({ id, directory, depth, connected, model: task.model, thinking: task.thinking,
           sessionManager: SessionManager.create(directory, join(this.profileDirectory, 'runs')) });
         // One short line without brackets, so the `[id · title]` head of its reports stays parseable and small.
         const title = oneLine(task.title ?? '').replace(/[[\]]/g, '').trim().slice(0, 128).trimEnd();
@@ -328,6 +346,7 @@ export class Children {
         signal?.throwIfAborted();
         if (cancelled()) throw new Error('Parent or profile is stopping.');
       }
+      return { launched, adopted: ready(launched[0].info) };
     } catch (error) {
       for (const child of launched) {
         await this.shutdown(child.session); // Extensions such as MCP close their connections and stop their server processes.
@@ -339,12 +358,11 @@ export class Children {
       }
       throw error;
     } finally { this.launching -= reserved; }
-    return launched;
   }
   /** Builds a child session with the same prompt, tools and extensions whether it is new or resumed. */
-  private async open(o: { id: string; directory: string; depth: number; parentId?: string; connected: boolean; model: Model<Api>;
+  private async open(o: { id: string; directory: string; depth: number; connected: boolean; model: Model<Api>;
     thinking?: ModelChoice['thinking']; sessionManager: SessionManager }) {
-    const { id, directory, depth, parentId, connected } = o;
+    const { id, directory, depth, connected } = o;
     const { subagentLevels, maxAgents, memorySearch } = this.settings, delegates = level({ depth, connected }) < subagentLevels;
     // The user's settings list their installed packages; a copy in memory keeps the child from writing them back.
     const settingsManager = SettingsManager.inMemory({ ...SettingsManager.create(directory, getAgentDir()).getSettings(),
@@ -395,7 +413,7 @@ export class Children {
         ...(memorySearch ? [searchTool(() => this.memory)] : []),
         ...(connected ? [] : [this.peersTool(id)]),
         ...(delegates ? [...this.delegationTools(id, directory, subagentLevels, maxAgents), modelsTool(provider => this.models(provider))] : []),
-        this.parentTool(id, parentId, connected),
+        this.parentTool(id, connected),
       ],
       excludeTools: delegates ? [] : ['spawn', 'tell', 'models'],
     });
@@ -417,22 +435,22 @@ export class Children {
   }
   private delegationTools(parentId: string, cwd: string, levels: number, maxAgents: number) {
     return [{ name: 'spawn', label: 'Delegate task', description: `Delegate parts of your task. Results arrive automatically after this run; never poll or sleep waiting. models() lists the ids a task's model may name. Maximum depth ${levels} and ${maxAgents} active agents per profile.`,
-      parameters: Type.Object({ tasks: TASKS }),
-      execute: async (_id: string, args: { tasks: Task[] }, signal?: AbortSignal) => result(await this.start(args.tasks, cwd, signal, parentId)),
+      parameters: SPAWN,
+      execute: async (_id: string, args: Static<typeof SPAWN>, signal?: AbortSignal) => result(await this.start(args.tasks, cwd, signal, parentId, args.adopt)),
     }, { name: 'tell', label: 'Guide child', description: 'Send guidance to one of your direct children. A finished child is resumed with its earlier conversation, and its new report arrives automatically.',
       parameters: Type.Object({ id: Type.String(), message: Type.String() }),
       execute: async (_id: string, args: { id: string; message: string }) => result(await this.guide(parentId, args.id, args.message)),
     }];
   }
   /** Lets a child message its parent mid-run, the way tell lets the parent guide it. */
-  private parentTool(id: string, initialParent: string | undefined, connected: boolean) {
-    return { name: 'tell_parent', label: initialParent ? 'Message parent agent' : 'Message main agent',
-      description: `Send ${initialParent ? 'your parent agent' : 'the main agent'} a question or important finding while you keep working. Its reply can arrive as guidance; continue useful work instead of polling. Your final answer is delivered automatically.`,
+  private parentTool(id: string, connected: boolean) {
+    return { name: 'tell_parent', label: 'Message parent agent',
+      description: `Send your current parent a question or important finding while you keep working. Its reply can arrive as guidance; continue useful work instead of polling. Your final answer is delivered automatically.`,
       parameters: Type.Object({ message: Type.String() }), execute: async (_id: string, args: { message: string }) => {
         const message = args.message.trim();
         if (!message) throw new Error('Message is empty.');
         const run = this.history.records.get(id);
-        const parentId = run ? run.parentId : initialParent;
+        const parentId = run?.parentId;
         const text = `${reportHead(run ?? { id })} ${connected ? 'Connected agent message' : 'Message from subagent (still running)'}: ${message}`;
         if (!await this.toParent(parentId, text)) throw new Error('Your parent is no longer running.');
         return result(parentId ? `Message sent to parent ${parentId}.` : 'Message sent to the main agent.');
@@ -649,6 +667,7 @@ export class Children {
         }
       } finally {
         await this.shutdown(session);
+        if (live.adoption) await abortable(live.adoption, this.deferring.signal);
         // A failed dispose must neither keep the slot taken nor drop the report below.
         this.dispose(session); this.running.delete(info.id);
       }
@@ -687,7 +706,21 @@ export class Children {
     live.batch = undefined; // A pause spends the slot just like a final answer.
     const report = { id, text: answer };
     const reports = batch ? batch.collect(report, parentId ? undefined : this.options.hold) : [report];
+    if (reports) await this.dispatch(parentId, reports, batch);
+  }
+  private detach(child: RunInfo, owner?: string, nextBatch?: ReportBatch) {
+    const live = this.running.get(child.id);
+    // A finished worker has left the live map, but its siblings can still be holding its report.
+    const batch = live ? live.batch : [...this.running.values()].find(run => run.batch?.holds(child.id))?.batch;
+    if (live) live.batch = nextBatch;
+    if (owner) this.running.get(owner)?.wake?.();
+    const reports = batch?.drop(child.id);
     if (!reports) return;
+    const work = this.dispatch(owner, reports, batch).catch(error => this.warn(`Could not flush reports: ${String(error)}`))
+      .finally(() => { this.completions.delete(work); this.changed(); });
+    this.completions.add(work);
+  }
+  private async dispatch(parentId: string | undefined, reports: ChildReport[], batch?: ReportBatch) {
     if (parentId && !this.history.records.get(parentId)?.window) return this.queueReports(parentId, reports);
     const text = reports.map(r => r.text).join('\n\n'), count = batch ? reports.length : undefined;
     if (this.closing) this.memory.append('work', text);
@@ -815,7 +848,7 @@ export class Children {
     let reserved = true;
     try {
       // No thinking level: the session restores the one it ran with.
-      const session = await this.open({ id, directory: run.cwd, depth: run.depth, parentId: run.parentId, connected: false, model, sessionManager: manager });
+      const session = await this.open({ id, directory: run.cwd, depth: run.depth, connected: false, model, sessionManager: manager });
       // stop() cannot see this child until it is registered, so a parent stopped meanwhile must cancel it here.
       const parent = run.parentId ? this.parentRun(run.parentId) : undefined;
       if (this.closing || run.parentId && (!parent || !['running', 'waiting', 'paused'].includes(parent.state))) {
@@ -1025,7 +1058,7 @@ export class Children {
     const model = this.find(run.model);
     if (!model) throw new Error(`its model ${run.model} is not available`);
     // No thinking level: the session restores the one it ran with.
-    const opening = this.open({ id: run.id, directory: run.cwd, depth: run.depth, parentId: run.parentId, connected: true, model, sessionManager });
+    const opening = this.open({ id: run.id, directory: run.cwd, depth: run.depth, connected: true, model, sessionManager });
     await abortable(opening, signal);
     if (signal.aborted) {
       void opening.then(async session => { await this.shutdown(session); this.dispose(session); }, () => {});

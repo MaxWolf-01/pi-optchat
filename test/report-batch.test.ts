@@ -26,3 +26,12 @@ test('a report needs an unfilled slot in a nonempty batch', () => {
   assert.throws(() => batch.collect({ id: 'a', text: 'Again' }), /already reported/);
   assert.deepEqual(batch.collect(b), [a, b]);
 });
+
+test('detaching workers frees the original group and never emits an empty report', () => {
+  const batch = new ReportBatch(['a', 'b', 'c']);
+  const done = { id: 'b', text: 'done' };
+  assert.equal(batch.collect(done), undefined);
+  assert.equal(batch.drop('a'), undefined);
+  assert.deepEqual(batch.drop('c'), [done]);
+  assert.equal(new ReportBatch(['a']).drop('a'), undefined);
+});

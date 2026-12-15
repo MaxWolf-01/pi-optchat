@@ -283,7 +283,7 @@ export class AgentView implements Component, Focusable {
     let input: string[];
     if (this.canMessage) input = this.editor.render(width);
     else if (live) input = [color('dim', ' Stopping…')];
-    else input = run ? [color('borderMuted', '─'.repeat(width)), color('dim', ` ${run.state === 'completed' ? 'Finished' : `Ended (${run.state})`}. ${run.parentId ? 'Its report went to the agent that started it.' : 'Its report went to the main agent.'}`)] : [];
+    else input = run ? [color('borderMuted', '─'.repeat(width)), color('dim', ` ${run.state === 'completed' ? 'Finished' : `Ended (${run.state})`}. ${run.parentId ? 'Its report went to its parent agent.' : 'Its report went to the main agent.'}`)] : [];
     const pending = (run?.guidance ?? []).filter(g => g.state !== 'delivered');
     // Only the conversation gives way to the controls: at most three pending lines, then a count.
     const queued = pending.slice(-3).map(g => color(g.state === 'queued' ? 'muted' : 'warning',

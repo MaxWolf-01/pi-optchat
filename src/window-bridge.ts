@@ -1,7 +1,7 @@
 import { chmodSync } from 'node:fs';
 import { createServer, type Socket } from 'node:net';
 import { Value } from 'typebox/value';
-import { INTERRUPTED, TASKS, type Children } from './agents.ts';
+import { INTERRUPTED, SPAWN, type Children } from './agents.ts';
 import type { AgentMessage } from '@earendil-works/pi-agent-core';
 import { record } from './core/cache.ts';
 import { checkPatch, checkSocketPath, isWindows, profileSocket, removeStaleSocket, type ConfigPatch } from './profiles.ts';
@@ -133,8 +133,10 @@ export async function serveWindows(directory: string, children: Children, availa
               ready();
               let tasks: unknown;
               try { tasks = JSON.parse(frame.text ?? ''); } catch { tasks = undefined; }
-              if (!Value.Check(TASKS, tasks) || !frame.cwd) throw new Error('Tasks and a working directory are required');
-              send({ kind: 'reply', id: frame.id, text: await children.start(tasks, frame.cwd, controller.signal, child) }); return;
+              // Ordinary spawns still use the bare tasks array, including with older owners.
+              const args = Array.isArray(tasks) ? { tasks } : tasks;
+              if (!Value.Check(SPAWN, args) || !frame.cwd) throw new Error('Tasks and a working directory are required');
+              send({ kind: 'reply', id: frame.id, text: await children.start(args.tasks, frame.cwd, controller.signal, child, args.adopt) }); return;
             }
             if (frame.action === 'tell') {
               ready(); // It may resume a finished child.

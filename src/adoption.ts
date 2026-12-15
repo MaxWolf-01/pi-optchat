@@ -1,0 +1,91 @@
+import type { LiveRun } from './agents.ts';
+import { isRunning, reportHead, type RunHistory, type RunInfo } from './runs.ts';
+import { runLabel } from './transcript.ts';
+import { ReportBatch } from './report-batch.ts';
+
+/** A window is a separate chat, not a branch Main can take over. */
+function targets(history: RunHistory, ids: string[], caller?: string) {
+  const selected = new Set(ids);
+  if (!ids.length || selected.has('')) throw new Error('adopt needs at least one subagent ID.');
+  if (selected.size !== ids.length) throw new Error('Duplicate subagent ID in adopt.');
+  return ids.map(id => {
+    const run = history.records.get(id);
+    if (!run) throw new Error(`No subagent ${id}.`);
+    if (run.connected) throw new Error(`Cannot adopt connected window ${id}.`);
+    const seen = new Set([id]);
+    for (let owner = run.parentId; owner !== caller; owner = history.records.get(owner)?.parentId) {
+      if (!owner || seen.has(owner) || history.records.get(owner)?.connected) throw new Error(`You can only adopt your own descendants, not ${id}.`);
+      seen.add(owner);
+      if (selected.has(owner)) throw new Error(`${id} already moves with ${owner}. Adopt only the root of each subtree.`);
+    }
+    return run;
+  });
+}
+
+/** Hold the last step of completion while the new parent opens. A failed launch simply releases it to its old parent. */
+export class Adoption {
+  private readonly ready = Promise.withResolvers<void>();
+  private readonly moving: LiveRun[] = [];
+  private readonly finished: RunInfo[] = [];
+  constructor(private readonly history: RunHistory, private readonly ids: string[], private readonly caller: string | undefined,
+    private readonly live: (id: string) => LiveRun | undefined) {
+    for (const run of targets(history, ids, caller)) {
+      const child = live(run.id);
+      if (child?.adoption) throw new Error(`${run.id} is already being adopted.`);
+      if (child && !child.completion) throw new Error(`${run.id} is still launching.`);
+      if (child) this.moving.push(child);
+      else this.finished.push(run);
+    }
+    for (const child of this.moving) child.adoption = this.ready.promise;
+  }
+  release() {
+    for (const child of this.moving) child.adoption = undefined;
+    this.ready.resolve();
+  }
+  /** Rebase finished descendants too: tell can reopen them with the same ID and depth. */
+  plan(parentDepth: number, limit: number) {
+    if (parentDepth >= limit) throw new Error(`Adoption needs at least ${parentDepth + 1} subagent levels. This profile allows ${limit}.`);
+    return this.moving.flatMap(({ info }) => {
+      const delta = parentDepth + 1 - info.depth;
+      return [info, ...this.history.descendants(info.id)].map(run => {
+        const depth = run.depth + delta;
+        if (depth > limit) throw new Error(`Adopting ${info.id} needs at least ${depth} subagent levels. This profile allows ${limit}.`);
+        return { run, root: run === info, depth, before: { depth: run.depth, parentId: run.parentId } };
+      });
+    });
+  }
+  /** Recheck after opening: the tree can change while a session loads. No await between validation and transfer. */
+  commit(parent: RunInfo, limit: number, grouped: boolean, detach: (child: RunInfo, owner?: string, nextBatch?: ReportBatch) => void) {
+    targets(this.history, this.ids, this.caller);
+    for (const child of this.moving) if (this.live(child.info.id) !== child) throw new Error(`${child.info.id} changed during adoption. Try again.`);
+    for (const run of this.finished) if (this.live(run.id) || run !== this.history.records.get(run.id)) throw new Error(`${run.id} resumed during adoption. Try again.`);
+    const changes = this.plan(parent.depth, limit);
+    const previous = this.moving.map(child => ({ child, owner: child.info.parentId }));
+    // execute() and the session's tools share these records. Don't swap them out for copies.
+    let saved = 0;
+    try {
+      for (const { run, root, depth } of changes) {
+        if (root) run.parentId = parent.id;
+        run.depth = depth;
+        this.history.save(run);
+        saved++;
+      }
+    } catch (error) {
+      for (const { run, before } of changes) Object.assign(run, before);
+      for (const { run } of changes.slice(0, saved)) {
+        try { this.history.save(run); } catch { /* Preserve the original write error. */ }
+      }
+      throw error;
+    }
+    // Paused children have spent their slot. Runs finishing during launch deliver immediately, outside the new group.
+    const working = this.moving.filter(child => isRunning(child.info));
+    const batch = grouped && working.length ? new ReportBatch(working.map(child => child.info.id)) : undefined;
+    // Remove inline results first, before the last moving worker can flush them to the old parent.
+    for (const run of this.finished) detach(run, run.parentId);
+    for (const { child, owner } of previous) detach(child.info, owner, working.includes(child) ? batch : undefined);
+    return [
+      ...this.moving.map(({ info }) => `You now manage ${runLabel(info)} (${info.state}). ${info.state === 'paused' ? 'Waiting for guidance; tell resumes it.' : 'Its report will come to you automatically.'}`),
+      ...this.finished.map(run => `${reportHead(run)} Already finished; do not wait for another report. ${run.report ?? run.state}`),
+    ].join('\n');
+  }
+}

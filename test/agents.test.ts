@@ -9,6 +9,7 @@ import { Children, taskDirectory } from '../src/agents.ts';
 import { STEERABLE } from '../src/prompts.ts';
 import type { Settings } from '../src/settings.ts';
 import { Memory } from '../src/memory.ts';
+import { PendingReports } from '../src/pending-reports.ts';
 import { RunHistory } from '../src/runs.ts';
 import { emptyUsage, UsageLedger } from '../src/usage.ts';
 import { runTranscript, textContent, withoutFullChat } from '../src/transcript.ts';
@@ -561,7 +562,7 @@ test('a child stopped before its first request ends stopped without running its 
 });
 
 /** Children whose model works on its task until aborted, and answers any later message at once. */
-async function busyChildren(dir: string, reports: string[], options: { settings?: () => Partial<Settings>; onReport?: (text: string) => void } = {}) {
+async function busyChildren(dir: string, reports: string[], options: { settings?: () => Partial<Settings>; onReport?: (text: string) => void; hold?: (batch: string, texts: string[]) => void } = {}) {
   const runtime = await ModelRuntime.create({ authPath: join(dir, 'auth.json'), modelsPath: null, modelsStorePath: join(dir, 'models-cache.json'), refreshOnCreate: false });
   const asked: string[][] = [];
   runtime.registerProvider('optchat-test', {
@@ -591,21 +592,182 @@ async function busyChildren(dir: string, reports: string[], options: { settings?
   });
   const memory = new Memory(join(dir, 'profile'), async input => input.source.slice(0, 100), () => {});
   const children = new Children(memory, new ModelRegistry(runtime), () => ({ provider: 'optchat-test', model: 'child', thinking: 'minimal' }), () => '',
-    async text => { reports.push(withoutFullChat(text)); options.onReport?.(text); }, () => {}, join(dir, 'profile'), { settings: options.settings ?? nested, createSession: options => createAgentSession({ ...options, modelRuntime: runtime }) });
+    async text => { reports.push(withoutFullChat(text)); options.onReport?.(text); }, () => {}, join(dir, 'profile'), { settings: options.settings ?? nested, hold: options.hold, createSession: options => createAgentSession({ ...options, modelRuntime: runtime }) });
   return { children, asked, memory };
 }
+
+const coordinate = async (children: Children, dir: string, ids: string[], caller?: string) => {
+  const result = await children.start([{ task: 'coordinate' }], dir, undefined, caller, ids);
+  return /^Started: (\w+)\./.exec(result)![1];
+};
+
+test('adoption flushes the old group and delivers a fresh group in adoption order, with live peers and tell rights', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'optchat-adopt-batch-'));
+  const reports: string[] = [];
+  const journal = new PendingReports(dir);
+  const { children, asked, memory } = await busyChildren(dir, reports, { settings: () => ({ ...nested(), groupReports: true }), hold: journal.hold.bind(journal) });
+  try {
+    const [a, b, c] = await children.spawn([{ task: 'a' }, { task: 'b' }, { task: 'c' }], dir);
+    const [other] = await children.spawn([{ task: 'other' }], dir);
+    await until(() => asked.length === 4);
+    const finish = async (id: string) => {
+      const child = children.live(id)!;
+      await children.stop(id);
+      await child.completion;
+    };
+    await finish(b);
+    assert.equal(journal.length, 1);
+    assert.equal(reports.length, 0);
+    const boss = await coordinate(children, dir, [c, a]);
+    await until(() => asked.length === 5);
+    assert.equal(reports.length, 1);
+    assert.ok(reports[0].startsWith(`[${b}]`));
+    assert.deepEqual(new PendingReports(dir).ready, [], 'moving the first child did not orphan its old journal entry');
+    const call = async (id: string, name: string, args = {}) => textContent((await children.live(id)!.session.agent.state.tools.find(t => t.name === name)!.execute('test', args)).content);
+    assert.equal(await call(a, 'peers'), `${c} "c" · running · ${dir}`);
+    assert.equal(await call(other, 'peers'), `${boss} "coordinate" · running · ${dir}`);
+    assert.match(await call(boss, 'tell', { id: a, message: 'Review.' }), /queued/);
+    await finish(a);
+    assert.deepEqual(children.live(boss)!.pendingReports, []);
+    await finish(c);
+    const queued = children.live(boss)!.pendingReports;
+    assert.equal(queued.length, 1);
+    assert.match(queued[0], new RegExp(`^\\[${c}\\].*\\[${a}\\]`, 's'));
+    assert.equal(reports.length, 1);
+    await assert.rejects(children.tell(a, 'Resume.'), /Only .*parent/);
+    assert.match(await children.guide(boss, a, 'Resume.'), /resumed/);
+    await until(() => queued.length === 2);
+    assert.ok(queued[1].includes('Now doing: Resume.'));
+  } finally { await children.close(); await memory.close(); removeDir(dir); }
+});
+
+test('adopting a whole group gives its held result to the coordinator, not Main', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'optchat-adopt-held-'));
+  const reports: string[] = [];
+  const journal = new PendingReports(dir);
+  const { children, asked, memory } = await busyChildren(dir, reports, { settings: () => ({ ...nested(), groupReports: true }), hold: journal.hold.bind(journal) });
+  try {
+    const [a, b] = await children.spawn([{ task: 'first' }, { task: 'second' }], dir);
+    await until(() => asked.length === 2);
+    await children.tell(a, 'first line\nsecond line');
+    await children.interrupt(a);
+    await until(() => journal.length === 1);
+    const boss = await coordinate(children, dir, [a, b]);
+    await until(() => asked.length === 4);
+    assert.deepEqual(reports, [], 'moving b must not flush a to Main');
+    assert.deepEqual(new PendingReports(dir).ready, [], 'no duplicate on restart');
+    const prompt = textContent(children.messages(boss).find(m => m.role === 'user')!.content);
+    assert.match(prompt, /first line\nsecond line/);
+    assert.equal(prompt.split(`[${a}]`).length, 2);
+  } finally { await children.close(); await memory.close(); removeDir(dir); }
+});
+
+test('an already sent result is included in the task context; finishing during launch goes only to the new parent', async t => {
+  const dir = mkdtempSync(join(tmpdir(), 'optchat-adopt-finish-'));
+  const reports: string[] = [];
+  const { children, asked, memory } = await busyChildren(dir, reports, { settings: () => ({ ...nested(), groupReports: true }) });
+  const gate = Promise.withResolvers<void>();
+  try {
+    const [done] = await children.spawn([{ task: 'done' }], dir);
+    const [ending, busy] = await children.spawn([{ task: 'ending' }, { task: 'busy' }], dir);
+    await until(() => asked.length === 3);
+    await children.stop(done);
+    await until(() => reports.length === 1);
+    t.mock.method(memory, 'settle', () => gate.promise);
+    const started = coordinate(children, dir, [done, ending, busy]);
+    await children.stop(ending);
+    await until(() => children.live(ending)?.info.state === 'stopped');
+    gate.resolve();
+    const boss = await started;
+    await until(() => asked.length === 4 && children.live(boss)?.pendingReports.length === 1);
+    assert.match(textContent(children.messages(boss).find(m => m.role === 'user')!.content), new RegExp(`\\[${done}\\] Already finished.*Stopped by the user`));
+    assert.ok(children.live(boss)!.pendingReports[0].startsWith(`[${ending}]`));
+    assert.equal(reports.length, 1, 'neither result was sent again to Main');
+  } finally { gate.resolve(); await children.close(); await memory.close(); removeDir(dir); }
+});
+
+test('a failed adoption releases a finishing worker to its original parent', async t => {
+  const dir = mkdtempSync(join(tmpdir(), 'optchat-adopt-cancel-'));
+  const reports: string[] = [];
+  const { children, asked, memory } = await busyChildren(dir, reports);
+  const gate = Promise.withResolvers<void>();
+  try {
+    const [a] = await children.spawn([{ task: 'a' }], dir);
+    await until(() => asked.length === 1);
+    t.mock.method(memory, 'settle', () => gate.promise);
+    const started = coordinate(children, dir, [a]);
+    await children.stop(a);
+    await until(() => children.live(a)?.info.state === 'stopped');
+    gate.reject(new Error('Cancelled'));
+    await assert.rejects(started, /Cancelled/);
+    await until(() => reports.length === 1);
+    assert.ok(reports[0].startsWith(`[${a}]`));
+  } finally { gate.resolve(); await children.close(); await memory.close(); removeDir(dir); }
+});
+
+test('moving a subtree rebases all depths, wakes a former parent and persists ownership through restart', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'optchat-adopt-depth-'));
+  const { children, asked, memory } = await busyChildren(dir, []);
+  try {
+    const [a] = await children.spawn([{ task: 'a' }], dir);
+    const [b] = await children.spawn([{ task: 'b' }], dir, undefined, a);
+    await until(() => asked.length === 2);
+    const boss = await coordinate(children, dir, [a]);
+    assert.equal(children.live(a)?.info.depth, 2);
+    assert.equal(children.live(b)?.info.depth, 3);
+    await assert.rejects(children.spawn([{ task: 'too deep' }], dir, undefined, b), /depth limit/);
+    await children.tell(a, 'Wait for b.');
+    await children.interrupt(a);
+    await until(() => children.live(a)?.info.state === 'waiting');
+    const boss2 = await coordinate(children, dir, [b]);
+    await until(() => !children.live(a));
+    assert.equal(children.live(b)?.info.depth, 2);
+    assert.ok(children.live(boss)!.pendingReports[0].startsWith(`[${a}]`));
+    await children.stop(boss);
+    assert.equal(children.live(b)?.info.state, 'running');
+    await until(() => children.live(boss2)?.session.isStreaming === true);
+    await children.close();
+    const saved = new RunHistory(join(dir, 'profile')).records;
+    assert.equal(saved.get(b)?.parentId, boss2);
+    assert.equal(saved.get(b)?.depth, 2);
+    assert.ok(saved.get(b)?.cutOff && saved.get(boss2)?.cutOff);
+  } finally { await children.close(); await memory.close(); removeDir(dir); }
+});
+
+test('adoption rejects ambiguous, unrelated and too-deep moves without stealing a child', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'optchat-adopt-invalid-'));
+  let levels = 2;
+  const { children, memory } = await busyChildren(dir, [], { settings: () => ({ subagentLevels: levels }) });
+  try {
+    const [parent, peer] = await children.spawn([{ task: 'parent' }, { task: 'peer' }], dir);
+    const [child] = await children.spawn([{ task: 'child' }], dir, undefined, parent);
+    await assert.rejects(children.start([{ task: '1' }, { task: '2' }], dir, undefined, undefined, [parent]), /exactly one/);
+    await assert.rejects(coordinate(children, dir, []), /at least one/);
+    await assert.rejects(coordinate(children, dir, [child, child]), /Duplicate/);
+    await assert.rejects(coordinate(children, dir, ['missing']), /No subagent/);
+    await assert.rejects(coordinate(children, dir, [parent, child]), /subtree/);
+    for (const id of [parent, child, peer]) await assert.rejects(coordinate(children, dir, [id], child), /own descendants/);
+    await assert.rejects(coordinate(children, dir, [peer, parent]), /at least 3 subagent levels/);
+    levels = 1;
+    await assert.rejects(coordinate(children, dir, [peer]), /at least 2 subagent levels/);
+    assert.equal(children.live(peer)!.info.parentId, undefined);
+    assert.equal(children.live(child)!.info.parentId, parent);
+    assert.deepEqual(children.ids, [parent, peer, child]);
+  } finally { await children.close(); await memory.close(); removeDir(dir); }
+});
 
 test('a child steers its current parent mid-run and queues its final report separately', async () => {
   const dir = mkdtempSync(join(tmpdir(), 'optchat-routing-'));
   const reports: string[] = [];
   const { children, asked, memory } = await busyChildren(dir, reports);
   try {
-    const [worker, boss] = await children.spawn([{ task: 'work' }, { task: 'coordinate' }], dir);
-    await until(() => asked.length === 2);
-    const child = children.live(worker)!, parent = children.live(boss)!;
+    const [worker] = await children.spawn([{ task: 'work' }], dir);
+    const child = children.live(worker)!;
     const tool = child.session.agent.state.tools.find(t => t.name === 'tell_parent')!;
     // The session and its tools already exist when ownership changes.
-    child.info.parentId = boss;
+    const boss = await coordinate(children, dir, [worker]);
+    await until(() => asked.length === 2);
+    const parent = children.live(boss)!;
     const response = await tool.execute('question', { message: 'Which file?' });
     assert.equal(textContent(response.content), `Message sent to parent ${boss}.`);
     assert.deepEqual(parent.session.getSteeringMessages(), [`[${worker}] Message from subagent (still running): Which file?`]);
@@ -720,7 +882,7 @@ test('a stopped agent\'s report says who stopped it and that tell resumes it', a
     await children.stop(boss);
     await until(() => report(boss) !== undefined && children.history.records.get(worker)?.state === 'stopped');
     assert.match(report(boss)!, /Stopped by the user\./);
-    assert.match(children.history.records.get(worker)?.report ?? '', /^Stopped because the agent that started it stopped or ended\./, 'a descendant records why it stopped');
+    assert.match(children.history.records.get(worker)?.report ?? '', /^Stopped because its parent agent stopped or ended\./, 'a descendant records why it stopped');
 
     assert.equal(await children.interrupt(idle), 'paused');
     await until(() => children.history.records.get(idle)?.state === 'paused');
@@ -745,7 +907,7 @@ test('a child still at work when its parent\'s run throws is stopped, and its re
     await until(() => !children.active);
     assert.equal(children.history.records.get(boss)?.state, 'failed');
     assert.equal(children.history.records.get(worker)?.state, 'stopped');
-    assert.match(children.history.records.get(worker)?.report ?? '', /^Stopped because the agent that started it stopped or ended\./, 'not taken for a user stop');
+    assert.match(children.history.records.get(worker)?.report ?? '', /^Stopped because its parent agent stopped or ended\./, 'not taken for a user stop');
   } finally { await children.close(); removeDir(dir); }
 });
 

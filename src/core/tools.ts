@@ -35,30 +35,34 @@ export function runPage(text: string, offset = 0, limit = PAGE) {
   return `${text.slice(from, to)}\n[characters ${from}-${to} of ${text.length}${to < text.length ? `; go on with offset ${to}` : ''}]`;
 }
 
+export type GetMemory = (signal?: AbortSignal) => Memory | Promise<Memory>;
+export type PageRequest = { offset?: number; limit?: number };
+export type RunText = string | { page: string } | undefined;
+
 /** `runs`, for a host with subagents, gives one's transcript by run id, live or finished, as the host writes it; undefined for
- * no such run. Without it, zoom says nothing of runs. */
-export function memoryTools(memory: () => Memory, runs?: (id: string) => string | undefined) {
+ * no such run. A host can return an already formatted `runPage` instead of transferring the full transcript. */
+export function memoryTools(memory: GetMemory, runs?: (id: string, page: PageRequest, signal?: AbortSignal) => RunText | Promise<RunText>) {
   return [
     { name: 'zoom', label: 'Zoom memory', description: `Open the line id+n of the view into the two lines of n/2 under it; n = 1 (the default) gives the message whole. A message over ${PAGE.toLocaleString('en-US')} characters comes in pages; offset and limit (characters) read any part of it, and are not needed for a shorter one. A message's images come back with it.${runs ? ' zoom("<run id>") gives a subagent\'s whole chat so far, in the same pages.' : ''}`,
       parameters: zoomParameters,
-      async execute(_id: string, { id, n = 1, offset, limit }: Static<typeof zoomParameters>) {
+      async execute(_id: string, { id, n = 1, offset, limit }: Static<typeof zoomParameters>, signal?: AbortSignal) {
         if (typeof id === 'string') {
-          const transcript = runs?.(id);
-          if (transcript !== undefined) return result(runPage(transcript, offset, limit));
+          const transcript = await runs?.(id, { offset, limit }, signal);
+          if (transcript !== undefined) return result(typeof transcript === 'string' ? runPage(transcript, offset, limit) : transcript.page);
           // A model may quote a message id; eight digits can be a run id (Pi's are eight hex digits), so those never open a message.
           if (!/^\d+$/.test(id) || (runs && id.length === 8)) throw new Error(runs ? `No run ${id}.` : `No message ${id}.`);
         }
-        const m = memory(), text = m.zoom(Number(id), n, offset, limit), page = result(text);
+        const m = await memory(signal), text = m.zoom(Number(id), n, offset, limit), page = result(text);
         // A message's images come back with its text, as read returns a PNG; summaries stay text.
         return n === 1 ? { ...page, content: [...page.content, ...await loadImages(m.store, text)] } : page;
       } },
     { name: 'date', label: 'Memory date', description: 'The date and time of message id.',
       parameters: Type.Object({ id: Type.Integer({ minimum: 0 }) }),
-      async execute(_id: string, args: { id: number }) { return result(memory().date(args.id)); } },
+      async execute(_id: string, args: { id: number }, signal?: AbortSignal) { return result((await memory(signal)).date(args.id)); } },
   ] as const;
 }
 
-export const searchTool = (memory: () => Memory) => ({ name: 'search', label: 'Search memory',
+export const searchTool = (memory: GetMemory) => ({ name: 'search', label: 'Search memory',
   description: `Find the original messages that contain text (plain text, any case), newest first, ${SEARCH_PAGE} at a time; before: id continues with older ones. zoom(id, 1) gives a hit whole.`,
   parameters: Type.Object({ text: Type.String({ minLength: 1 }), before: Type.Optional(Type.Integer({ minimum: 0 })) }),
-  async execute(_id: string, args: { text: string; before?: number }) { return result(searchPage(memory(), args.text, args.before)); } });
+  async execute(_id: string, args: { text: string; before?: number }, signal?: AbortSignal) { return result(searchPage(await memory(signal), args.text, args.before)); } });

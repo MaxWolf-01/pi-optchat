@@ -1,6 +1,6 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { createAssistantMessageEventStream, type AssistantMessage } from '@earendil-works/pi-ai';
@@ -12,6 +12,7 @@ import { Children } from '../src/agents.ts';
 import { resumeCutOff } from '../src/files.ts';
 import { serveWindows } from '../src/window-bridge.ts';
 import { Memory } from '../src/memory.ts';
+import { MemoryReplica } from '../src/memory-replica.ts';
 import type { Settings } from '../src/settings.ts';
 import { emptyUsage } from '../src/usage.ts';
 import { runTranscript, textContent, withoutFullChat } from '../src/transcript.ts';
@@ -70,7 +71,7 @@ async function setup(prefix: string, now = Date.now) {
   });
   const memory = new Memory(dir, async input => input.source.slice(0, 100), () => {});
   const reports: string[] = [], warnings: string[] = [];
-  const make = (parentSession: string, settings: () => Partial<Settings> = nested) => new Children(memory, new ModelRegistry(runtime), () => ({ provider: 'optchat-test', model: 'child', thinking: 'minimal' }), () => '',
+  const make = (parentSession: string, settings: () => Partial<Settings> = nested, replica?: MemoryReplica) => new Children(replica ?? memory, new ModelRegistry(runtime), () => ({ provider: 'optchat-test', model: 'child', thinking: 'minimal' }), () => '',
     async text => { reports.push(withoutFullChat(text)); }, text => warnings.push(text), dir, { settings, parentSession, now, createSession: async options => {
       await hooks.beforeSession?.();
       const created = await createAgentSession({ ...options, modelRuntime: runtime });
@@ -88,6 +89,24 @@ async function setup(prefix: string, now = Date.now) {
 const users = (children: Children, id: string) => children.messages(id).filter(m => m.role === 'user').map(m => textContent(m.content));
 
 const hour = 60 * 60 * 1000;
+
+test('a worker launches before sync and logs guidance and deletion away from the replica', async () => {
+  const { dir, make, requests, cleanup } = await setup('optchat-worker-');
+  const events: string[] = [], seed = '<chat>\n0+2|frozen\n</chat>';
+  const replica = new MemoryReplica(join(dir, 'replica'), seed, (kind, text) => events.push(`${kind}: ${text}`));
+  const worker = make('satellite', nested, replica);
+  try {
+    const [id] = await worker.spawn([{ task: 'check' }], dir);
+    await until(() => !worker.active);
+    assert.ok(requests[0][0].startsWith(seed));
+    await worker.resumeByUser(id, 'more');
+    await until(() => !worker.active);
+    await worker.remove(id);
+    await worker.close();
+    assert.deepEqual(events, [`user: Direct guidance to subagent [${id}]: more`, `work: [${id}] deleted by the user`]);
+    assert.equal(existsSync(join(dir, 'replica')), false);
+  } finally { await cleanup(worker); }
+});
 
 test('only a cold resume replaces the view; tool steps and a warm reopen keep the new prefix out of zoom', async () => {
   let now = Date.now();

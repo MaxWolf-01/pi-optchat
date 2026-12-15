@@ -5,9 +5,9 @@ import type { AgentMessage } from '@earendil-works/pi-agent-core';
 import { atomicWrite } from './store.ts';
 import { record } from './core/cache.ts';
 import { COMPLETED_TYPE, HANDOFF_TYPE, MAIN_GUIDANCE, REPORT_TYPE, textContent } from './transcript.ts';
-import { isFinishReason, readRun, type FinishReason, type Guidance, type RunInfo, type RunState } from './run-record.ts';
+import { isFinishReason, readRuns, isActiveRun, placement, type FinishReason, type Guidance, type RunInfo, type RunState } from './run-record.ts';
 
-export { readRun, runStates, type FinishReason, type Guidance, type RunInfo, type RunState } from './run-record.ts';
+export { isActiveRun, placement, readRun, runStates, type FinishReason, type Guidance, type RunInfo, type RunState } from './run-record.ts';
 
 /** How a run's reports and messages start: `[id]`, or `[id · title]` (see `HEAD` in report-message.ts). */
 export const reportHead = (run: { id: string; title?: string }) => `[${run.id}${run.title ? ` · ${run.title}` : ''}]`;
@@ -26,7 +26,6 @@ export function transition(run: RunInfo, to: RunState) {
   if (run.state !== to && !moves[run.state].includes(to)) return false;
   run.state = to; return true;
 }
-export const isActiveRun = (run: RunInfo) => run.state === 'running' || run.state === 'waiting' || run.state === 'stopping' || run.state === 'paused';
 /** Live and working: a paused run is neither running nor finished. */
 export const isRunning = (run: RunInfo) => isActiveRun(run) && run.state !== 'paused';
 /** Messages queued for a run that it never read. */
@@ -44,8 +43,6 @@ export function alive(pid: number) {
  * `receives`: the window handles incoming `message` events from the owner (absent on pi-optchat 0.12.2 and earlier).
  * `completing`: `/complete` is already writing its handoff, so the owner must not send it guidance or reports. */
 export type RemoteWindow = Pick<RunInfo, 'id' | 'task' | 'cwd' | 'model' | 'thinking' | 'title'> & NonNullable<RunInfo['window']> & { receives?: boolean; completing?: boolean };
-/** A connected window still running in a Pi process of its own: only it can end its conversation. */
-export const runsElsewhere = (run: RunInfo) => !!run.window && isActiveRun(run);
 export function isRemoteWindow(value: unknown): value is RemoteWindow {
   return record(value) && ['id', 'task', 'cwd', 'model', 'thinking'].every(k => typeof value[k] === 'string') && /^[a-zA-Z0-9-]+$/.test(String(value.id))
     && Number.isSafeInteger(value.pid) && (value.title === undefined || typeof value.title === 'string')
@@ -56,7 +53,7 @@ export function isRemoteWindow(value: unknown): value is RemoteWindow {
 }
 /** Only the run's own conversation (see `RunInfo.window`). Once a window ends, only read the copy: Pi can reuse the live file. */
 export function runMessages(run: RunInfo): AgentMessage[] {
-  const file = run.sessionFile ?? (runsElsewhere(run) ? run.window?.session : undefined);
+  const file = run.sessionFile ?? (placement(run) === 'window' ? run.window?.session : undefined);
   if (!file || !existsSync(file)) return [];
   const messages = sessionMessages(file), after = run.window?.after;
   return after === undefined ? messages : messages.filter(message => message.timestamp >= after);
@@ -119,7 +116,11 @@ export function sessionMessages(file: string): AgentMessage[] {
 }
 
 /** Top-level subagents share the same main agent across Pi sessions. Connected windows are parents, not peers. */
-export const isSibling = (a: RunInfo, b: RunInfo) => a.id !== b.id && !a.connected && !b.connected && a.parentId === b.parentId;
+export const isSibling = (a: RunInfo, b: RunInfo) => a.id !== b.id && !a.connected && !b.connected && a.machine === b.machine && a.parentId === b.parentId;
+
+export function requireLocal(run: RunInfo) {
+  if (placement(run) === 'machine') throw new Error(`${run.id} runs on ${run.machine} and cannot be managed locally.`);
+}
 
 /** Metadata sits beside the SDK's canonical child transcripts, inside this profile. */
 export class RunHistory {
@@ -129,10 +130,10 @@ export class RunHistory {
   constructor(profileDirectory: string) {
     this.directory = join(profileDirectory, 'runs');
     const files = existsSync(this.directory) ? readdirSync(this.directory) : [];
-    for (const file of files.filter(f => f.endsWith('.optchat.json'))) {
+    for (const run of readRuns(profileDirectory, warning => this.warnings.push(warning))) {
+      this.records.set(run.id, run);
+      if (placement(run) === 'machine') continue;
       try {
-        const run = readRun(profileDirectory, file.slice(0, -'.optchat.json'.length));
-        this.records.set(run.id, run);
         // A window in its own process outlives the owner that registered it: it hands off when it ends, to whoever owns the profile then.
         if (isActiveRun(run) && !(run.window && alive(run.window.pid))) {
           if (run.connected) run.handoff ??= { reason: 'owner-stopped' };
@@ -143,7 +144,7 @@ export class RunHistory {
           for (const g of run.guidance) if (g.state === 'queued') g.state = 'undelivered';
           this.save(run);
         }
-      } catch { this.warnings.push(`Could not read run metadata: ${file}`); }
+      } catch { this.warnings.push(`Could not recover run metadata: ${run.id}`); }
     }
     const known = new Set([...this.records.values()].map(r => r.sessionFile));
     // Make pre-inspector child sessions browsable without pretending to know their parent session.
@@ -162,12 +163,14 @@ export class RunHistory {
     }
   }
   save(run: RunInfo) {
-    atomicWrite(join(this.directory, `${run.id}.optchat.json`), JSON.stringify(run));
+    atomicWrite(join(this.directory, run.machine ? 'remote' : '.', `${run.id}.optchat.json`), JSON.stringify(run));
     this.records.set(run.id, run);
   }
   /** The transcript goes first: left behind, it would come back at the next start as a historical child. */
   remove(id: string) {
-    const file = this.records.get(id)?.sessionFile;
+    const run = this.records.get(id);
+    if (run) requireLocal(run);
+    const file = run?.sessionFile;
     if (file) rmSync(file, { force: true });
     rmSync(join(this.directory, `${id}.optchat.json`), { force: true });
     this.records.delete(id);

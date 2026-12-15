@@ -7,7 +7,7 @@ export { ACCEPTED_BYTES, createCompressor, type CompactorModel, type CompressorO
 export { cachePayload, type CacheOptions } from './cache.ts';
 export { allowSearch, CHILD, COMPACT, CONTINUITY, SEARCH_DOC, TURN_REFRESHED, VIEW_DOC } from './prompts.ts';
 export { boundedMessage, childInput, completedExchange, logMessage, refreshBudget, refreshedRun, refreshPoint, said, textContent, withView, type AnyMessage, type ImageRef } from './messages.ts';
-export { memoryTools, searchTool } from './tools.ts';
+export { memoryTools, runPage, searchTool, type PageRequest } from './tools.ts';
 export { decode, isImage, loadImage, loadImages, ref, refName } from './images.ts';
 export type { ImageContent } from '@earendil-works/pi-ai';
 export { chronological, deduplicate, planImport, runImport, type ImportedEntry, type ImportMode } from './import.ts';

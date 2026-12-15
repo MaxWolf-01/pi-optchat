@@ -15,11 +15,12 @@ import { childView } from './child-view.ts';
 import { expandSkills } from './skills.ts';
 import { noteLimits, noteRefusal } from './limits.ts';
 import type { Memory } from './memory.ts';
+import { childMemory, type ChildMemory } from './memory-replica.ts';
 import type { ReportOptions } from './pending-reports.ts';
 import type { ModelChoice } from './profiles.ts';
 import { cachePayload } from './core/cache.ts';
 import { childInput, splitChildTask } from './core/messages.ts';
-import { alive, runMessages, runsElsewhere, CUT_OFF, reportHead, RunHistory, isActiveRun, isRunning, isSibling, transition, savedSession, undelivered, sentText, queuedWindows, unqueueWindow, type Guidance, type RemoteHandoff, type RemoteWindow, type RunInfo, type RunState, type FinishReason } from './runs.ts';
+import { alive, runMessages, placement, requireLocal, CUT_OFF, reportHead, RunHistory, isActiveRun, isRunning, isSibling, transition, savedSession, undelivered, sentText, queuedWindows, unqueueWindow, type Guidance, type RemoteHandoff, type RemoteWindow, type RunInfo, type RunState, type FinishReason } from './runs.ts';
 import { Adoption } from './adoption.ts';
 import { ReportBatch, type ChildReport, type HoldReports } from './report-batch.ts';
 import { UsageLedger } from './usage.ts';
@@ -168,14 +169,16 @@ export class Children {
   private readonly completions = new Set<Promise<void>>();
   /** Aborted when Pi starts closing: see deferHandoffs(). */
   private readonly deferring = new AbortController();
-  constructor(private readonly memory: Memory, private readonly registry: ModelRegistry,
+  private readonly memory: ChildMemory;
+  constructor(memory: Memory | ChildMemory, private readonly registry: ModelRegistry,
     private readonly choice: () => ModelChoice, private readonly instructions: () => string,
     private readonly report: (text: string, options?: ReportOptions) => Promise<void>, private readonly warn: (text: string) => void,
-    private readonly profileDirectory = memory.directory, private readonly options: Options = {}) {
+    private readonly profileDirectory: string, private readonly options: Options = {}) {
+    this.memory = childMemory(memory);
     this.history = new RunHistory(profileDirectory);
     for (const warning of this.history.warnings) warn(warning);
     for (const run of this.history.records.values()) {
-      if (!run.sessionFile || !options.usage) continue;
+      if (placement(run) === 'machine' || !run.sessionFile || !options.usage) continue;
       try {
         const manager = SessionManager.open(run.sessionFile);
         options.usage.backfill(manager.getEntries(), run.parentSession, 'subagent', run.id);
@@ -284,7 +287,8 @@ export class Children {
     });
     if (this.closing) throw new Error('Profile is closing.');
     this.settling++;
-    try { await this.memory.settle(signal); } finally { this.settling--; }
+    let view: string;
+    try { view = await this.memory.launch(signal); } finally { this.settling--; }
     const parent = parentId ? this.parentRun(parentId) : undefined;
     if (parentId && (!parent || parent.state !== 'running')) throw new Error('The parent is no longer running.');
     const depth = parent ? level(parent) + 1 : 1;
@@ -294,7 +298,6 @@ export class Children {
     if (depth > subagentLevels) throw new Error(`Delegation depth limit reached: this profile allows ${subagentLevels} level${subagentLevels === 1 ? '' : 's'} of subagents.`);
     if (this.closing) throw new Error('Profile is closing.');
     if (this.full(tasks.length)) throw new Error(`Profile limit: at most ${maxAgents} active agents, including parents and descendants. Reduce the batch or continue without delegating.`);
-    const view = this.memory.render();
     const { launched, adopted } = await this.track(this.launchBatch({ tasks: runs, cwd, depth, parentId, connected, signal, cancelled,
       ready: parent => adoption?.commit(parent, subagentLevels, groupReports, (child, owner, nextBatch) => this.detach(child, owner, nextBatch)) }));
     // Grouped, the last child of this spawn to finish delivers every report; otherwise each reports on its own.
@@ -373,7 +376,7 @@ export class Children {
       extensionFactories: [...builtinExtensions(this.options.builtins?.() ?? []), pi => {
         const provider = this.registry.getRegisteredProviderConfig(o.model.provider);
         if (provider) pi.registerProvider(o.model.provider, provider);
-        if (!connected) childView(pi, o.sessionManager, () => this.memory.render(), this.options.now);
+        if (!connected) childView(pi, o.sessionManager, previous => this.memory.view(previous), this.options.now);
         // Same multi-skill and mid-message `/skill:` expansion as the main session (for steered/resumed messages and connected windows).
         // Skip `source: 'extension'` (requeued steers, interrupt continuations, child reports, handoffs), which are already prepared.
         // On the first prompt, expand skills only in this child's task, not the memory view or sibling labels.
@@ -409,8 +412,8 @@ export class Children {
     const { session } = await (this.options.createSession ?? createAgentSession)({ cwd: directory, resourceLoader: loader, settingsManager,
       model: o.model, thinkingLevel: o.thinking, sessionManager: o.sessionManager,
       customTools: [
-        ...memoryTools(() => this.memory, run => this.transcript(run, id)),
-        ...(memorySearch ? [searchTool(() => this.memory)] : []),
+        ...memoryTools(signal => this.memory.read(signal), run => this.transcript(run, id)),
+        ...(memorySearch ? [searchTool(signal => this.memory.read(signal))] : []),
         ...(connected ? [] : [this.peersTool(id)]),
         ...(delegates ? [...this.delegationTools(id, directory, subagentLevels, maxAgents), modelsTool(provider => this.models(provider))] : []),
         this.parentTool(id, connected),
@@ -490,7 +493,7 @@ export class Children {
   /** A report or message for a window in its own Pi: to it while it is open, else to the main chat, saying whose it was. */
   private async toWindow(id: string, text: string, count?: number) {
     const window = this.history.records.get(id);
-    if (window && runsElsewhere(window) && this.windows.get(id)?.send(text)) return;
+    if (window && placement(window) === 'window' && this.windows.get(id)?.send(text)) return;
     await this.report(`${text}\n\n(For connected window ${id}, which has ended, so it reaches you instead.)`, { count });
   }
   /** A mid-run message to a child's parent: false if that parent is no longer running. */
@@ -723,10 +726,10 @@ export class Children {
   private async dispatch(parentId: string | undefined, reports: ChildReport[], batch?: ReportBatch) {
     if (parentId && !this.history.records.get(parentId)?.window) return this.queueReports(parentId, reports);
     const text = reports.map(r => r.text).join('\n\n'), count = batch ? reports.length : undefined;
-    if (this.closing) this.memory.append('work', text);
+    if (this.closing) this.memory.log('work', text);
     else try { await (parentId ? this.toWindow(parentId, text, count) : this.report(text, { count })); }
     catch (error) {
-      this.memory.append('work', text);
+      this.memory.log('work', text);
       this.warn(`Subagent report saved but could not wake the parent: ${String(error)}`);
     }
     batch?.delivered();
@@ -735,7 +738,8 @@ export class Children {
   async tell(id: string, message: string, source: 'manager' | 'user' = 'manager', caller?: string) {
     if (this.deleting.has(id)) throw new Error(`${id} is being deleted by the user.`);
     const live = this.running.get(id), run = this.history.records.get(id);
-    if (!live && run && runsElsewhere(run)) {
+    if (run) requireLocal(run);
+    if (!live && run && placement(run) === 'window') {
       const trimmed = message.trim();
       if (!trimmed) throw new Error('Message is empty.');
       if (this.completingWindows.has(id)) throw new Error(`${id} is finishing. Its handoff will arrive on its own.`);
@@ -750,7 +754,7 @@ export class Children {
     if (live && !['running', 'waiting', 'paused'].includes(live.info.state)) throw new Error(`${id} is finishing. Its report will arrive on its own${live.info.connected || source === 'user' ? '' : '; tell it again after that to resume it'}.`);
     if (!live) throw new Error(`No running subagent ${id}.`);
     const text = live.info.connected && source === 'manager' ? `[Main agent guidance]\n${message.trim()}` : message.trim(); if (!message.trim()) throw new Error('Message is empty.');
-    if (source === 'user') this.memory.append('user', `Direct guidance to subagent [${id}]: ${text}`);
+    if (source === 'user') this.memory.log('user', `Direct guidance to subagent [${id}]: ${text}`);
     const guidance: Guidance = { text, date: Date.now(), state: 'queued', from: source };
     live.info.guidance.push(guidance); this.save(live.info);
     try {
@@ -827,6 +831,7 @@ export class Children {
     if (this.deleting.has(id)) throw new Error(`${id} is being deleted by the user.`);
     const run = this.history.records.get(id), text = message.trim();
     if (!run) throw new Error(`No subagent ${id}.`);
+    requireLocal(run);
     if (!text) throw new Error('Message is empty.');
     if (run.connected) throw new Error(`${id} was a connected conversation with the user. It has ended and its handoff was delivered, so it cannot be resumed. Spawn a new subagent instead.`);
     if (!['completed', 'failed', 'stopped', 'interrupted'].includes(run.state) || this.resuming.has(id)) throw new Error(`${id} is still finishing. Its report will arrive on its own.`);
@@ -861,7 +866,7 @@ export class Children {
       const guidance: Guidance = { text: prompt, date: Date.now(), state: 'queued', from };
       const info: RunInfo = { ...rest, state: 'running', started: Date.now(), parentSession: this.options.parentSession ?? run.parentSession, guidance: [...run.guidance, guidance] };
       try {
-        if (from === 'user') this.memory.append('user', `Direct guidance to subagent [${id}]: ${text}`);
+        if (from === 'user') this.memory.log('user', `Direct guidance to subagent [${id}]: ${text}`);
         this.save(info);
       } catch (error) { this.history.records.set(id, run); await this.shutdown(session); this.dispose(session); throw error; }
       // The prompt is this guidance even when Pi expands it (a skill), so it is marked read and keeps its sender.
@@ -882,7 +887,7 @@ export class Children {
    * Cut-off children of a cut-off parent wait for it: resuming it names them, and its `tell` resumes them.
    */
   async resumeCutOff() {
-    const cut = [...this.history.records.values()].filter(run => run.cutOff).sort((a, b) => a.depth - b.depth || a.started - b.started).map(run => run.id);
+    const cut = [...this.history.records.values()].filter(run => run.cutOff && placement(run) === 'here').sort((a, b) => a.depth - b.depth || a.started - b.started).map(run => run.id);
     const resumed: string[] = [], lines: string[] = [], orphans: string[] = [];
     // Always the current record: a `tell` during startup may have resumed the run and replaced it meanwhile.
     const current = (id: string) => { const run = this.history.records.get(id); return run?.cutOff ? run : undefined; };
@@ -892,7 +897,7 @@ export class Children {
       if (!run) continue;
       // A window in its own Pi still open hears of it when it registers again, or the main chat when it ends (cutOffUnder).
       const window = run.parentId ? this.history.records.get(run.parentId) : undefined;
-      if (window && runsElsewhere(window)) continue;
+      if (window && placement(window) === 'window') continue;
       if (run.parentId) {
         // Its parent was not cut off (it was paused, say) or could not be resumed: nobody else will mention it.
         if (!this.history.records.get(run.parentId)?.cutOff && !this.running.has(run.parentId)) { orphans.push(`${run.id} (under ${run.parentId})`); drop(run); }
@@ -925,7 +930,7 @@ export class Children {
    */
   async adopt(window: RemoteWindow, { announce = true } = {}) {
     const { id, task, cwd, model, thinking, title, pid, session, after, completing } = window, known = this.history.records.get(id);
-    if (known && !runsElsewhere(known)) throw new Error(`${id} is already a run in this profile`);
+    if (known && placement(known) !== 'window') throw new Error(`${id} is already a run in this profile`);
     if (completing) this.completingWindows.add(id);
     const where = { pid, session, after };
     this.save(known ? { ...known, window: where } : { id, task, cwd, model, thinking, ...(title ? { title } : {}), parentSession: this.options.parentSession ?? '',
@@ -958,6 +963,7 @@ export class Children {
     for (const window of queuedWindows(this.profileDirectory)) {
       if (!window.reason && alive(window.pid)) continue;
       const { reason = 'disconnected', text, undelivered: missed, unread, ...rest } = window, known = this.history.records.get(window.id);
+      if (known && placement(known) === 'machine') continue;
       try {
         if (!known || known.window && !known.handoff?.delivered) {
           // Its own ending wins over the `owner-stopped` one a restart gave a record whose window was gone by then.
@@ -973,7 +979,7 @@ export class Children {
     }
     const pendingIds = new Set(pending.map(item => item.id));
     // A window in its own process that is still active is still running there.
-    const eligible = [...this.history.records.values()].filter(run => run.connected && !this.running.has(run.id) && !run.handoff?.delivered && !runsElsewhere(run) && !pendingIds.has(run.id));
+    const eligible = [...this.history.records.values()].filter(run => run.connected && !this.running.has(run.id) && !run.handoff?.delivered && placement(run) === 'here' && !pendingIds.has(run.id));
     for (const run of eligible) {
       run.handoff ??= { reason: 'owner-stopped' };
       transition(run, run.handoff.reason === 'complete' ? 'completed' : 'interrupted'); this.save(run);
@@ -1109,7 +1115,8 @@ export class Children {
   async remove(id: string) {
     const record = this.history.records.get(id);
     if (!record) throw new Error(`No subagent ${id}.`);
-    if (runsElsewhere(record)) throw new Error(`${id} is a connected window in a Pi process of its own: it ends when that window runs /complete or closes, and can be deleted then.`);
+    requireLocal(record);
+    if (placement(record) === 'window') throw new Error(`${id} is a connected window in a Pi process of its own: it ends when that window runs /complete or closes, and can be deleted then.`);
     if (this.deleting.has(id)) throw new Error(`${id} is already being deleted.`);
     // A run that is live while being deleted reports its own deletion, even one a tell was resuming; a finished one has nothing left to say, so memory is told here.
     let reports = false;
@@ -1132,7 +1139,7 @@ export class Children {
       const records = runs().flatMap(run => this.history.records.get(run) ?? []);
       if (records.some(run => run.connected && !run.handoff?.delivered)) throw new Error(`${id} has a connected conversation whose handoff has not reached the main agent yet, so it was kept.`);
       for (const run of records.reverse()) this.history.remove(run.id); // Children first, so a failure never leaves one without its parent.
-      if (!reports) this.memory.append('work', `[${id}] deleted by the user`);
+      if (!reports) this.memory.log('work', `[${id}] deleted by the user`);
     } finally { for (const run of marked) this.deleting.delete(run); this.changed(); }
   }
   /** Pi is closing: a handoff not written yet is left undelivered for the next start's recoverHandoffs(), and one being
@@ -1140,6 +1147,7 @@ export class Children {
   deferHandoffs() { this.deferring.abort(); }
   async close() {
     this.closing = true; this.deferHandoffs();
+    // Machine projections live only in history, never in the local running map.
     // Only work in progress is picked up at the next start: not paused runs waiting for the user, runs being stopped, or connected windows (they hand off).
     for (const { info } of this.running.values()) if (!info.connected && (info.state === 'running' || info.state === 'waiting')) info.cutOff = true;
     await Promise.allSettled([...this.running.keys()].map(id => this.stop(id, 'pi')));

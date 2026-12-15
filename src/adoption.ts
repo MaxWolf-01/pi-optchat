@@ -1,5 +1,5 @@
 import type { LiveRun } from './agents.ts';
-import { isRunning, reportHead, type RunHistory, type RunInfo } from './runs.ts';
+import { isRunning, requireLocal, reportHead, type RunHistory, type RunInfo } from './runs.ts';
 import { runLabel } from './transcript.ts';
 import { ReportBatch } from './report-batch.ts';
 
@@ -11,6 +11,7 @@ function targets(history: RunHistory, ids: string[], caller?: string) {
   return ids.map(id => {
     const run = history.records.get(id);
     if (!run) throw new Error(`No subagent ${id}.`);
+    requireLocal(run);
     if (run.connected) throw new Error(`Cannot adopt connected window ${id}.`);
     const seen = new Set([id]);
     for (let owner = run.parentId; owner !== caller; owner = history.records.get(owner)?.parentId) {

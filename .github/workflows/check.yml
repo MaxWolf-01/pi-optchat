@@ -24,6 +24,11 @@ jobs:
           tar -xzf "$RUNNER_TEMP"/pi-optchat-*.tgz --strip-components=1 -C test/consumer-workers/node_modules/pi-optchat
           npx tsc -p test/consumer-workers
           cd test/consumer-workers && node --input-type=module -e "await import('pi-optchat/core'); await import('pi-optchat/durable')"
+      - name: Import the packed files API without Pi installed
+        run: |
+          cd "$RUNNER_TEMP"
+          tar -xzf pi-optchat-*.tgz
+          node --input-type=module -e "await import('./package/dist/files.js')"
   windows:
     runs-on: windows-latest
     steps:

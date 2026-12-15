@@ -1,17 +1,21 @@
 import type { AgentMessage } from '@earendil-works/pi-agent-core';
 import { convertToLlm, type ExtensionAPI, type SessionManager } from '@earendil-works/pi-coding-agent';
-import { replaceView, withView } from './core/messages.ts';
+import { replaceView, textContent, viewEnd, withView } from './core/messages.ts';
 
 const SNAPSHOT = 'optchat-child-view';
 const HOUR = 60 * 60 * 1000;
 
 /** Keep the launch view while the prefix may still be cached. After a long gap, replace it in requests only:
  * the transcript keeps the original task, and a non-message entry carries the new prefix across warm reopens. */
-export function childView(pi: ExtensionAPI, session: SessionManager, render: () => string, now = Date.now) {
-  let view: string | undefined;
+export function childView(pi: ExtensionAPI, session: SessionManager, render: (previous?: string) => string | Promise<string>, now = Date.now) {
+  let view: string | undefined, original: string | undefined;
   let taskAt: number | undefined, replyAt: number | undefined;
   const remember = (message: AgentMessage) => {
-    if (message.role === 'user') taskAt ??= message.timestamp;
+    if (message.role === 'user' && taskAt === undefined) {
+      taskAt = message.timestamp;
+      const text = textContent(message.content), end = viewEnd(text);
+      if (end !== undefined) original = text.slice(0, end);
+    }
     if (message.role === 'assistant' && message.stopReason !== 'aborted' && message.stopReason !== 'error') replyAt = message.timestamp;
   };
   // Read the full branch, even after compaction. A recovered run's `ended` dates the restart, not its last request.
@@ -20,11 +24,11 @@ export function childView(pi: ExtensionAPI, session: SessionManager, render: () 
     if (entry.type === 'message') remember(entry.message);
   }
   pi.on('message_end', ({ message }) => remember(message));
-  pi.on('context_with_system', ({ messages }) => {
+  pi.on('context_with_system', async ({ messages }) => {
     // A new prompt (guidance, child report, etc.) must not reset the clock before this check.
     const last = replyAt ?? taskAt;
     if (last !== undefined && now() - last > HOUR) {
-      const fresh = render();
+      const fresh = await render(view ?? original);
       if (fresh !== view) {
         pi.appendEntry(SNAPSHOT, fresh);
         view = fresh;

@@ -17,6 +17,8 @@ export interface RunInfo {
   parentSession: string; sessionFile?: string; started: number; ended?: number;
   parentId?: string; depth: number;
   state: RunState; report?: string;
+  /** The machine owning this projected subagent; never a session to resume here. */
+  machine?: string;
   connected?: boolean;
   /** A connected window whose agent runs in its own Pi process (an RPC host's second session on a busy profile): `pid` is that
    * process, `session` its live Pi session file, copied when the window ends. The record is all this process has of it. `after`: a window
@@ -38,6 +40,7 @@ function isRun(value: unknown): value is RunInfo {
     && (value.title === undefined || typeof value.title === 'string')
     && (value.sessionFile === undefined || typeof value.sessionFile === 'string')
     && (value.report === undefined || typeof value.report === 'string')
+    && (value.machine === undefined || typeof value.machine === 'string' && !!value.machine)
     && (value.connected === undefined || typeof value.connected === 'boolean')
     && (value.cutOff === undefined || typeof value.cutOff === 'boolean')
     && (value.window === undefined || record(value.window) && typeof value.window.pid === 'number' && (value.window.session === undefined || typeof value.window.session === 'string')
@@ -50,21 +53,37 @@ function isRun(value: unknown): value is RunInfo {
     && (value.parentId === undefined || typeof value.parentId === 'string')
     && Array.isArray(value.guidance) && value.guidance.every(g => record(g) && typeof g.text === 'string' && typeof g.date === 'number' && ['queued', 'delivered', 'undelivered'].includes(String(g.state)) && (g.from === undefined || g.from === 'user' || g.from === 'manager') && (g.sent === undefined || typeof g.sent === 'string'));
 }
+export const isActiveRun = (run: RunInfo) => run.state === 'running' || run.state === 'waiting' || run.state === 'stopping' || run.state === 'paused';
+/** A connected window belongs to its Pi process only until handoff. A machine owns its runs even after they end. */
+export const placement = (run: RunInfo) => run.machine ? 'machine' : run.window && isActiveRun(run) ? 'window' : 'here';
+
+const suffix = '.optchat.json';
 /** Run `id`'s record in this profile, as saved; throws if it is missing or invalid. */
 export function readRun(profileDirectory: string, id: string): RunInfo {
-  const directory = join(profileDirectory, 'runs');
-  const run: unknown = JSON.parse(readFileSync(join(directory, `${id}.optchat.json`), 'utf8'));
+  const root = join(profileDirectory, 'runs');
+  return readRecord(root, id, !existsSync(join(root, id + suffix)));
+}
+function readRecord(root: string, id: string, remote: boolean): RunInfo {
+  const directory = remote ? join(root, 'remote') : root;
+  const run: unknown = JSON.parse(readFileSync(join(directory, id + suffix), 'utf8'));
   if (record(run) && run.depth === undefined) run.depth = 1;
-  if (!isRun(run) || run.id !== id) throw new Error('Invalid metadata');
+  if (!isRun(run) || run.id !== id || !!run.machine !== remote) throw new Error('Invalid metadata');
   // Never follow a stored transcript pointer outside this profile's run directory.
   if (run.sessionFile) run.sessionFile = join(directory, basename(run.sessionFile));
   return run;
 }
 
 /** Every run saved in this profile, connected windows included; one that can't be read is left out. */
-export function readRuns(profileDirectory: string): RunInfo[] {
-  const directory = join(profileDirectory, 'runs'), suffix = '.optchat.json';
-  return (existsSync(directory) ? readdirSync(directory) : []).filter(file => file.endsWith(suffix)).flatMap(file => {
-    try { return [readRun(profileDirectory, file.slice(0, -suffix.length))]; } catch { return []; }
-  });
+export function readRuns(profileDirectory: string, warn?: (message: string) => void): RunInfo[] {
+  const root = join(profileDirectory, 'runs');
+  const runs: RunInfo[] = [];
+  for (const directory of [root, join(root, 'remote')]) {
+    if (!existsSync(directory)) continue;
+    for (const file of readdirSync(directory)) {
+      if (!file.endsWith(suffix)) continue;
+      try { runs.push(readRecord(root, file.slice(0, -suffix.length), directory !== root)); }
+      catch { warn?.(`Could not read run metadata: ${file}`); }
+    }
+  }
+  return runs;
 }

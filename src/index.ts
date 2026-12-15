@@ -7,22 +7,23 @@ import type { AgentMessage } from '@earendil-works/pi-agent-core';
 import { parseArgs, parseSessionEntries, type ExtensionAPI, type ExtensionContext, type ExtensionCommandContext, type CustomEntry, type FileEntry, type SessionStartEvent } from '@earendil-works/pi-coding-agent';
 import { Type } from 'typebox';
 import { Memory } from './memory.ts';
-import { atomicWrite, storeFor } from './store.ts';
+import { storeFor } from './store.ts';
 import { createCompressor } from './compactor.ts';
 import { applyConfig, createProfile, describeOwner, holdProfile, isWindows, lastProfile, listProfiles, loadConfig, memoryDirectory, profilePath, readInstructions, type ModelChoice, rememberProfile, saveInstructions, ProfileBusyError, type ConfigPatch, type ProfileConfig } from './profiles.ts';
 import { allowSearch, CONTINUITY, IMPORT_GUIDANCE, SEARCH_DOC, TURN_REFRESHED, VIEW_DOC } from './core/prompts.ts';
 import { MASTER, modelsHint } from './prompts.ts';
 import { cachePayload, record } from './core/cache.ts';
 import { saveImages } from './images.ts';
-import { asUser, atWork, buildContext, logMessage, previousExchange, refreshFraction, reportReceipt, REPORT_RECEIPT, REPORT_TYPE, RUN_BOUNDARY, textContent, typedText } from './transcript.ts';
+import { asUser, atWork, buildContext, logMessage, previousExchange, refreshFraction, REPORT_RECEIPT, REPORT_TYPE, RUN_BOUNDARY, textContent, typedText } from './transcript.ts';
 import { boundedMessage, refreshedRun, refreshBudget, refreshPoint } from './core/messages.ts';
 import { registerReportRenderer, type ReportDetails } from './report-message.ts';
 import { memoryTools } from './tools.ts';
 import { result, searchTool } from './core/tools.ts';
-import { Children, loadedBuiltins, modelsTool, refreshContextFiles, TASKS, type ReportOptions } from './agents.ts';
+import { Children, loadedBuiltins, modelsTool, refreshContextFiles, TASKS } from './agents.ts';
 import { isActiveRun, isHandingOff, type RunInfo } from './runs.ts';
 import { exportBrowser } from './browser.ts';
 import { Inbox } from './inbox.ts';
+import { PendingReports, type Report, type ReportOptions } from './pending-reports.ts';
 import { expandSkills, parseSkillBlocks } from './skills.ts';
 import { checkpoint } from './checkpoint.ts';
 import { pendingImport, prepareImport, runImport, discardImport, type ImportJob, type ImportProgress } from './import/job.ts';
@@ -57,7 +58,7 @@ async function printReply(text: string) {
     catch (error) { if (!record(error) || error.code !== 'EAGAIN') throw error; await new Promise(resolve => setTimeout(resolve, 10)); }
   }
 }
-interface Active { name: string; session: string; dir: string; config: ProfileConfig; memory: Memory; inbox: Inbox; children: Children; usage: UsageLedger; unlock: () => Promise<void> }
+interface Active { name: string; session: string; dir: string; config: ProfileConfig; memory: Memory; inbox: Inbox; reports: PendingReports; children: Children; usage: UsageLedger; unlock: () => Promise<void> }
 
 /** OptChat's own version, read from the package.json beside src/ (in the checkout and the npm package alike); none if unreadable. */
 export const version = ((): string | undefined => {
@@ -87,10 +88,6 @@ export default function optchat(pi: ExtensionAPI) {
   /** The run was started by a custom message (`sendMessage` with `triggerTurn` while idle): its first message is that input, shown or hidden. */
   let wake = false;
   let fault: string | undefined;
-  /** Reports not yet in memory. `count`: how many subagent reports the text joins. `batch`: held while the rest of that spawn runs, not sent yet.
-   * `steered`: last sent into a running turn, where Esc or a dequeue can clear it from Pi's queue unseen. `quiet`: see ReportOptions. */
-  let reports: { text: string; count?: number; quiet?: boolean; batch?: string; steered?: boolean }[] = [];
-  type Report = (typeof reports)[number];
   let idle = () => true;
   const receipts = new Map<AgentMessage, string>();
   let checkpoints = Promise.resolve();
@@ -123,9 +120,6 @@ export default function optchat(pi: ExtensionAPI) {
     const a = active;
     if (a) title.show(text => ctx.ui.setTitle(text), mainTitle(a.name, working, a.children.ids.length));
   };
-  /** Journals written before batches held plain strings. */
-  const isPendingReport = (s: unknown): s is string | { text: string; count?: number; quiet?: boolean } =>
-    typeof s === 'string' || record(s) && typeof s.text === 'string' && (s.count === undefined || typeof s.count === 'number') && (s.quiet === undefined || typeof s.quiet === 'boolean');
   const errorText = (error: unknown) => error instanceof Error ? error.message : String(error);
   pi.registerFlag('optchat-profile', { description: 'OptChat profile (required for noninteractive sessions without a saved binding)', type: 'string' });
   pi.registerFlag('optchat-connect', { description: 'pi -p or RPC on a profile open in another Pi: auto (join it if busy, default), join (only join), off (error if busy)', type: 'string', default: 'auto' });
@@ -195,8 +189,6 @@ export default function optchat(pi: ExtensionAPI) {
     const handingOff = [...a.children.history.records.values()].filter(isHandingOff).length;
     ctx.ui.setStatus('optchat', `OptChat: ${a.name} · ${a.memory.root.length} messages · ${a.memory.pending} pending · ${a.children.ids.length} agents${handingOff ? ` · ${handingOff} handing off` : ''}${note}`);
   };
-  // `steered` describes this process's Pi queue, so it is not journaled.
-  const saveReports = () => { if (active) atomicWrite(join(active.dir, 'pending-reports.json'), JSON.stringify(reports, (key, value: unknown) => key === 'steered' ? undefined : value)); };
   const flush = () => {
     if (!active) return;
     while (logged < run.length) {
@@ -205,31 +197,20 @@ export default function optchat(pi: ExtensionAPI) {
       logMessage(active.memory, message, receipt); logged++;
       if (receipt && !receipt.startsWith(REPORT_RECEIPT)) active.inbox.acknowledge(receipt);
       receipts.delete(message);
-      if (message.role === 'user') {
-        const text = textContent(message.content), index = reports.findIndex(r => !r.batch && r.text === text);
-        if (index >= 0) { reports.splice(index, 1); saveReports(); }
-      }
+      if (message.role === 'user') active.reports.acknowledge(textContent(message.content));
     }
   };
   // Shown as a dark background box, not as the user's own message.
-  const sendReport = (report: Report) => {
-    const message = ({ text, count }: Report) => ({ customType: REPORT_TYPE, content: text, display: true, details: { count } });
-    if (report.quiet) { pi.sendMessage<ReportDetails>(message(report), { deliverAs: 'nextTurn' }); return; }
-    // A running turn takes this report now, ahead of the quiet ones Pi holds for the next turn: they go in first (their held copy is dropped).
-    for (const r of [...idle() ? [] : reports.filter(r => r.quiet && !r.steered && r !== report), report]) {
-      r.steered = !idle();
-      pi.sendMessage<ReportDetails>(message(r), { triggerTurn: true, deliverAs: 'steer' });
+  const sendReport = (reports: PendingReports, report: Report) => {
+    for (const { text, count } of reports.beginSend(report, !idle())) {
+      pi.sendMessage<ReportDetails>({ customType: REPORT_TYPE, content: text, display: true, details: { count } },
+        report.quiet ? { deliverAs: 'nextTurn' } : { triggerTurn: true, deliverAs: 'steer' });
     }
   };
-  const deliverReport = async (text: string, { once = false, count, quiet }: ReportOptions = {}) => {
-    if (once && (active?.memory.root.some(e => e.receipt === reportReceipt(text)) || reports.some(r => r.text === text))) return;
-    const report = { text, count, quiet };
-    reports.push(report); saveReports();
-    if (!stopping) sendReport(report);
-  };
-  const holdReports = (batch: string, texts: string[]) => {
-    reports = [...reports.filter(r => r.batch !== batch), ...texts.length ? [{ text: texts.join('\n\n'), count: texts.length, batch }] : []];
-    saveReports();
+  const deliverReport = async (text: string, options?: ReportOptions) => {
+    const { reports, memory } = required();
+    const report = reports.record(text, memory, options);
+    if (report && !stopping) sendReport(reports, report);
   };
   const stop = async () => {
     remote?.close(); remote = undefined; joined?.close(); joined = undefined;
@@ -297,9 +278,7 @@ export default function optchat(pi: ExtensionAPI) {
       const sessionId = ctx.sessionManager.getSessionId();
       const usage = new UsageLedger(dir);
       usage.backfill(ctx.sessionManager.getEntries(), sessionId);
-      const pending = join(dir, 'pending-reports.json');
-      const saved: unknown = existsSync(pending) ? JSON.parse(readFileSync(pending, 'utf8')) : [];
-      if (!Array.isArray(saved) || !saved.every(isPendingReport)) throw new Error('Invalid pending report journal.');
+      const reports = new PendingReports(dir);
       const memory = await Memory.open(memoryDirectory(dir), createCompressor(ctx.modelRegistry, () => config.compactor, { onUsage: message => {
         usage.compression(message, 'compactor', sessionId);
       }, limits: dir, accepted: () => config.summaryAcceptBytes }), { warn: warning => ctx.ui.notify(warning, 'error'), jobs: config.jobs });
@@ -308,15 +287,11 @@ export default function optchat(pi: ExtensionAPI) {
       const recovered = pendingImport(dir) ? 0 : inbox.recover(memory);
       if (recovered) ctx.ui.notify(`Recovered ${recovered} unanswered inputs into ${name}'s memory. Ask to continue them when ready.`, 'info');
       const children = new Children(memory, ctx.modelRegistry, () => config.subagent, () => `${readInstructions(dir)}\n\n${IMPORT_GUIDANCE}`,
-        deliverReport, text => ctx.ui.notify(text, 'error'), dir, { parentSession: sessionId, usage, limits: dir, builtins: () => loadedBuiltins(pi), settings: () => config, hold: holdReports,
+        deliverReport, text => ctx.ui.notify(text, 'error'), dir, { parentSession: sessionId, usage, limits: dir, builtins: () => loadedBuiltins(pi), settings: () => config, hold: (batch, texts) => reports.hold(batch, texts),
           summarizeHandoff: createHandoffSummarizer(ctx.modelRegistry, () => config.compactor, message => usage.compression(message, 'compactor', sessionId), undefined, dir) });
-      const loggedReports = new Set(memory.root.map(e => e.receipt));
-      // Reports a crash held back with their unfinished siblings are delivered now, as they are.
-      reports = saved.map(s => typeof s === 'string' ? { text: s } : { text: s.text, count: s.count, quiet: s.quiet })
-        .filter(r => !loggedReports.has(reportReceipt(r.text)));
-      atomicWrite(pending, JSON.stringify(reports));
+      reports.recover(memory);
       rememberProfile(name);
-      active = { name, session: sessionId, dir, config, memory, inbox, children, usage, unlock }; fault = undefined; idle = () => ctx.isIdle();
+      active = { name, session: sessionId, dir, config, memory, inbox, reports, children, usage, unlock }; fault = undefined; idle = () => ctx.isIdle();
       await restoreMain(ctx, active);
       if (ctx.mode === 'tui') unmountNavigation = mountNavigation(ctx, children, memory, shortcut, page => { void inspect(ctx, page); });
       // A one-shot run (`pi -p`, JSON) exits after its own prompt, which would end every conversation connected to it.
@@ -328,16 +303,16 @@ export default function optchat(pi: ExtensionAPI) {
       status(ctx);
       // An RPC host (the OptChat app) shows the profile itself; the banner would sit over its first prompt every start.
       if (ctx.mode !== 'rpc') ctx.ui.notify(`${brand} · ${name} · ${memory.root.length} messages\nCompactor: ${config.compactor.provider}/${config.compactor.model} (${config.compactor.thinking})`, 'info');
-      const queuedReports = [...reports];
+      const queuedReports = reports.ready;
       if (!pendingImport(dir)) {
         // Queued before handoff recovery can start a turn, so a saved window start goes in ahead of that window's handoff.
-        for (const r of queuedReports) if (r.quiet) sendReport(r);
+        for (const r of queuedReports) if (r.quiet) sendReport(reports, r);
         const recover = (work: Promise<void>, what: string) => work.catch(error => ctx.ui.notify(`${what}: ${errorText(error)}`, 'error'));
         // Only an interactive Pi picks cut-off subagents up by itself: a one-shot headless run would stop them again as it exits,
         // and an RPC host (the OptChat app) asks its user first, then sends `resume-cut-off` (pi-optchat/files' resumeCutOff).
         recovery = Promise.all([recover(children.recoverHandoffs(), 'Handoff recovery'), ...ctx.mode === 'tui' ? [recover(children.resumeCutOff(), 'Resuming subagents')] : []]).then(() => {});
       }
-      setImmediate(() => { if (active?.memory === memory && !pendingImport(dir)) for (const r of queuedReports) if (!r.quiet) sendReport(r); });
+      setImmediate(() => { if (active?.memory === memory && !pendingImport(dir)) for (const r of queuedReports) if (!r.quiet) sendReport(reports, r); });
     } catch (error) {
       await closeWindows?.(); closeWindows = undefined;
       untitle?.(); untitle = undefined; title.clear();
@@ -528,16 +503,15 @@ export default function optchat(pi: ExtensionAPI) {
       try {
         const text = textContent(message.content);
         if (bounded.role === 'custom' && bounded.customType === REPORT_TYPE) {
-          // A report sent again after a lost steer can still arrive twice (Pi kept the old steer after an abort): drop the extra copy.
-          // Copies are counted, so a later report that happens to repeat an earlier text still arrives.
-          const receipt = reportReceipt(text), copies = run.slice(logged).filter(m => receipts.get(m) === receipt).length;
-          if (reports.filter(r => !r.batch && r.text === text).length <= copies && (copies > 0 || active.memory.root.some(e => e.receipt === receipt)))
-            return { message: { ...bounded, content: DUPLICATE_REPORT, display: false } };
+          const { reports, memory } = active;
+          const receipt = reports.receiptFor(text, memory, [...receipts.values()]);
+          if (!receipt) return { message: { ...bounded, content: DUPLICATE_REPORT, display: false } };
           receipts.set(message, receipt);
           // Pi puts a quiet report it held (a window's start) after the report that starts the turn (its handoff): it goes first.
-          const quiet = (text: string) => reports.some(r => r.quiet && r.text === text);
-          const at = run.findLastIndex(m => m.role === 'user' && !quiet(textContent(m.content)));
-          if (logged === 0 && quiet(text) && receipts.get(run[at])?.startsWith(REPORT_RECEIPT)) ahead = at;
+          if (logged === 0 && reports.isQuiet(text)) {
+            const at = run.findLastIndex(m => m.role === 'user' && !reports.isQuiet(textContent(m.content)));
+            if (receipts.get(run[at])?.startsWith(REPORT_RECEIPT)) ahead = at;
+          }
         } else {
           // The inbox journaled the typed input: match without image references or Pi's image notes.
           const typed = typedText(message.content), skills = parseSkillBlocks(typed.bare);
@@ -617,7 +591,7 @@ export default function optchat(pi: ExtensionAPI) {
     collectUsage(ctx);
     try { flush(); active?.inbox.dropReturned(); } catch (error) { fault = errorText(error); ctx.ui.notify(fault, 'error'); }
     // A report steered into this run that never reached it (Esc or a dequeue cleared Pi's queue) is sent again, now as its own turn.
-    if (active && !fault && !stopping) for (const r of reports) if (r.steered && !r.batch) sendReport(r);
+    if (active && !fault && !stopping) for (const r of active.reports.steered) sendReport(active.reports, r);
     if (runStarted) pi.appendEntry(RUN_BOUNDARY, { state: 'end' });
     runStarted = false; status(ctx);
     working = false; showTitle(ctx);
@@ -736,7 +710,7 @@ export default function optchat(pi: ExtensionAPI) {
   /** /optchat import, from the terminal or an app: the guards, staging with the old memory closed, the run, then a new session. */
   const openImport = async (ctx: ExtensionCommandContext, start: ImportStart) => {
     const a = required();
-    if (!ctx.isIdle() || a.children.active || reports.length) throw new Error('Finish active work and pending reports before importing.');
+    if (!ctx.isIdle() || a.children.active || a.reports.length) throw new Error('Finish active work and pending reports before importing.');
     importing = true; importController = new AbortController(); let closed = false;
     status(ctx);
     const signal = importController.signal;

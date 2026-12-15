@@ -14,6 +14,7 @@ import { isView, VIEW } from './core/memory.ts';
 import { expandSkills } from './skills.ts';
 import { noteLimits, noteRefusal } from './limits.ts';
 import type { Memory } from './memory.ts';
+import type { ReportOptions } from './pending-reports.ts';
 import type { ModelChoice } from './profiles.ts';
 import { cachePayload } from './core/cache.ts';
 import { childInput, splitChildTask } from './core/messages.ts';
@@ -88,8 +89,7 @@ export const TASKS = Type.Array(Type.Object({ task: Type.String(), title: Type.O
   model: Type.Optional(Type.String({ description: 'Leave unset for the profile\'s subagent model (named in your instructions). Set only when the user asks for a model, as provider/id from models().' })),
   thinking: Type.Optional(Type.Unsafe<typeof THINKING[number]>({ type: 'string', enum: [...THINKING], description: 'Leave unset for the profile\'s subagent level. Set only when the user asks for one.' })) }), { minItems: 1 });
 export type Task = Static<typeof TASKS>[number];
-/** `quiet`: the main agent reads the report on its next turn instead of taking one for it. */
-export type ReportOptions = { once?: boolean; count?: number; quiet?: boolean };
+export type { ReportOptions };
 /** The tool beside spawn that lists what a task's `model` may be. */
 export const modelsTool = (list: (provider?: string) => string | Promise<string>) => ({ name: 'models', label: 'List models',
   description: 'The models a spawn task may name, as provider/id, with the profile\'s subagent default marked. provider narrows the list to one provider.',

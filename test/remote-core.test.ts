@@ -2,7 +2,7 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
-import { appendFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, renameSync, rmSync, writeFileSync } from 'node:fs';
+import { appendFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, renameSync, rmSync, utimesSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { ModelRegistry, ModelRuntime } from '@earendil-works/pi-coding-agent';
@@ -487,9 +487,12 @@ test('MemoryReader reloads on same-size atomic rename or same-size in-place log 
   assert.equal(afterRename.text(0), 'zzzzz');
 
   // Same-size in-place overwrite (same inode, exact same byte length, updated mtimeNs/ctimeNs).
+  // Explicitly advance mtime so coarse filesystem clocks (e.g. Windows 15.6ms tick) don't mask the write.
   const rewritten = swapped.replace('bbbbb', 'yyyyy');
   assert.equal(Buffer.byteLength(rewritten), Buffer.byteLength(swapped));
   writeFileSync(mainFile, rewritten);
+  const bumped = new Date(Date.now() + 2000);
+  utimesSync(mainFile, bumped, bumped);
   const afterOverwrite = await reader.read(dir);
   assert.notEqual(afterOverwrite, afterRename);
   assert.equal(afterOverwrite.text(1), 'yyyyy');

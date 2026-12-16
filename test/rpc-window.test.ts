@@ -44,13 +44,14 @@ const logged = (name: string) => readdirSync(join(profilePath(name), 'main')).fl
   .map(line => { const entry: unknown = JSON.parse(line); return entry && typeof entry === 'object' && 'text' in entry ? String(entry.text) : ''; });
 
 /** An RPC session on `profile`, as a host like T3 Code starts one per thread. */
-async function rpc(name: string, connect?: string, mode: 'rpc' | 'json' = 'rpc', flag = mode === 'rpc', hold?: Parameters<typeof fixtureProvider>[1], flags: { worker?: string; workerWindow?: string; sessionFile?: string; tools?: string[]; excludeTools?: string[] } = {}) {
+async function rpc(name: string, connect?: string, mode: 'rpc' | 'json' = 'rpc', flag = mode === 'rpc', hold?: Parameters<typeof fixtureProvider>[1], flags: { windowTools?: ExtensionUIContext['input']; worker?: string; workerWindow?: string; sessionFile?: string; tools?: string[]; excludeTools?: string[] } = {}) {
   const dir = mkdtempSync(join(root, 's-'));
   const sent: Sent[] = [], notes: string[] = [], errors: string[] = [], roles: Role[] = [];
   const runtime = await ModelRuntime.create({ authPath: join(dir, 'auth.json'), modelsPath: null, modelsStorePath: join(dir, 'models.json'), refreshOnCreate: false });
   runtime.registerProvider('fixture', fixtureProvider(sent, hold));
   const settingsManager = SettingsManager.inMemory({ compaction: { enabled: false, keepRecentTokens: 1 }, cacheWarming: 'off', retry: { enabled: false } });
   const loader = new DefaultResourceLoader({ cwd: dir, agentDir: join(dir, 'agent'), settingsManager,
+    appendSystemPrompt: flags.windowTools ? ['OptChat desktop: window tools v1.'] : [],
     noExtensions: true, noContextFiles: true, noSkills: true, noPromptTemplates: true, extensionFactories: [optchat] });
   await loader.reload();
   const manager = flags.sessionFile ? SessionManager.open(flags.sessionFile) : SessionManager.create(dir, join(dir, 'sessions'));
@@ -62,6 +63,7 @@ async function rpc(name: string, connect?: string, mode: 'rpc' | 'json' = 'rpc',
   if (connect) session.extensionRunner.setFlagValue('optchat-connect', connect);
   const uiContext: ExtensionUIContext = { ...session.extensionRunner.getUIContext(), notify: message => { notes.push(message); },
     setStatus: (key, text) => { if (key === ROLE_STATUS && text) roles.push(JSON.parse(text) as Role); },
+    ...flags.windowTools && { input: flags.windowTools },
     select: async () => { throw new Error('an RPC session must not ask'); } };
   // As Pi's RPC mode binds them: /complete waits for the handoff turn with waitForIdle.
   const cancelled = async () => ({ cancelled: true });
@@ -131,8 +133,8 @@ test('an RPC session on a busy profile joins as a connected window: its own agen
     assert.equal(record.length, 1);
     const role = window.role();
     assert.equal(role?.role === 'window' && role.id, record[0].id);
-    await until(() => owner.sent.some(s => s.last.includes('completed by user')));
-    const report = owner.sent.find(s => s.last.includes('completed by user'))!.last;
+    await until(() => owner.sent.some(s => s.last.includes('Connected conversation completed.')));
+    const report = owner.sent.find(s => s.last.includes('Connected conversation completed.'))!.last;
     assert.match(report, /Handoff: the user asked about the colour/, 'the window wrote the handoff itself');
     const asked = window.session.sessionManager.getEntries().filter(e => e.type === 'custom_message' && e.customType === 'optchat-handoff-request');
     assert.equal(asked.length, 1, 'the handoff request is OptChat\'s own message, not a user message');
@@ -226,7 +228,7 @@ test('a window that starts and ends while the main agent works: its start still 
     await window.ask('Quick question?');
     const role = window.role(), id = role?.role === 'window' ? role.id : undefined;
     await window.ask('/complete');
-    await until(() => readFileSync(join(profilePath(name), 'pending-reports.json'), 'utf8').includes('completed by user'));
+    await until(() => readFileSync(join(profilePath(name), 'pending-reports.json'), 'utf8').includes('Connected conversation completed.'));
     release(); await working;
     await owner.ask('Anything new?');
     assert.deepEqual(logged(name).filter(text => text.startsWith(`[${id}]`)).map(text => text.split(' ')[1]), ['User', 'Connected'], 'the start, then the handoff');
@@ -331,8 +333,8 @@ test('with no owner to reach, a window still answers from memory on disk and its
   } finally { await window.close(); await unlock(); }
   const owner = await rpc(name);
   try {
-    await until(() => owner.sent.some(s => s.last.includes('completed by user')));
-    assert.match(owner.sent.find(s => s.last.includes('completed by user'))!.last, /Handoff: the user asked about the colour/);
+    await until(() => owner.sent.some(s => s.last.includes('Connected conversation completed.')));
+    assert.match(owner.sent.find(s => s.last.includes('Connected conversation completed.'))!.last, /Handoff: the user asked about the colour/);
     await until(() => readdirSync(join(profilePath(name), 'remote-windows')).length === 0);
     const first = readRuns(profilePath(name)).find(run => run.task === 'What is the hint?')!;
     assert.doesNotMatch(readFileSync(first.sessionFile!, 'utf8'), /Later request/);
@@ -390,7 +392,7 @@ test('a window registered with an owner that closed queues its /complete, and th
   try {
     await until(() => owner.sent.some(s => s.last.includes(`[${id}] Connected conversation`)));
     const report = owner.sent.find(s => s.last.includes(`[${id}] Connected conversation`))!.last;
-    assert.match(report, /completed by user/, 'the window\'s own ending, not the restart\'s');
+    assert.match(report, /Connected conversation completed\./, 'the window\'s own ending, not the restart\'s');
     assert.match(report, /Handoff: the user asked about the colour/);
     await until(() => !owner.session.isStreaming && logged(name).some(text => text.startsWith(`[${id}] Connected`)));
     assert.deepEqual(logged(name).filter(text => text.startsWith(`[${id}]`)).map(text => text.split(' ')[1]), ['User', 'Connected'], 'the start the last owner saved, then the handoff');
@@ -888,7 +890,7 @@ test('tell refuses a remote window that is completing, even after the real windo
     releaseHandoff();
     await completing;
     assert.ok(!window.sent.some(s => s.last.includes('Too late.') || s.last.includes('Still too late.')));
-    const handoffOf = (s: { last: string }) => new RegExp(`^\\[${id}\\] Connected conversation completed by user`).test(s.last);
+    const handoffOf = (s: { last: string }) => new RegExp(`^\\[${id}\\] Connected conversation completed`).test(s.last);
     await until(() => owner.sent.some(handoffOf));
     const delivered = owner.sent.find(handoffOf)!.last;
     assert.match(delivered, /Handoff: the user asked about the colour/);
@@ -922,7 +924,7 @@ test('tell guidance sent while a busy remote window starts /complete before read
     const handoffPrompt = window.sent.find(s => s.last.startsWith(HANDOFF_REQUEST))?.last ?? '';
     assert.match(handoffPrompt, /Messages queued for you that you never got:\n\[Main agent guidance\]\nCheck edge case X\./);
     assert.ok(!window.sent.some(s => s.last === '[Main agent guidance]\nCheck edge case X.'), 'the steered guidance never started a turn');
-    const handoffOf = (s: { last: string }) => new RegExp(`^\\[${id}\\] Connected conversation completed by user`).test(s.last);
+    const handoffOf = (s: { last: string }) => new RegExp(`^\\[${id}\\] Connected conversation completed`).test(s.last);
     await until(() => owner.sent.some(handoffOf));
     const delivered = owner.sent.find(handoffOf)!.last;
     assert.match(delivered, /Messages queued but NOT delivered to the agent:\n\[Main agent guidance\]\nCheck edge case X\./);
@@ -952,7 +954,7 @@ test('when a remote window\'s /complete handoff turn fails, unread guidance stay
     await completing;
 
     // The owner falls back to the compactor: the guidance must appear ONLY as undelivered, never as ordinary MAIN AGENT input.
-    const handoffOf = (s: { last: string }) => new RegExp(`^\\[${id}\\] Connected conversation completed by user`).test(s.last);
+    const handoffOf = (s: { last: string }) => new RegExp(`^\\[${id}\\] Connected conversation completed`).test(s.last);
     await until(() => owner.sent.some(handoffOf));
     const compactorInput = owner.sent.find(s => s.system.includes('handoff') && s.last.includes('First turn.'))?.last ?? '';
     assert.match(compactorInput, /Messages queued but NOT delivered to this agent:\n\[Main agent guidance\]\nDo not deploy yet\./);
@@ -980,7 +982,7 @@ test('delivered guidance stays in zoom and compactor fallback when an identical 
     const client = await connectWindow(profilePath(name), () => {}, () => {});
     let settled = false;
     const off = owner.session.subscribe(event => {
-      if (event.type === 'agent_settled' && owner.sent.some(s => s.last.includes(`[${id}] Connected conversation completed by user`))) settled = true;
+      if (event.type === 'agent_settled' && owner.sent.some(s => s.last.includes(`[${id}] Connected conversation completed`))) settled = true;
     });
     try {
       await client.request('register', JSON.stringify({ id, task: 'First turn.', cwd: dir, model: 'fixture/fixture', thinking: 'off', pid: process.pid, session: manager.getSessionFile(), receives: true }));
@@ -1020,7 +1022,7 @@ test('when two steered tells drain across an intermediate stop reply during a fa
     assert.equal(await owner.ask(`CALL tell ${JSON.stringify({ id, message: 'First queued note.' })}`), 'Reply: Message sent to the connected window.');
     assert.equal(await owner.ask(`CALL tell ${JSON.stringify({ id, message: 'Second queued note.' })}`), 'Reply: Message sent to the connected window.');
     await new Promise(resolve => setTimeout(resolve, 50));
-    const handoffOf = (s: { last: string }) => new RegExp(`^\\[${id}\\] Connected conversation completed by user`).test(s.last);
+    const handoffOf = (s: { last: string }) => new RegExp(`^\\[${id}\\] Connected conversation completed`).test(s.last);
     let settled = false;
     const off = owner.session.subscribe(event => {
       if (event.type === 'agent_settled' && owner.sent.some(handoffOf)) settled = true;
@@ -1100,7 +1102,7 @@ test('a child subagent report queued while a remote window is busy before /compl
     const handoffPrompt = window.sent.find(s => s.last.startsWith(HANDOFF_REQUEST))?.last ?? '';
     assert.match(handoffPrompt, new RegExp(`Reports from your subagents that you never read:[\\s\\S]*\\[${child.id}\\] Reply:`));
     assert.ok(!window.sent.some(s => s.last.startsWith(`[${child.id}] Reply:`)), 'the queued report did not steer into a turn');
-    const handoffOf = (s: { last: string }) => new RegExp(`^\\[${id}\\] Connected conversation completed by user`).test(s.last);
+    const handoffOf = (s: { last: string }) => new RegExp(`^\\[${id}\\] Connected conversation completed`).test(s.last);
     await until(() => owner.sent.some(handoffOf));
     const delivered = owner.sent.find(handoffOf)!.last;
     assert.match(delivered, /Handoff: the user asked about the colour/);
@@ -1161,7 +1163,7 @@ test('a verification tool call run during a failing /complete handoff is preserv
     const role = window.role(), id = role?.role === 'window' ? role.id : '';
     let settled = false;
     const off = owner.session.subscribe(event => {
-      if (event.type === 'agent_settled' && owner.sent.some(s => s.last.includes(`[${id}] Connected conversation completed by user`))) settled = true;
+      if (event.type === 'agent_settled' && owner.sent.some(s => s.last.includes(`[${id}] Connected conversation completed`))) settled = true;
     });
     try {
       await window.ask('/complete');
@@ -1185,7 +1187,7 @@ test('a remote window whose written /complete handoff is itself JSON is delivere
     await window.ask('Give me a JSON summary.');
     const role = window.role(), id = role?.role === 'window' ? role.id : '';
     await window.ask('/complete');
-    const handoffOf = (s: { last: string }) => new RegExp(`^\\[${id}\\] Connected conversation completed by user`).test(s.last);
+    const handoffOf = (s: { last: string }) => new RegExp(`^\\[${id}\\] Connected conversation completed`).test(s.last);
     await until(() => owner.sent.some(handoffOf));
     const delivered = owner.sent.find(handoffOf)!.last;
     assert.ok(delivered.includes(jsonSummary), 'the JSON handoff text arrives verbatim');
@@ -1219,7 +1221,7 @@ test('a report for a window that is writing its handoff goes to the main chat, n
     assert.equal(readRuns(profilePath(name)).find(run => run.id === late.id)!.parentId, undefined, 'Main owns it before the handoff finishes');
     releaseHandoff();
     await completing;
-    const handoffOf = (s: { last: string }) => /^\[\w+\] Connected conversation completed by user/.test(s.last);
+    const handoffOf = (s: { last: string }) => /^\[\w+\] Connected conversation completed/.test(s.last);
     await until(() => owner.sent.some(handoffOf));
     const delivered = owner.sent.find(handoffOf)!.last;
     assert.match(delivered, /Handoff: the user asked about the colour/, 'the handoff is the window\'s answer to the handoff request');
@@ -1228,4 +1230,22 @@ test('a report for a window that is writing its handoff goes to the main chat, n
     assert.match(owner.sent.find(s => s.last.startsWith(`[${late.id}] Reply:`))!.last, new RegExp(`connected window ${late.parentId}`));
     assert.match(delivered, new RegExp(`Transferred to Main.*${late.id}`));
   } finally { releaseChild(); releaseHandoff(); await window.close(); await owner.close(); }
+});
+
+
+test('only desktop RPC sessions get window tools and only Main needs a target', async t => {
+  const name = profile(), calls: unknown[] = [];
+  const host = () => rpc(name, undefined, 'rpc', true, undefined, { windowTools: async (title, request) => {
+    assert.equal(title, 'optchat.window');
+    calls.push(JSON.parse(request!));
+    return 'Accepted';
+  } });
+  const main = await host(), side = await host(), other = await rpc(name);
+  t.after(async () => { await other.close(); await side.close(); await main.close(); });
+  assert.match(await main.ask('CALL complete_window {}') ?? '', /Name the connected window/);
+  assert.equal(await main.ask('CALL open_window {"title":"Side","prompt":"Start"}'), 'Reply: Accepted');
+  assert.equal(await side.ask('CALL complete_window {}'), 'Reply: Accepted');
+  await other.ask('Hello');
+  assert.ok(!other.session.getActiveToolNames().includes('open_window'));
+  assert.deepEqual(calls, [{ action: 'open', title: 'Side', prompt: 'Start' }, { action: 'complete' }]);
 });

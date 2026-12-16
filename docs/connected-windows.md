@@ -96,3 +96,12 @@ If the profile is open in another Pi, `pi -p` joins it like a connected window: 
 
 - A failed join exits non-zero.
 - A profile held by another `pi -p` (or JSON-mode) run can't be joined, since that run exits after its own prompt. Once it exits, `auto` opens the profile itself; `join` still fails, as no Pi has it open.
+
+
+## Asking for a window
+
+In the OptChat app, `open_window` opens a separate conversation for the user, unlike `spawn`, which delegates work to a background agent. Main and connected windows can open one. It always belongs to Main. Without a `prompt` it stays empty; otherwise the opening message names the agent that sent it. The `title`, `cwd`, `model` (`provider/id`), `thinking` and `machine` are optional. On the same machine, model, thinking and folder carry over. On another machine, its own Pi defaults apply unless a model or thinking level is specified. Use `@local` to return from a remote machine.
+
+`complete_window` hands a conversation to Main when the user wants to wrap up. Main names the window by `id`; a connected window completes only itself. In the terminal this works for connected conversations run by the profile owner, not attached background agents. If Main is running in a terminal and a desktop window joins it, that terminal cannot request Complete from the app. Ask the app window itself or use its Complete button. A busy window finishes its turn before the handoff; a queue acknowledgement is not a completed handoff.
+
+The app advertises support with `OptChat desktop: window tools v1.` in its RPC addendum. It intercepts `input` requests named `optchat.window` (JSON placeholder with `action: open` or `complete` and the tool arguments) and answers with a status or `Error: …`. Other RPC hosts need not implement this and receive no such requests. The terminal doesn't open new tabs.

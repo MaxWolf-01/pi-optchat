@@ -18,7 +18,7 @@ const OUTPUT_TOKENS = 16_000;
 
 function formatEvidence({ run, messages, transcriptError }: HandoffEvidence) {
   let firstUser = true;
-  const transcript = `AGENT ${run.id} · parent ${run.parentId ?? 'main'} · ${run.state}\nWorking directory: ${run.cwd}\n${run.connected ? 'USER REQUEST' : 'DELEGATED TASK'}: ${run.task}\nTranscript: ${run.sessionFile ?? 'not created'}${transcriptError ? `\nTranscript read failed: ${transcriptError}` : ''}\n\n` + messages.flatMap(message => {
+  const transcript = `AGENT ${run.id} · parent ${run.parentId ?? 'main'} · ${run.state}\nWorking directory: ${run.cwd}\n${run.connected ? 'OPENING MESSAGE' : 'DELEGATED TASK'}: ${run.task}\nTranscript: ${run.sessionFile ?? 'not created'}${transcriptError ? `\nTranscript read failed: ${transcriptError}` : ''}\n\n` + messages.flatMap(message => {
     if (message.role === 'user') {
       const text = textContent(message.content);
       if (firstUser) { firstUser = false; return []; }

@@ -95,6 +95,19 @@ async function fixture(contextWindow = 1_000_000, maxTokens = 64_000) {
         message.content = [{ type: 'toolCall', id: 'tell-main', name: 'tell_parent', arguments: { message: 'Need a decision from the main agent.' } }];
         message.stopReason = 'toolUse';
       }
+      if (!summary && !handoff && last?.role === 'user' && task === 'stuck turn') {
+        message.content = [{ type: 'toolCall', id: 'stuck-turn', name: 'stuck', arguments: {} }];
+        message.stopReason = 'toolUse';
+      }
+      if (!summary && !handoff && last?.role === 'user' && task.startsWith('complete-window')) {
+        const [, target] = task.split(':');
+        message.content = [{ type: 'toolCall', id: task === 'complete-window-error' ? 'complete-err' : 'complete-win', name: 'complete_window', arguments: target ? { id: target } : {} }];
+        message.stopReason = 'toolUse';
+      }
+      if (!summary && !handoff && last?.role === 'toolResult' && last.toolCallId === 'complete-err') {
+        message.stopReason = 'error'; message.errorMessage = 'Synthetic failure after complete_window';
+        message.content = [{ type: 'text', text: '' }];
+      }
       void (async () => {
         stream.push({ type: 'start', partial: message });
         const hold = summary || handoff ? control.holdSummary : task.includes('hold work') || last?.role === 'toolResult' && text.includes('DESCENDANT_TESTS_PASSED_123');
@@ -356,7 +369,7 @@ test('connected window keeps one real SDK conversation, communicates both ways, 
     assert.equal(f.children.history.records.get(descendant)?.state, 'stopped');
     assert.equal(f.children.history.records.get(id)?.state, 'completed');
     assert.equal(f.children.history.records.get(id)?.handoff?.delivered, true);
-    assert.match(f.reports.at(-1) ?? '', /completed by user/);
+    assert.match(f.reports.at(-1) ?? '', /Connected conversation completed/);
     assert.equal(f.summaries.length, 1);
     assert.match(f.summaries[0], /Correction: keep the existing API/);
     assert.match(f.summaries[0], /Main agent: proceed/);
@@ -418,7 +431,7 @@ test("a headless run joins a busy profile: it gets the final reply after the age
     const [id] = [...f.children.history.records.values()].filter(run => run.connected).map(run => run.id);
     await until(() => f.children.history.records.get(id)?.handoff?.delivered === true);
     assert.equal(f.children.history.records.get(id)?.state, 'completed');
-    assert.match(f.reports.at(-1) ?? '', /completed by user/);
+    assert.match(f.reports.at(-1) ?? '', /Connected conversation completed/);
     await assert.rejects(joined.ask('again', f.dir), /one request/);
     // Window events cut long text for display; the printed reply is never cut.
     assert.equal(await (await joinHeadless(f.dir)).ask('long reply', f.dir), `${'x'.repeat(300_000)}END`);
@@ -1338,8 +1351,8 @@ test('an ended window writes its own handoff from its cached context, and the co
     await until(() => f.children.history.records.get(id)?.state === 'waiting');
     await f.children.finish(id, 'complete');
     const text = f.children.history.records.get(id)?.handoff?.text ?? '';
-    assert.match(text, /completed by user\..*\nWindow handoff: kept the existing API\.\n/);
-    assert.match(f.contexts.at(-1)!.messages.at(-1)!, /ended: the user completed it/);
+    assert.match(text, /Connected conversation completed\..*\nWindow handoff: kept the existing API\.\n/);
+    assert.match(f.contexts.at(-1)!.messages.at(-1)!, /ended: it was handed back to the main chat/);
     assertCachedPrefix(f.contexts);
     assert.equal(f.summaries.length, 0);
     // The handoff is a turn in the window's own transcript, so its usage is counted with the window's.
@@ -1440,7 +1453,7 @@ test('closing while a window writes its handoff does not wait for it, and the ne
     try {
       await restored.recoverHandoffs();
       assert.equal(delivered.length, 1);
-      assert.match(delivered[0], /completed by user\..*\nWindow handoff: kept the existing API\.\n/);
+      assert.match(delivered[0], /Connected conversation completed\..*\nWindow handoff: kept the existing API\.\n/);
       assert.equal(f.summaries.length, 0);
     } finally { await restored.close(); }
   } finally { await f.close(); }
@@ -1625,10 +1638,60 @@ test('a parent guides only its own children, and only a window running its own a
       await assert.rejects(client.request(action, JSON.stringify([{ task: 'x' }]), f.dir), new RegExp(`Only a window running its own agent asks for ${action}`));
     assert.ok(!f.children.live(id)!.session.getActiveToolNames().includes('peers'));
     const [other] = await f.children.spawn([{ task: 'not yours' }], f.dir);
+    assert.ok(!f.children.live(other)!.session.getActiveToolNames().some(tool => tool === 'complete_window' || tool === 'open_window'));
     const peers = f.children.live(other)!.session.agent.state.tools.find(tool => tool.name === 'peers')!;
     assert.equal(textContent((await peers.execute('test', {})).content), 'No active siblings.');
     await until(() => f.children.history.records.get(other)?.state === 'completed');
     assert.equal(f.children.transcript(id, other), undefined, 'a top-level subagent cannot read a connected window as a sibling');
     await assert.rejects(f.children.guide(id, other, 'Do more.'), /only guide your own children/);
   } finally { client.close(); await close(); await f.close(); }
+});
+
+test('a terminal window can request its own handoff, not another window’s', async () => {
+  const f = await fixture();
+  try {
+    const [id] = await f.children.spawn([{ task: 'complete-window:deadbeef' }], f.dir, undefined, undefined, true);
+    await until(() => f.children.live(id)?.info.state === 'waiting');
+    assert.ok(!f.children.live(id)!.session.getActiveToolNames().includes('open_window'));
+    const rejected = f.children.messages(id).find(m => m.role === 'toolResult' && m.toolName === 'complete_window');
+    assert.ok(rejected?.role === 'toolResult' && rejected.isError);
+    assert.match(textContent(rejected.content), /can only complete itself/);
+    await f.children.tell(id, 'complete-window', 'user');
+    await until(() => !f.children.live(id));
+    assert.ok(f.reports.some(r => r.includes(`[${id}] Connected conversation completed.`) && r.includes('Window handoff: kept the existing API.')));
+  } finally { await f.close(); }
+});
+
+test('a handoff requested by Main waits for the current turn and new user input cancels it', async () => {
+  const f = await fixture();
+  try {
+    for (const cancel of [false, true]) {
+      const [id] = await f.children.spawn([{ task: 'stuck turn' }], f.dir, undefined, undefined, true);
+      await until(() => !!f.children.live(id)?.tools.has('stuck-turn'));
+      assert.match(f.children.queueWindowCompletion(id) ?? '', /Queued/);
+      assert.equal(f.children.history.records.get(id)?.handoff, undefined);
+      if (cancel) await f.children.tell(id, 'actually keep this open', 'user');
+      f.control.releaseTool();
+      if (cancel) {
+        await until(() => f.children.live(id)?.info.state === 'waiting');
+        assert.equal(f.children.history.records.get(id)?.handoff, undefined);
+        f.children.queueWindowCompletion(id);
+      }
+      await until(() => !f.children.live(id));
+      assert.equal(f.children.history.records.get(id)?.handoff?.reason, 'complete');
+    }
+    const [failed] = await f.children.spawn([{ task: 'complete-window-error' }], f.dir, undefined, undefined, true);
+    await until(() => !f.children.live(failed));
+    assert.equal(f.children.history.records.get(failed)?.handoff?.reason, 'failed');
+  } finally { f.control.releaseTool(); await f.close(); }
+});
+
+test('a skill in an agent opening does not hide the author or forward the expanded skill to Main', async () => {
+  const f = await fixture();
+  try {
+    const task = '<skill name="review" location="/test">\nSKILL BODY\n</skill>\n\n[Opened by Main chat agent, not the user]\n\nRun /skill:review';
+    await f.children.adopt({ id: 'agopen01', task, cwd: f.dir, model: 'window-test/child', thinking: 'off', pid: process.pid });
+    assert.match(f.reports[0], /An agent started a connected conversation.*not the user\]\n\nRun \/skill:review/);
+    assert.doesNotMatch(f.reports[0], /SKILL BODY/);
+  } finally { await f.close(); }
 });

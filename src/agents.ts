@@ -10,10 +10,11 @@ import type { Api, Model } from '@earendil-works/pi-ai';
 import { allowSearch, SEARCH_DOC, VIEW_DOC } from './core/prompts.ts';
 import { batchPeers, windowHandoff, CONNECTED, cutOffChildren, delegation, machinesHint, NO_DELEGATION, NOT_CONNECTED, RESTARTED, STEERABLE, SUBAGENT } from './prompts.ts';
 import { memoryTools } from './tools.ts';
+import { completeWindowTool } from './window-tools.ts';
 import { searchTool } from './core/tools.ts';
 import { isView, VIEW } from './core/memory.ts';
 import { childView } from './child-view.ts';
-import { expandSkills } from './skills.ts';
+import { expandSkills, parseSkillBlocks } from './skills.ts';
 import { noteLimits, noteRefusal } from './limits.ts';
 import type { Memory } from './memory.ts';
 import { memoryGeneration } from './replica-sync.ts';
@@ -56,6 +57,8 @@ export interface LiveRun {
   adoption?: Promise<void>;
   /** Why stop() ended it; the first stop wins. Unset for a connected run: its handoff says how it ended, and it cannot be resumed. */
   stoppedBy?: StopCause;
+  /** Queued by complete_window: finish with a normal handoff once the turn succeeds. */
+  completeQueued?: boolean;
 }
 /** `parent`: its parent agent was stopped, or ended while it still worked. `pi`: Pi closed or reloaded while it was paused (working runs are cut off and resumed instead); a paused child whose parent still works gets `parent`, since close() stops that parent, which marks its descendants first. */
 type StopCause = 'user' | 'parent' | 'pi';
@@ -78,6 +81,7 @@ interface Options { parentSession?: string; usage?: UsageLedger; createSession?:
   rootReport?: (runId: string, report: Report, batch?: string) => void;
   /** Read on every spawn, so a changed profile setting applies to the next one. Missing settings take their defaults. */
   settings?: () => Partial<ProfileConfig>;
+  completedLabel?: string;
   /** The compactor's handoff, when the window can't write its own. */
   summarizeHandoff?: (run: RunInfo, messages: AgentMessage[], descendants?: HandoffEvidence[], signal?: AbortSignal) => Promise<string>;
   /** How long a window may take to write its handoff before the compactor writes it; 5 minutes by default. */
@@ -185,6 +189,7 @@ const originNote = (run?: RunInfo) => run?.inheritedFrom && !run.parentId
   ? `\n\n(Started by connected window ${run.inheritedFrom}, which has ended. This agent now reports to you.)` : '';
 
 const finalAnswer = (run: RunInfo, deleted = false) => `${reportHead(run)} ${run.report}${deleted ? '' : `\n\n${fullChat(run.id)}`}`;
+const AGENT_OPENED_WINDOW = /^\[Opened by (?:Main chat|connected window [0-9a-f]{8}) agent, not the user\]\n\n/;
 
 export class Children {
   private readonly running = new Map<string, LiveRun>();
@@ -529,7 +534,7 @@ export class Children {
       customTools: [
         ...memoryTools(signal => this.memory.read(signal), (run, page, signal) => this.page(run, page, signal, id)),
         ...(memorySearch ? [searchTool(signal => this.memory.read(signal))] : []),
-        ...(connected ? [] : [this.peersTool(id)]),
+        ...(connected ? [completeWindowTool(async target => this.completeSelfWindow(id, target), true)] : [this.peersTool(id)]),
         ...(delegates && !connected ? [spawn] : []),
         ...(delegates ? [tell, modelsTool(provider => this.models(provider))] : []),
         this.parentTool(id, connected),
@@ -575,6 +580,32 @@ export class Children {
         return result(parentId ? `Message sent to parent ${parentId}.` : 'Message sent to the main agent.');
       },
     };
+  }
+  private completeSelfWindow(id: string, target?: string) {
+    if (target !== undefined && target.trim() !== id) {
+      throw new Error(`This connected window (${id}) can only complete itself, not ${target.trim() || 'another window'}. Omit id or pass ${id}.`);
+    }
+    const queued = this.queueWindowCompletion(id);
+    if (!queued) throw new Error(`Connected window ${id} is no longer active.`);
+    return queued;
+  }
+  /** Queues an SDK connected window to hand off normally once its turn succeeds; undefined when `id` is not one. */
+  queueWindowCompletion(id: string): string | undefined {
+    const live = this.running.get(id);
+    if (!live?.info.connected) return undefined;
+    if (this.closing) throw new Error('Profile is closing.');
+    if (live.info.handoff || !['running', 'waiting', 'paused'].includes(live.info.state)) {
+      throw new Error(`${id} is already finishing. Its handoff will arrive on its own.`);
+    }
+    if (live.info.state === 'paused' && !live.pendingGuidance.length) {
+      throw new Error(`${id} is paused after a user interrupt; wait for the user or send a message before completing it.`);
+    }
+    if (live.completeQueued) return `Window ${id} is already queued to complete once its turn succeeds.`;
+    live.completeQueued = true;
+    live.wake?.();
+    return live.info.state === 'waiting' && !live.session.isStreaming && !live.pendingGuidance.length && !live.pendingReports.length
+      ? `Completing connected window ${id} and preparing its handoff for Main.`
+      : `Queued completion for connected window ${id}. It will hand off to Main once its turn succeeds.`;
   }
   /** A parent agent's tell to one of its own children. */
   async guide(parentId: string, id: string, message: string) {
@@ -718,6 +749,7 @@ export class Children {
       await this.prompt(live, prompt, live.prompting);
       while (info.state !== 'stopping') {
         if (live.interruption) {
+          live.completeQueued = false;
           // Wait for the abort started by interrupt() and any in-flight steer() to settle before clearing queues or
           // prompting, so a callback run active while `waiting` cannot swallow the post-interrupt prompt into the
           // dying turn and a late steer cannot re-enqueue a duplicate after clearQueue().
@@ -755,8 +787,10 @@ export class Children {
           continue;
         }
         const last = session.messages.findLast(m => m.role === 'assistant');
+        const failed = last?.role === 'assistant' && (last.stopReason === 'error' || last.stopReason === 'aborted');
+        if (!paused && !session.isStreaming && failed) live.completeQueued = false;
         // An error ends the turn, not the run: children still at work report to it and it answers them, as the main agent does.
-        if (!paused && !session.isStreaming && last?.role === 'assistant' && (last.stopReason === 'error' || last.stopReason === 'aborted') && !live.pendingReports.length && !this.directChildren(info.id).length) break;
+        if (!paused && !session.isStreaming && failed && !live.pendingReports.length && !this.directChildren(info.id).length) break;
         if (live.pendingGuidance.length) {
           transition(info, 'running'); this.save(info);
           const guidance = live.pendingGuidance.shift()!;
@@ -769,6 +803,11 @@ export class Children {
           continue;
         }
         if (session.isStreaming) { await session.waitForIdle(); continue; }
+        if (live.completeQueued && last?.role === 'assistant' && !failed) {
+          info.handoff ??= { reason: 'complete' };
+          this.save(info);
+          break;
+        }
         const children = this.directChildren(info.id).flatMap(child => child.completion ? [child.completion] : []);
         if (!children.length && !info.connected) break;
         const wake = new Promise<void>(resolve => { live.wake = resolve; });
@@ -899,7 +938,10 @@ export class Children {
     if (live && !['running', 'waiting', 'paused'].includes(live.info.state)) throw new Error(`${id} is finishing. Its report will arrive on its own${live.info.connected || source === 'user' ? '' : '; tell it again after that to resume it'}.`);
     if (!live) throw new Error(`No running subagent ${id}.`);
     const text = live.info.connected && source === 'manager' ? `[Main agent guidance]\n${message.trim()}` : message.trim(); if (!message.trim()) throw new Error('Message is empty.');
-    if (source === 'user') this.memory.log('user', `Direct guidance to subagent [${id}]: ${text}`);
+    if (source === 'user') {
+      live.completeQueued = false;
+      this.memory.log('user', `Direct guidance to subagent [${id}]: ${text}`);
+    }
     const guidance: Guidance = { text, date: Date.now(), state: 'queued', from: source };
     live.info.guidance.push(guidance); this.save(live.info);
     try {
@@ -1097,7 +1139,9 @@ export class Children {
   }
   async adopt(window: RemoteWindow, { announce = true } = {}) {
     const { id, cwd, task } = window;
-    if (this.registerWindow(window) && announce) await this.report(`[${id}] User started a connected conversation in ${cwd}, in a Pi window of its own. That agent is handling this request with the user directly; don't do it yourself. Initial message: ${task}\n\nUse tell with this agent ID only if you know something it needs. It sends a final handoff on completion or disconnect.`, { quiet: true });
+    const opening = parseSkillBlocks(task)?.body ?? task;
+    const byAgent = AGENT_OPENED_WINDOW.test(opening);
+    if (this.registerWindow(window) && announce) await this.report(`[${id}] ${byAgent ? 'An agent' : 'User'} started a connected conversation in ${cwd}, in a Pi window of its own. That agent is handling this request with the user directly; don't do it yourself. Initial message: ${byAgent ? opening : task}\n\nUse tell with this agent ID only if you know something it needs. It sends a final handoff on completion or disconnect.`, { quiet: true });
   }
   private prepareRemoteEnd(run: RunInfo, reason: FinishReason, written?: RemoteHandoff) {
     run.handoff = { reason, ...(written?.unread?.length ? { unread: written.unread } : {}) }; run.ended = Date.now();
@@ -1214,7 +1258,7 @@ export class Children {
           : `No transcript available. Run metadata: ${join(this.profileDirectory, 'runs', `${record.id}.optchat.json`)}`;
         return `[${record.id}] ${record.state}${record.parentId ? ` · parent ${record.parentId}` : ''}\n${location}${transcriptError ? `\nTranscript read failed: ${transcriptError}` : ''}`;
       }).join('\n');
-      handoff.text = `[${run.id}] Connected conversation ${handoff.reason === 'complete' ? 'completed by user' : `interrupted (${handoff.reason})`}. This describes the conversation ending, not proof that every task succeeded.\n${summary}\n${source}\n\n${fullChat(run.id)}`;
+      handoff.text = `[${run.id}] Connected conversation ${handoff.reason === 'complete' ? this.options.completedLabel ?? 'completed' : `interrupted (${handoff.reason})`}. This describes the conversation ending, not proof that every task succeeded.\n${summary}\n${source}\n\n${fullChat(run.id)}`;
       run.report = handoff.text; this.save(run);
     }
     await this.report(handoff.text, { once: true });

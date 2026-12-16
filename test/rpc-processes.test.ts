@@ -79,7 +79,7 @@ test('two real pi --mode rpc processes on one profile: the second is a window, /
   await until('the window reply', () => window.text().includes('Reply: What colour?'));
   window.prompt('/complete');
   await until('the window completed', () => window.role()?.completed === true);
-  await until('the handoff in the owner', () => owner.text().includes('completed by user') && owner.text().includes('Handoff: the user asked about the colour'));
+  await until('the handoff in the owner', () => owner.text().includes('Connected conversation completed.') && owner.text().includes('Handoff: the user asked about the colour'));
   // T3 Code sends the next message to the same process: it starts a new connected conversation instead of hanging.
   const done = window.role()?.id;
   window.prompt('Next topic?');

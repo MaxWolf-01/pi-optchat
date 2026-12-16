@@ -19,6 +19,7 @@ import { saveImages } from './images.ts';
 import { asUser, atWork, buildContext, logMessage, previousExchange, refreshFraction, REPORT_TYPE, RUN_BOUNDARY, textContent, typedText } from './transcript.ts';
 import { boundedMessage, refreshedRun, refreshBudget, refreshPoint } from './core/messages.ts';
 import { registerReportRenderer, type ReportDetails } from './report-message.ts';
+import { registerWindowTools, WINDOW_TOOLS } from './window-tools.ts';
 import { memoryTools } from './tools.ts';
 import { result, searchTool } from './core/tools.ts';
 import { Children, loadedBuiltins, modelsTool, refreshContextFiles, registerSpawn } from './agents.ts';
@@ -301,8 +302,12 @@ export default function optchat(pi: ExtensionAPI) {
       const inbox = new Inbox(dir);
       const recovered = pendingImport(dir) ? 0 : inbox.recover(memory);
       if (recovered) ctx.ui.notify(`Recovered ${recovered} unanswered inputs into ${name}'s memory. Ask to continue them when ready.`, 'info');
+      // Older app owners recognize only the original handoff heading. TUI and other RPC hosts need no compatibility label.
+      const legacy = ctx.mode === 'rpc' && pi.getFlag('optchat-connect') === 'off' && launch.appendSystemPrompt?.length
+        && !launch.appendSystemPrompt.some(text => text.includes(WINDOW_TOOLS));
       const children = new Children(memory, ctx.modelRegistry, () => config.subagent, () => `${readInstructions(dir)}\n\n${IMPORT_GUIDANCE}`,
         deliverReport, text => ctx.ui.notify(text, 'error'), dir, { parentSession: sessionId, usage, limits: dir, builtins: () => loadedBuiltins(pi), settings: () => config, hold: (batch, texts) => reports.hold(batch, texts),
+          completedLabel: legacy ? 'completed by user' : undefined,
           summarizeHandoff: createHandoffSummarizer(ctx.modelRegistry, () => config.compactor, account, undefined, dir) });
       reports.recover(memory);
       rememberProfile(name);
@@ -521,6 +526,7 @@ export default function optchat(pi: ExtensionAPI) {
   pi.on('agent_start', (_event, ctx) => { working = true; showTitle(ctx); });
   // Every run starts here, reports sent while Pi is idle too (Pi 1.2+).
   pi.on('before_agent_start', async (event, ctx) => {
+    if (active || rpcWindow) windowTools(ctx, event.systemPromptOptions.appendSystemPrompt, !!rpcWindow);
     if (rpcWindow) { await rpcWindow.beforeRun(event, syncSpawn); return; }
     if (!active) return; // Plain Pi run: leave Pi's own prompt untouched.
     const a = active;
@@ -660,6 +666,7 @@ export default function optchat(pi: ExtensionAPI) {
     const tools = pi.getActiveTools();
     if (tools.includes('search') !== memorySearch) pi.setActiveTools(memorySearch ? [...tools, 'search'] : tools.filter(name => name !== 'search'));
   };
+  const windowTools = registerWindowTools(pi, id => required().children.queueWindowCompletion(id));
   const syncSpawn = registerSpawn(pi, { label: 'Spawn background agents',
     description: 'Start background subagents, returning IDs immediately. Use only when the user asks. Give each task the cwd of the project it works on, so the subagent starts there with that project\'s AGENTS.md. Leave a task\'s model unset for the profile\'s default; name one only when the user asks, with an id from models(). Each receives the current memory view and read-only zoom/date. Whether children may delegate further, and how many agents may run at once, is set per profile. Completion reports arrive automatically; never poll or sleep waiting for them.',
     async execute(_id, args, signal, _update, ctx) {

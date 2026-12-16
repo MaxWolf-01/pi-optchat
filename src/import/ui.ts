@@ -51,7 +51,7 @@ export async function chooseImport(ctx: ImportUI, profile: string, memory: Memor
     ? await selectMany(ctx.ui, source === 'claude-memory' ? 'Memories' : 'Conversations', candidates, c => `${c.date.slice(0, 10)} · ${c.title} · ${c.id}`, signal) : candidates;
   if (!conversations) return;
   let read;
-  try { read = await select(memory, conversations, signal, (i, c) => ctx.ui.setWidget('optchat-import', [`Reading ${i + 1}/${conversations.length}: ${clean(c.title)}`])); }
+  try { read = await select(memory, conversations, signal, { reading: (i, c) => ctx.ui.setWidget('optchat-import', [`Reading ${i + 1}/${conversations.length}: ${clean(c.title)}`]) }); }
   finally { ctx.ui.setWidget('optchat-import', undefined); }
   // What gets staged, notes included, so the estimates below count them too.
   const { added, skipped, staged } = read, warnings = [...scan.warnings, ...read.warnings];

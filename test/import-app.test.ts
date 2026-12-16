@@ -8,12 +8,11 @@ import { setTimeout as sleep } from 'node:timers/promises';
 import { createAssistantMessageEventStream, type AssistantMessage } from '@earendil-works/pi-ai';
 import { createAgentSession, DefaultResourceLoader, ModelRuntime, SessionManager, SettingsManager } from '@earendil-works/pi-coding-agent';
 import optchat from '../src/index.ts';
-import { controlImport, historyRoots, previewImport, readImport, readMemory, scanClaudeMemories, scanLocal, startImport, type Conversation, type ImportStatus } from '../src/files.ts';
+import { controlImport, historyRoots, parseImportedEntry, previewImport, readConversation, readImport, readMemory, scanChatGPT, scanClaudeMemories, scanLocal, startImport, type Conversation, type ImportedEntry, type ImportStatus } from '../src/files.ts';
 import { Memory } from '../src/memory.ts';
 import { bytes, head, NODE, SOURCE, type Compression } from '../src/core/memory.ts';
 import { discardImport, pendingImport, prepareImport, runImport } from '../src/import/job.ts';
-import type { ImportedEntry } from '../src/import/sources.ts';
-import { estimate, parseSelection, select } from '../src/import/plan.ts';
+import { estimate, parseSelection, select, stageSelection } from '../src/import/plan.ts';
 import { createProfile, describeOwner, loadConfig, lockProfile, memoryDirectory, profilePath, profileSocket, saveConfig, type ModelChoice } from '../src/profiles.ts';
 import { COMPACT } from '../src/core/prompts.ts';
 import { createCompressor as createCoreCompressor } from '../src/core/compactor.ts';
@@ -58,6 +57,75 @@ test('an app scans a home of its choosing and previews conversations from severa
     if (oldHome === undefined) delete process.env.OPTCHAT_HOME; else process.env.OPTCHAT_HOME = oldHome;
     removeDir(dir);
   }
+});
+
+test('preview and staging combine local conversations, ChatGPT and parsed picks, preferring local provenance on duplicates', async () => {
+  const dir = temp('oc-mixed-'), entries = join(dir, 'entries.jsonl'), chatgpt = join(dir, 'export.json');
+  try {
+    histories(dir);
+    const [claude, codex] = await scanned(dir);
+    writeFileSync(chatgpt, JSON.stringify([{ id: 'chat', mapping: { u: { message: { author: { role: 'user' }, content: 'hello' } } } }]));
+    const conversations = [claude, ...(await scanChatGPT(chatgpt)).conversations];
+    const project = 'devbox:/home/me/repo';
+    const copy = await readConversation({ ...claude, project });
+    assert.deepEqual(copy.entries.map(e => e.receipt), (await readConversation(claude)).entries.map(e => e.receipt));
+    assert.equal(copy.entries[0].origin?.project, project);
+    const remote = await readConversation({ ...codex, project });
+    rmSync(codex.file);
+    const parsed = { entries: [...copy.entries, ...remote.entries], warnings: ['devbox: unsupported record'], conversations: 2 };
+    const preview = await previewImport(dir, conversations, undefined, parsed);
+    assert.deepEqual([preview.conversations, preview.added, preview.skipped, preview.warnings], [4, 5, 2, parsed.warnings]);
+
+    lines(entries, parsed.entries);
+    const choice = parseSelection(JSON.stringify({ conversations, mode: 'append', entries, chatgpt }));
+    const memory = await readMemory(dir), staged = await stageSelection(memory, choice);
+    assert.equal(staged.skipped, 2);
+    assert.deepEqual(staged.entries.filter(e => e.kind === 'note').map(e => e.origin?.project), ['/app', 'ChatGPT', project]);
+    assert.deepEqual(estimate(memory, staged.entries, 'append'), preview.append);
+  } finally { removeDir(dir); }
+});
+
+test('remote-only JSONL keeps Unicode separators inside messages and strips extra fields before staging', async () => {
+  const dir = temp('oc-remote-'), entries = join(dir, 'entries.jsonl');
+  try {
+    const origin = { source: 'codex', conversation: 'c', message: 'm', title: 'Remote', project: 'lab:/app' };
+    const entry = { kind: 'user', text: `one\u2028${'🌊'.repeat(20_000)}\u2029three`, date: '2026-03-01T00:00:00.000Z', receipt: 'import:1', origin };
+    const raw = { ...entry, i: 999, extra: true, origin: { ...origin, extra: 'ignore' } };
+    assert.deepEqual(parseImportedEntry(raw), entry);
+    assert.equal(parseImportedEntry({ ...raw, receipt: 'bad' }), undefined);
+    const reply = { kind: 'talk', text: 'ok', date: entry.date, receipt: 'import:2' };
+    writeFileSync(entries, `${JSON.stringify(raw)}\r\n\n${JSON.stringify({ ...reply, extra: true })}`);
+    const staged = await stageSelection(await readMemory(dir), { conversations: [], entries, mode: 'append' });
+    assert.deepEqual(staged.entries.slice(1), [entry, reply]); // After the conversation note.
+  } finally { removeDir(dir); }
+});
+
+test('empty parsed selections add nothing and a pre-aborted import never opens the file', async () => {
+  const dir = temp('oc-empty-'), entries = join(dir, 'entries.jsonl');
+  try {
+    const memory = await readMemory(dir), selection = { conversations: [], entries, mode: 'append' as const };
+    const reason = new Error('cancelled before open');
+    await assert.rejects(stageSelection(memory, selection, AbortSignal.abort(reason)), error => error === reason);
+    for (const blank of ['', '\n', ' \t\r\n']) {
+      writeFileSync(entries, blank);
+      await assert.rejects(stageSelection(memory, selection), /Nothing new to import/);
+    }
+  } finally { removeDir(dir); }
+});
+
+test('invalid parsed entries stop the entire selection, including valid picks before the bad line', async () => {
+  const dir = temp('oc-invalid-'), entries = join(dir, 'entries.jsonl');
+  try {
+    histories(dir);
+    const conversations = await scanned(dir), memory = await readMemory(dir);
+    for (const bad of [null, '', []]) assert.throws(() => parseSelection(JSON.stringify({ conversations, mode: 'append', entries: bad })), /Invalid import selection/);
+    const [entry] = (await readConversation(conversations[0])).entries;
+    for (const bad of ['{', 'null', JSON.stringify({ ...entry, kind: 'bogus' }), JSON.stringify({ ...entry, receipt: 'wrong' }),
+      JSON.stringify({ ...entry, receipt: 'import:' }), JSON.stringify({ ...entry, receipt: 1 }), JSON.stringify({ ...entry, origin: {} })]) {
+      writeFileSync(entries, `${JSON.stringify(entry)}\n${bad}\n`);
+      await assert.rejects(stageSelection(memory, { conversations, entries, mode: 'append' }), /Invalid imported entry at .*entries.jsonl:2/);
+    }
+  } finally { removeDir(dir); }
 });
 
 test('estimate and previewImport match staging for longLeaves, merges, unbuilt leaves, deduped notes, empty sets and claude-memory', async () => {
@@ -361,9 +429,14 @@ test('an app starts, pauses, resumes and discards an import in the Pi that owns 
       commandContextActions: { waitForIdle: async () => {}, newSession, fork: cancelled, navigateTree: cancelled, switchSession: cancelled, reload: async () => {} } });
 
     const conversations: Conversation[] = await scanned(home);
-    const started = await startImport(profile, { conversations, mode: 'append' });
+    // The same remote conversation on two machines: the first one supplied wins, and resume needs no picks file.
+    const entries = join(dir, 'picks.jsonl');
+    const remote = async (project: string) => (await readConversation({ ...conversations[1], project })).entries;
+    lines(entries, [...await remote('devbox:/app'), ...await remote('lab:/app')]);
+    const started = await startImport(profile, { conversations: [conversations[0]], entries, mode: 'append', model: fixture });
+    rmSync(entries);
     // Two messages and a note for each conversation.
-    assert.deepEqual([started.state, started.state !== 'idle' && [started.added, started.total, started.mode]], ['running', [6, 6, 'append']]);
+    assert.deepEqual(started.state === 'running' && [started.added, started.total, started.skipped, started.mode, started.model], [6, 6, 2, 'append', fixture]);
     await assert.rejects(startImport(profile, { conversations, mode: 'append' }), /already open/);
 
     const paused = await controlImport(profile, 'pause');
@@ -377,6 +450,7 @@ test('an app starts, pauses, resumes and discards an import in the Pi that owns 
     assert.deepEqual(done.state === 'idle' && done.last && [done.last.added, done.last.mode], [6, 'append']);
     // One run, two sources, in date order: Codex's conversation started a day earlier.
     const memory = await readMemory(memoryDirectory(profile));
+    assert.match(memory.entries()[0].text, /in devbox:\/app,/);
     assert.deepEqual(memory.entries().map(e => [e.origin?.source, e.kind]),
       [['codex', 'note'], ['codex', 'user'], ['codex', 'talk'], ['claude', 'note'], ['claude', 'user'], ['claude', 'talk']]);
     await assert.rejects(startImport(profile, { conversations, mode: 'append' }), /Nothing new to import \(4 messages already present\)/);
@@ -400,7 +474,7 @@ test('an app starts, pauses, resumes and discards an import in the Pi that owns 
   }
 });
 
-test('startImport fails closed against an older owner when model is set, while model-less import-start still works', async () => {
+test('startImport fails closed against an older owner for entries or model, while plain import-start still works', async () => {
   const dir = temp('oc-import-old-owner-'), home = join(dir, 'home'), oldHome = process.env.OPTCHAT_HOME;
   process.env.OPTCHAT_HOME = join(dir, 'optchat');
   const received: { action: string; text?: string }[] = [];
@@ -429,7 +503,11 @@ test('startImport fails closed against an older owner when model is set, while m
     const override: ModelChoice = { provider: 'anthropic', model: 'claude-haiku-4-5', thinking: 'low' };
     await assert.rejects(startImport(profile, { conversations, mode: 'append', model: override }),
       /older pi-optchat that does not support per-import model overrides/);
-    assert.equal(received.length, 0, 'older owner never receives import-start for an explicit model override');
+    for (const model of [undefined, override]) {
+      await assert.rejects(startImport(profile, { conversations, mode: 'append', entries: join(dir, 'picks.jsonl'), model }),
+        /older pi-optchat that does not support pre-parsed import entries/);
+    }
+    assert.equal(received.length, 0, 'older owner never receives import-start for options it would ignore');
     assert.equal((await readImport(profile)).state, 'idle');
 
     // Without `model`, startImport still sends plain `import-start` for backwards compatibility.

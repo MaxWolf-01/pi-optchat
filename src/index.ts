@@ -717,9 +717,10 @@ export default function optchat(pi: ExtensionAPI) {
     if (importing || appImport) throw new Error('An import is already open in this profile.');
     if (action === 'import-discard') { discardImport(a.dir); status(ctx); return; }
     // `import-resume-model` resumes like `import-resume`, with the job's saved model: it only keeps older owners from resuming without it.
-    const starting = action === 'import-start' || action === 'import-start-model';
+    const starting = action === 'import-start' || action === 'import-start-model' || action === 'import-start-entries';
     const selection = starting ? parseSelection(text) : undefined;
     if (action === 'import-start-model' && !selection?.model) throw new Error('Invalid import selection');
+    if (action === 'import-start-entries' && !selection?.entries) throw new Error('Invalid import selection');
     if (selection?.model) checkModel(ctx, 'import model', selection.model);
     const { promise, resolve, reject } = Promise.withResolvers<void>();
     let answered = false;

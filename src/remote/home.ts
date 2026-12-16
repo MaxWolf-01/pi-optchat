@@ -7,7 +7,7 @@ import { atomicWrite } from '../store.ts';
 import type { Children } from '../agents.ts';
 import { isActiveRun, isRun } from '../run-record.ts';
 import { TranscriptPulls } from './transcripts.ts';
-import { MAX_FRAME, REMOTE_PROTOCOL, contextHash, listen, receive, runDigest, send, type Announcement, type Operation, type Reply, type Request, type ToHome } from './protocol.ts';
+import { MAX_FRAME, REMOTE_PROTOCOL, contextHash, listen, receive, runDigest, send, type Announcement, type Operation, type Reply, type Result, type Request, type ToHome } from './protocol.ts';
 
 type Pending = { machine: string; request: Request; route: (socket?: Socket) => void; finish: (reply: Reply) => void };
 type Link = {
@@ -184,17 +184,27 @@ export class RemoteHome {
       }
     }, warn);
   }
+  /** A window closing between the adoption request and its reply never took ownership. */
+  adopting(id: string, window: string) {
+    for (const { request: { operation } } of this.pending.values()) {
+      if (operation.action === 'adopt' && 'homeWindow' in operation && operation.homeWindow === window && operation.ids.includes(id)) return true;
+    }
+    return false;
+  }
   /** Idempotent: every stale snapshot prompts another release until the worker saves the change. */
-  release(machine: string, id: string, window: string) {
+  release(machine: string, id: string, window: string, rollback = false) {
     const socket = this.links.get(machine)?.socket;
-    if (socket) send(socket, { kind: 'release', id, window });
+    if (socket) send(socket, { kind: 'release', id, window, rollback });
   }
   async call(machine: string, operation: Operation, signal?: AbortSignal) {
+    return (await this.request(machine, operation, signal)).text;
+  }
+  async request(machine: string, operation: Operation, signal?: AbortSignal) {
     signal?.throwIfAborted();
     if (this.closing || !this.available()) throw new Error('Profile is importing or closing.');
     if (operation.action === 'spawn' && !this.machines.includes(machine)) throw new Error(`Unknown machine: ${machine}. Available: ${this.machines.sort().join(', ') || 'none'}.`);
     const opId = randomUUID(), request: Request = { kind: 'request', opId, operation };
-    const { promise, resolve, reject } = Promise.withResolvers<string>();
+    const { promise, resolve, reject } = Promise.withResolvers<Result>();
     const cancel = () => reject(signal?.reason);
     signal?.addEventListener('abort', cancel, { once: true });
     const contact = tracksContact(operation);
@@ -242,7 +252,7 @@ export class RemoteHome {
           }
         }
         if ('error' in reply) reject(new Error(reply.error));
-        else resolve(reply.text);
+        else resolve(reply);
       },
     });
     const retry = setInterval(() => { if (!this.links.has(machine)) this.update(machine); }, 500);

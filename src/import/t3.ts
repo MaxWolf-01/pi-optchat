@@ -67,6 +67,7 @@ const preambles = [
   'The preceding assistant response in this thread came from a separate scheduled run.',
 ];
 const tools = "[T3 Code: this message came through T3 Code's tools, not from the user typing in this chat.]";
+const ultrathink = /^Ultrathink:\n/;
 const userBoundary = '\n\nUser message:\n';
 export const historical = (text: string) => /^\[Historical (?:user|assistant); [^\n]+\]\n/.test(text);
 
@@ -79,7 +80,7 @@ function sender(text: string): Prompt {
   if (agent || scheduled) {
     const boundary = text.indexOf(userBoundary);
     if (boundary < 0) return { kind: 'work', text: text.slice(first.length).trimStart() };
-    text = text.slice(boundary + userBoundary.length);
+    text = text.slice(boundary + userBoundary.length).replace(ultrathink, '');
   }
   return { kind: 'user', text: text.split('\n', 1)[0] === tools ? text.slice(tools.length).trimStart() : text };
 }
@@ -88,15 +89,15 @@ const continuations = new Set(['Continue from where you left off.', 'Continue wh
 export function t3Prompt(raw: string): Prompt | undefined {
   // Codex can prepend MCP state in the same input_text as the sender or handoff.
   let text = raw.replace(/^<(external_mcp_app_[^\s>]+)(?: updated_at="[^"]*")?>[\s\S]*?<\/\1>\s*/gm, '')
-    .replace(/^Ultrathink:\n/, '');
+    .replace(ultrathink, '');
   if (preambles.some(prefix => text.startsWith(prefix))) {
     // Handed-off history can itself contain earlier prompts.
     const boundary = text.lastIndexOf(userBoundary);
     if (boundary < 0) return;
-    text = text.slice(boundary + userBoundary.length);
+    text = text.slice(boundary + userBoundary.length).replace(ultrathink, '');
   }
   const prompt = sender(text);
-  text = context(prompt.text).replace(/^Ultrathink:\n/, '');
+  text = context(prompt.text).replace(ultrathink, '');
   if (text !== prompt.text) text = text.trim();
   if (!text.trim() || historical(text) || continuations.has(text.trim())
     || text.startsWith('Continue where you left off. Your last turn was cut short,')) return;

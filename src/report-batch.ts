@@ -1,4 +1,4 @@
-export interface ChildReport { id: string; text: string }
+export interface ChildReport { id: string; text: string; finished?: boolean }
 export type HoldReports = (batch: string, texts: string[], eventId?: string, member?: string) => void;
 
 /** Each child has one slot in spawn order. A pause fills it with a note; the child reports independently afterwards. */
@@ -36,11 +36,11 @@ export class ReportBatch {
     }
   }
 
-  holds(id: string) { return this.slots.get(id) !== undefined; }
+  held(id: string) { return this.slots.get(id); }
 
   /** A child leaving for another parent may be the last one this batch was waiting for. */
   drop(id: string) {
-    const filled = this.holds(id);
+    const filled = this.held(id);
     if (!this.slots.delete(id)) throw new Error(`${id} is not in this report batch.`);
     const reports = this.reports;
     if (filled && this.heldBy) {

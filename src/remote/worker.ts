@@ -19,7 +19,7 @@ import { runTranscript } from '../transcript.ts';
 import { streamTranscript } from './transcripts.ts';
 import { reportReceipt } from '../pending-reports.ts';
 import { Outbox } from './outbox.ts';
-import { REMOTE_PROTOCOL, contextHash, drain, listen, receive, runDigest, send, type Context, type Operation, type Reply, type Request, type ToHome, type ToWorker } from './protocol.ts';
+import { REMOTE_PROTOCOL, contextHash, drain, listen, receive, runDigest, send, type Context, type Operation, type Reply, type Result, type Request, type ToHome, type ToWorker } from './protocol.ts';
 
 // Home retries within minutes. Keep a full day of receipts, including uncertain operations across worker restarts.
 const DAY = 86_400_000;
@@ -46,7 +46,7 @@ function projection(run: RunInfo): RunInfo {
 
 /** Mutations are serialized across connections. Save the intent before running: after a process crash an
  * incomplete receipt means uncertain, never permission to launch a second copy or repeat a steer. */
-async function execute(dir: string, { opId, operation }: Request, perform: (op: Operation) => Promise<string>): Promise<Reply> {
+async function execute(dir: string, { opId, operation }: Request, perform: (op: Operation) => Promise<string | Result>): Promise<Reply> {
   if (!/^[a-zA-Z0-9-]+$/.test(opId)) throw new Error('Invalid operation ID.');
   const file = join(dir, 'operations', opId + '.json');
   if (operation.action !== 'zoom') {
@@ -54,8 +54,10 @@ async function execute(dir: string, { opId, operation }: Request, perform: (op: 
     atomicWrite(file, JSON.stringify({ kind: 'reply', opId, error: 'Worker restarted before confirming this operation. Check its agents before retrying.' }));
   }
   let reply: Reply;
-  try { reply = { kind: 'reply', opId, text: await perform(operation) }; }
-  catch (error) { reply = { kind: 'reply', opId, error: error instanceof Error ? error.message : String(error) }; }
+  try {
+    const result = await perform(operation);
+    reply = { kind: 'reply', opId, ...(typeof result === 'string' ? { text: result } : result) };
+  } catch (error) { reply = { kind: 'reply', opId, error: error instanceof Error ? error.message : String(error) }; }
   if (operation.action !== 'zoom') atomicWrite(file, JSON.stringify(reply));
   return reply;
 }
@@ -160,8 +162,18 @@ function openWorker(dir: string, cwd: string, registry: ModelRegistry, warn: (te
           op.ids.some(id => !/^[a-f0-9]{8}$/.test(id) || children.history.records.has(id))) throw new Error('Invalid or duplicate remote run ID.');
         return children.start(op.tasks, directory, undefined, undefined, op.adopt, { ...op, context: effective });
       }
-      case 'adopt': return 'homeWindow' in op ? children.commitWindowAdoption(op.ids, { homeWindow: op.homeWindow })
-        : children.handover(op.window, op.message, op.ids);
+      case 'adopt': {
+        if (!('homeWindow' in op)) return children.handover(op.window, op.message, op.ids);
+        const result = children.commitWindowAdoption(op.ids, { homeWindow: op.homeWindow });
+        // The notice already has a preview budget. Rollback answers share the remainder of the frame.
+        if (result.held.length && Buffer.byteLength(JSON.stringify(result)) > 3_900_000) {
+          const limit = Math.floor(100_000 / result.held.length);
+          for (const report of result.held) if (report.text.length > limit) {
+            report.text = `${report.text.slice(0, limit).toWellFormed()}… See zoom("${report.id}").`;
+          }
+        }
+        return result;
+      }
       case 'tell': return children.tell(op.id, op.message, op.source);
       case 'interrupt': return children.interrupt(op.id, 'started');
       case 'resume': return children.resumeByUser(op.id, op.message);
@@ -231,7 +243,7 @@ function openWorker(dir: string, cwd: string, registry: ModelRegistry, warn: (te
       if (frame.kind === 'release') {
         const run = children.history.records.get(frame.id);
         if (run && run.homeWindow === frame.window) {
-          run.inheritedFrom = run.homeWindow;
+          if (!frame.rollback) run.inheritedFrom = run.homeWindow;
           delete run.homeWindow;
           children.history.save(run);
         }

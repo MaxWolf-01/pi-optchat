@@ -4,6 +4,7 @@ import { createServer, type Socket } from 'node:net';
 import type { Task } from '../agents.ts';
 import type { PageRequest } from '../core/tools.ts';
 import type { Report } from '../pending-reports.ts';
+import type { ChildReport } from '../report-batch.ts';
 import { bindSocket, profileSocket, type ModelChoice } from '../profiles.ts';
 import type { RunInfo } from '../run-record.ts';
 import type { Settings } from '../settings.ts';
@@ -22,12 +23,14 @@ export type Operation =
   | { action: 'stop' | 'delete' | 'interrupt'; id: string }
   | { action: 'zoom'; id: string; page: PageRequest };
 export type Request = { kind: 'request'; opId: string; operation: Operation };
-export type Reply = { kind: 'reply'; opId: string; contextHash?: string } & ({ text: string } | { error: string });
+/** An adoption notice may contain results the worker detached before Main could notify its window. */
+export type Result = { text: string; held?: ChildReport[] };
+export type Reply = { kind: 'reply'; opId: string; contextHash?: string } & (Result | { error: string });
 export type Event = Report & { seq: number; id: string; parent?: string; user?: boolean };
 export type Transcript = { kind: 'transcript'; id: string; data?: string; error?: string };
 export type ToWorker = Request | { kind: 'pull'; id: string }
   | { kind: 'hello'; version: typeof REMOTE_PROTOCOL; cwd?: string; context?: Context; known?: Record<string, string> }
-  | { kind: 'ack'; seq: number } | { kind: 'release'; id: string; window: string };
+  | { kind: 'ack'; seq: number } | { kind: 'release'; id: string; window: string; rollback?: boolean };
 export type ToHome = Reply | Transcript | { kind: 'event'; event: Event } | { kind: 'run'; run: RunInfo }
   | { kind: 'deleted'; id: string } | { kind: 'ready'; ids: string[]; idle: boolean; contextHash?: string } | { kind: 'idle'; idle: boolean };
 

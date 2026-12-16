@@ -282,22 +282,20 @@ export class Children {
     const existing = this.history.records.get(run.id);
     if (existing && existing.machine !== machine) throw new Error(`Run ID conflict: ${run.id}`);
     const projection: RunInfo = { ...run, machine, parentId: run.parentId ?? homeWindow };
+    // Only a local copy of this exact finish can serve zoom. A resumed worker keeps the same run ID.
+    if (existing?.sessionFile && existing.started === run.started && existing.ended === run.ended && existsSync(existing.sessionFile)) {
+      projection.sessionFile = existing.sessionFile;
+    }
     // Home owns the window. A worker may have missed its ending, or launched a child while disconnected.
     if (homeWindow) {
       const owner = this.history.records.get(homeWindow);
       const ended = owner?.connected && (owner.handoff || this.completingWindows.has(homeWindow));
       // A fresh worker projection without homeWindow acknowledges release. Provenance alone must not undo a later adoption.
-      const releasing = existing?.pendingRelease && existing.inheritedFrom === homeWindow;
+      const releasing = existing?.pendingRelease === homeWindow;
       if (releasing || ended && survivesWindow(source)) {
-        delete projection.parentId;
-        projection.inheritedFrom = homeWindow;
-        projection.pendingRelease = true;
-        this.remote?.release(machine, run.id, homeWindow);
+        this.returnToMain(projection, homeWindow, releasing ? existing.inheritedFrom !== homeWindow : undefined);
+        return projection;
       }
-    }
-    // Only a local copy of this exact finish can serve zoom. A resumed worker keeps the same run ID.
-    if (existing?.sessionFile && existing.started === run.started && existing.ended === run.ended && existsSync(existing.sessionFile)) {
-      projection.sessionFile = existing.sessionFile;
     }
     if (!isDeepStrictEqual(projection, existing)) this.save(projection);
     return projection;
@@ -648,13 +646,13 @@ export class Children {
       this.returnToMain(child, id);
     }
   }
-  private returnToMain(child: RunInfo, id: string) {
+  private returnToMain(child: RunInfo, id: string, rollback = this.remote?.adopting(child.id, id)) {
     delete child.returnToMain;
     delete child.parentId;
-    child.inheritedFrom = id;
-    if (child.machine) child.pendingRelease = true;
+    if (!rollback) child.inheritedFrom = id;
+    if (child.machine) child.pendingRelease = id;
     this.save(child);
-    if (child.machine) this.remote?.release(child.machine, child.id, id);
+    if (child.machine) this.remote?.release(child.machine, child.id, id, rollback);
     this.live(child.id)?.batch?.journal(this.options.hold);
   }
   /** A window that survived the owner restart can still resume its own cut-off children. */
@@ -897,23 +895,27 @@ export class Children {
   private async deliver(live: LiveRun, answer: string) {
     const { id, parentId } = live.info, batch = live.batch;
     live.batch = undefined; // A pause spends the slot just like a final answer.
-    const report = { id, text: answer + originNote(live.info) };
+    const report = { id, text: answer + originNote(live.info), finished: live.info.state !== 'paused' };
     const eventId = live.info.pendingReport;
     const reports = batch ? batch.collect(report, parentId ? undefined : this.options.hold, eventId) : [report];
     if (reports) await this.dispatch(parentId, reports, batch, eventId);
     if (eventId) this.history.clearPendingReport(live.info);
   }
+  /** Return the actual held answer: the same ID may since have resumed and reported independently. */
   private detach(child: RunInfo, owner?: string, nextBatch?: ReportBatch) {
     const live = this.running.get(child.id);
     // A finished or paused worker has spent its slot, but its siblings may still hold its report.
-    const batch = live?.batch ?? [...this.running.values()].find(run => run.batch?.holds(child.id))?.batch;
+    const batch = live?.batch ?? [...this.running.values()].find(run => run.batch?.held(child.id))?.batch;
     if (live) live.batch = nextBatch;
     if (owner) this.running.get(owner)?.wake?.();
+    const held = batch?.held(child.id);
     const reports = batch?.drop(child.id);
-    if (!reports) return;
-    const work = this.dispatch(owner, reports, batch).catch(error => this.warn(`Could not flush reports: ${String(error)}`))
-      .finally(() => { this.completions.delete(work); this.changed(); });
-    this.completions.add(work);
+    if (reports) {
+      const work = this.dispatch(owner, reports, batch).catch(error => this.warn(`Could not flush reports: ${String(error)}`))
+        .finally(() => { this.completions.delete(work); this.changed(); });
+      this.completions.add(work);
+    }
+    return held?.finished ? held : undefined;
   }
   private async dispatch(parentId: string | undefined, reports: ChildReport[], batch?: ReportBatch, eventId?: string) {
     if (parentId && !this.history.records.get(parentId)?.window) return this.queueReports(parentId, reports);
@@ -956,10 +958,13 @@ export class Children {
     const adoption = this.adoption(ids);
     const { subagentLevels, groupReports } = this.settings;
     try {
-      const notice = adoption.commit(target, subagentLevels, groupReports,
-        (child, owner, batch) => this.detach(child, owner, batch));
+      const held: ChildReport[] = [];
+      const text = adoption.commit(target, subagentLevels, groupReports, (child, owner, batch) => {
+        const report = this.detach(child, owner, batch);
+        if (report) held.push(report);
+      });
       this.changed();
-      return notice;
+      return { text, held };
     } finally { adoption.release(); }
   }
   /** Main's tell with adopt: a single owner commits the entire selection. No sessions move between machines. */
@@ -984,14 +989,16 @@ export class Children {
     const text = (notice: string) => `[Main agent guidance]\n${message.trim()}\n\n${notice}`;
     const send = this.handoverSender(id);
     if (machine && this.remote) {
-      const notice = await this.remote.call(machine, { action: 'adopt', ids, homeWindow: id, context: await this.remoteContext() });
+      const { text: notice, held } = await this.remote.request(machine, { action: 'adopt', ids, homeWindow: id, context: await this.remoteContext() });
       try { this.handoverSender(id)(text(notice)); }
       catch (error) {
         // The window closed while the worker committed. Return even finished runs to Main so they can be resumed.
         for (const child of ids) {
           const run = this.history.records.get(child);
-          if (run?.parentId === id) this.returnToMain(run, id);
+          if (run?.parentId === id) this.returnToMain(run, id, true);
         }
+        // Only the results removed from a still-open group are owed to Main.
+        if (held?.length) await this.dispatch(undefined, held);
         throw new Error(`Could not notify ${id}; handed-over agents returned to Main. ${String(error)}`);
       }
     } else this.commitWindowAdoption(ids, { parentId: id, notify: notice => send(text(notice)) });

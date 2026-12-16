@@ -60,6 +60,12 @@ test('T3 agent and scheduled senders are work; tools include CLI prompts and res
     ['user', 'Resume'], ['user', 'Continue where you left off. Focus on docs.'], ['user', 'Daily'], ['user', 'Daily'], ['user', 'Daily']]);
 });
 
+test('a restarted T3 steer stays work when Ultrathink precedes its sender note', async t => {
+  const restart = 'Note: the T3 server restarted, and work stopped.\n\nUser message:\nUltrathink:\n';
+  const { turns } = await transcript(t, [user('a', restart + agent + '\n\nSteer it')]);
+  assert.deepEqual(turns, [['work', 'Steer it']]);
+});
+
 test('Codex MCP state before an agent or handoff does not change the sender or picker title', async t => {
   const state = '<external_mcp_app_a updated_at="today">noise</external_mcp_app_a>';
   const row = (...texts: string[]) => ({ type: 'response_item', payload: { type: 'message', role: 'user',

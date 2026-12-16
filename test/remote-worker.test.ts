@@ -1113,6 +1113,67 @@ test('a worker window can take a previously inherited agent, steer it locally, a
   await window.request('handoff', 'Done.');
 });
 
+test('a failed Home handover delivers the detached group result to Main exactly once', async t => {
+  const f = await setup(t, 4, true); f.bridge();
+  await f.window();
+  t.after(f.home.connectWindow('window01', () => false));
+  const reply = await f.home.start([{ task: 'hold A' }, { task: 'hold B' }], f.dir, undefined, undefined, undefined, 'lab');
+  const [a, b] = reply.slice(9).split('.')[0].split(', ');
+  await until(() => f.release.size === 2);
+  f.release.get('hold A')!();
+  await until(() => f.home.history.records.get(a)?.state === 'completed');
+  assert.equal(f.reports.length, 0);
+  await assert.rejects(f.home.handover('window01', 'take A', [a]), /returned to Main/);
+  f.release.get('hold B')!();
+  await until(() => f.reports.ready.some(r => r.text.includes('finished hold B')));
+  assert.deepEqual(f.reports.ready.map(r => r.text.split('\n')[0]), [`[${a}] finished hold A`, `[${b}] finished hold B`]);
+  assert.equal(f.home.history.records.get(a)?.inheritedFrom, undefined);
+});
+
+test('a failed Home handover does not repeat an already delivered result', async t => {
+  const f = await setup(t); f.bridge();
+  await f.window();
+  t.after(f.home.connectWindow('window01', () => false));
+  const done = await f.start('done');
+  await until(() => f.reports.length === 1);
+  await assert.rejects(f.home.handover('window01', 'take it', [done]), /returned to Main/);
+  await until(() => !f.home.history.records.get(done)?.pendingRelease);
+  assert.equal(f.reports.length, 1);
+});
+
+test('a failed handover restores the held answer, not a later answer already delivered by the same run', async t => {
+  const f = await setup(t, 4, true); f.bridge();
+  await f.window();
+  t.after(f.home.connectWindow('window01', () => false));
+  const reply = await f.home.start([{ task: 'hold original' }, { task: 'hold sibling' }], f.dir, undefined, undefined, undefined, 'lab');
+  const id = reply.slice(9, 17);
+  await until(() => f.release.size === 2);
+  f.release.get('hold original')!();
+  await until(() => f.home.history.records.get(id)?.state === 'completed');
+  await f.home.tell(id, 'Now do something else');
+  await until(() => f.reports.length === 1);
+  await assert.rejects(f.home.handover('window01', 'take it', [id]), /returned to Main/);
+  assert.match(f.reports.ready[1].text, /finished hold original/);
+});
+
+test('closing during a worker handover returns live work without attributing it to the window', async t => {
+  const f = await setup(t);
+  f.bridge(frame => {
+    if (frame.kind === 'run' && frame.run.homeWindow === 'window01') f.home.markCompleting('window01');
+    return false;
+  });
+  await f.window();
+  const child = await f.start('hold close');
+  await until(() => f.release.has('hold close'));
+  await assert.rejects(f.home.handover('window01', 'take it', [child]), /returned to Main/);
+  await until(() => !f.children.live(child)?.info.homeWindow);
+  f.release.get('hold close')!();
+  await until(() => f.reports.length === 1);
+  assert.match(f.reports.ready[0].text, /finished hold close/);
+  assert.doesNotMatch(f.reports.ready[0].text, /window01/);
+  assert.equal(f.home.history.records.get(child)?.inheritedFrom, undefined);
+});
+
 test('a failed Home notification releases remote work, which can then move to a different window', async t => {
   const f = await setup(t); f.bridge();
   const root = await f.start('hold root');
@@ -1121,7 +1182,8 @@ test('a failed Home notification releases remote work, which can then move to a 
   await f.home.adopt({ id: 'old', pid: process.pid, task: 'chat', cwd: f.dir, model: 'fixture', thinking: 'off' }, { announce: false });
   t.after(f.home.connectWindow('old', () => false));
   await assert.rejects(f.home.handover('old', 'here', [nested]), /returned to Main/);
-  await until(() => f.children.live(nested)?.info.inheritedFrom === 'old');
+  await until(() => !f.home.history.records.get(nested)?.pendingRelease);
+  assert.equal(f.children.live(nested)?.info.inheritedFrom, undefined);
   const { messages } = await f.window();
   await f.home.handover('window01', 'here', [nested]);
   assert.equal(f.children.live(nested)?.info.homeWindow, 'window01');
@@ -1169,6 +1231,7 @@ test('a rejected handover can retry to the same Home window, including after a l
   await assert.rejects(retry, /Duplicate/);
   assert.equal(f.children.live(child)?.info.homeWindow, undefined);
   assert.equal(f.home.history.records.get(child)?.parentId, undefined);
+  assert.equal(f.home.history.records.get(child)?.inheritedFrom, undefined);
   assert.equal(messages.length, 0);
   await f.home.handover('window01', 'again', [child]);
   assert.equal(f.home.history.records.get(child)?.parentId, 'window01');

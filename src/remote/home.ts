@@ -124,6 +124,11 @@ export class RemoteHome {
       }
     }, warn);
   }
+  /** Idempotent: every stale snapshot prompts another release until the worker saves the change. */
+  release(machine: string, id: string, window: string) {
+    const socket = this.links.get(machine)?.socket;
+    if (socket) send(socket, { kind: 'release', id, window });
+  }
   async call(machine: string, operation: Operation, signal?: AbortSignal) {
     signal?.throwIfAborted();
     if (this.closing || !this.available()) throw new Error('Profile is importing or closing.');

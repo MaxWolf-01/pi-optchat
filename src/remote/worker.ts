@@ -124,6 +124,15 @@ function openWorker(dir: string, cwd: string, registry: ModelRegistry, warn: (te
       if (link !== socket) throw new Error('Worker handshake required.');
       if (frame.kind === 'ack') { outbox.ack(frame.seq); return; }
       if (frame.kind === 'pull') { void streamTranscript(socket, frame.id, () => children.history.records.get(frame.id)); return; }
+      if (frame.kind === 'release') {
+        const run = children.history.records.get(frame.id);
+        if (run && run.homeWindow === frame.window) {
+          run.inheritedFrom = run.homeWindow;
+          delete run.homeWindow;
+          children.history.save(run);
+        }
+        return;
+      }
       if (frame.kind !== 'request') throw new Error('Unknown worker request.');
       const run = async () => {
         const reply = await execute(dir, frame, perform);

@@ -21,7 +21,7 @@ import type { ReportOptions } from './pending-reports.ts';
 import type { ModelChoice } from './profiles.ts';
 import { cachePayload } from './core/cache.ts';
 import { childInput, splitChildTask } from './core/messages.ts';
-import { alive, runMessages, placement, requireLocal, CUT_OFF, reportHead, RunHistory, isActiveRun, isRunning, isSibling, transition, savedSession, undelivered, sentText, queuedWindows, unqueueWindow, type Guidance, type RemoteHandoff, type RemoteWindow, type RunInfo, type RunState, type FinishReason } from './runs.ts';
+import { alive, markForRestart, runMessages, placement, requireLocal, CUT_OFF, reportHead, RunHistory, isActiveRun, isRunning, isSibling, transition, savedSession, undelivered, sentText, queuedWindows, unqueueWindow, type Guidance, type RemoteHandoff, type RemoteWindow, type RunInfo, type RunState, type FinishReason } from './runs.ts';
 import { Adoption } from './adoption.ts';
 import { ReportBatch, type ChildReport, type HoldReports } from './report-batch.ts';
 import { atomicWrite } from './store.ts';
@@ -161,6 +161,11 @@ export function refreshContextFiles(options: { contextFiles: Array<{ path: strin
 }
 /** How far a run nests below a chat the user talks to. A connected window is such a chat, like the main one: its record says depth 1, its children are level 1 too. */
 const level = ({ depth, connected }: Pick<RunInfo, 'depth' | 'connected'>) => connected ? depth - 1 : depth;
+const survivesWindow = (run: RunInfo) => run.cutOff || run.pausedOnClose || run.state === 'running' || run.state === 'waiting' || run.state === 'paused';
+
+const originNote = (run?: RunInfo) => run?.inheritedFrom && !run.parentId
+  ? `\n\n(Started by connected window ${run.inheritedFrom}, which has ended. This agent now reports to you.)` : '';
+
 export class Children {
   private readonly running = new Map<string, LiveRun>();
   /** Windows in their own Pi that are connected now, by run ID: see connectWindow(). */
@@ -246,10 +251,22 @@ export class Children {
     if (!this.remote) throw new Error(`${run.machine} is offline.`);
     return this.remote.call(run.machine, { action: 'zoom', id, page }, signal).then(page => ({ page }));
   }
-  project(machine: string, { sessionFile, window, homeWindow, cutOff, ...run }: RunInfo) {
+  project(machine: string, source: RunInfo) {
+    const { sessionFile, window, homeWindow, cutOff, ...run } = source;
     const existing = this.history.records.get(run.id);
     if (existing && existing.machine !== machine) throw new Error(`Run ID conflict: ${run.id}`);
     const projection: RunInfo = { ...run, machine, parentId: run.parentId ?? homeWindow };
+    // Home owns the window. A worker may have missed its ending, or launched a child while disconnected.
+    if (existing?.inheritedFrom) projection.inheritedFrom = existing.inheritedFrom;
+    if (homeWindow) {
+      const owner = this.history.records.get(homeWindow);
+      const ended = owner?.window && (owner.handoff || this.completingWindows.has(homeWindow));
+      if (projection.inheritedFrom === homeWindow || ended && survivesWindow(source)) {
+        delete projection.parentId;
+        projection.inheritedFrom = homeWindow;
+        this.remote?.release(machine, run.id, homeWindow);
+      }
+    }
     // Only a local copy of this exact finish can serve zoom. A resumed worker keeps the same run ID.
     if (existing?.sessionFile && existing.started === run.started && existing.ended === run.ended && existsSync(existing.sessionFile)) {
       projection.sessionFile = existing.sessionFile;
@@ -548,20 +565,33 @@ export class Children {
   connectWindow(id: string, send: (text: string) => boolean, { receives = true } = {}) {
     const entry = { send, receives };
     this.windows.set(id, entry);
-    void this.cutOffUnder(id, true).catch(error => this.warn(`Could not tell window ${id} about its stopped subagents: ${String(error)}`));
+    void this.cutOffUnder(id).catch(error => this.warn(`Could not tell window ${id} about its stopped subagents: ${String(error)}`));
     return () => { if (this.windows.get(id) === entry) this.windows.delete(id); };
   }
-  /** Records that a remote window has started /complete and is writing its handoff. */
-  markCompleting(id: string) { this.completingWindows.add(id); }
-  /** A window's subagents that a Pi restart cut off (see resumeCutOff), named once it reconnects, whose tell resumes them (they stay
-   * cut off till then, so their own cut-off agents are named to them as they resume), or once it has ended to the main chat. */
-  private async cutOffUnder(id: string, open: boolean) {
+  /** /complete stops taking messages before the handoff turn, which can take minutes. */
+  markCompleting(id: string) {
+    this.windows.delete(id);
+    this.completingWindows.add(id);
+    this.inheritChildren(id);
+  }
+  /** RPC windows and Main are both level zero. Keep the live records, subtrees and batch slots intact. */
+  private inheritChildren(id: string) {
+    if (!this.history.records.get(id)?.window) return;
+    for (const child of this.history.records.values()) {
+      if (child.parentId !== id || !survivesWindow(child)) continue;
+      delete child.parentId;
+      child.inheritedFrom = id;
+      this.save(child);
+      if (child.machine) this.remote?.release(child.machine, child.id, id);
+      this.live(child.id)?.batch?.journal(this.options.hold);
+    }
+  }
+  /** A window that survived the owner restart can still resume its own cut-off children. */
+  private async cutOffUnder(id: string) {
     const cut = [...this.history.records.values()].filter(run => run.parentId === id && run.cutOff);
     if (!cut.length) return;
-    if (!open) for (const run of cut) { delete run.cutOff; this.save(run); }
     const ids = cut.map(run => run.id).join(', ');
-    await this.toWindow(id, open ? `Pi restarted while your subagents ${ids} were working, so they stopped. tell resumes one where it left off if you still need its result.`
-      : `Pi restarted while subagents ${ids} of connected window ${id} were working, so they stopped. The window ended before it could resume them; spawn new ones if their work is still needed.`);
+    await this.toWindow(id, `Pi restarted while your subagents ${ids} were working, so they stopped. tell resumes one where it left off if you still need its result.`);
   }
   /** A report or message for a window in its own Pi: to it while it is open, else to the main chat, saying whose it was. */
   private async toWindow(id: string, text: string, count?: number, eventId?: string) {
@@ -571,8 +601,12 @@ export class Children {
   }
   /** A mid-run message to a child's parent: false if that parent is no longer running. */
   private async toParent(parentId: string | undefined, text: string, id?: string) {
-    if (!parentId && id && this.options.rootReport) { this.options.rootReport(id, text); return true; }
-    if (!parentId) { await this.report(text); return true; }
+    if (!parentId) {
+      if (id) text += originNote(this.history.records.get(id));
+      if (id && this.options.rootReport) this.options.rootReport(id, text);
+      else await this.report(text);
+      return true;
+    }
     if (this.history.records.get(parentId)?.window) { await this.toWindow(parentId, text); return true; }
     const parent = this.running.get(parentId);
     if (!parent || !['running', 'waiting', 'paused'].includes(parent.info.state)) return false;
@@ -781,7 +815,7 @@ export class Children {
   private async deliver(live: LiveRun, answer: string) {
     const { id, parentId } = live.info, batch = live.batch;
     live.batch = undefined; // A pause spends the slot just like a final answer.
-    const report = { id, text: answer };
+    const report = { id, text: answer + originNote(live.info) };
     const reports = batch ? batch.collect(report, parentId ? undefined : this.options.hold) : [report];
     if (reports) await this.dispatch(parentId, reports, batch);
   }
@@ -940,7 +974,7 @@ export class Children {
         await this.shutdown(session); this.dispose(session); throw new Error('Parent or profile is stopping.');
       }
       // The finished record stays untouched (and resumable) unless the new one is saved.
-      const { ended: _ended, cutOff: _cutOff, ...rest } = run;
+      const { ended: _ended, cutOff: _cutOff, pausedOnClose: _pausedOnClose, ...rest } = run;
       const cut = [...this.history.records.values()].filter(r => r.parentId === id && r.cutOff).map(r => r.id);
       const prompt = cutOffChildren(text, cut);
       const guidance: Guidance = { text: prompt, date: Date.now(), state: 'queued', from };
@@ -975,7 +1009,7 @@ export class Children {
     for (const id of cut) {
       const run = current(id);
       if (!run) continue;
-      // A window in its own Pi still open hears of it when it registers again, or the main chat when it ends (cutOffUnder).
+      // A window in its own Pi still open hears of it when it registers again.
       const window = run.parentId ? this.history.records.get(run.parentId) : undefined;
       if (window && placement(window) === 'window') continue;
       if (run.parentId) {
@@ -1008,14 +1042,18 @@ export class Children {
    * Registers a connected window whose agent runs in its own Pi process, or takes back one an earlier owner registered
    * (see `RunInfo.window`). Its agent loop, tools and transcript stay there; this process keeps its record and delivers its handoff.
    */
-  async adopt(window: RemoteWindow, { announce = true } = {}) {
+  private registerWindow(window: RemoteWindow) {
     const { id, task, cwd, model, thinking, title, pid, session, after, completing } = window, known = this.history.records.get(id);
     if (known && placement(known) !== 'window') throw new Error(`${id} is already a run in this profile`);
-    if (completing) this.completingWindows.add(id);
     const where = { pid, session, after };
     this.save(known ? { ...known, window: where } : { id, task, cwd, model, thinking, ...(title ? { title } : {}), parentSession: this.options.parentSession ?? '',
       depth: 1, started: Date.now(), state: 'running', guidance: [], connected: true, window: where });
-    if (!known && announce) await this.report(`[${id}] User started a connected conversation in ${cwd}, in a Pi window of its own. That agent is handling this request with the user directly; don't do it yourself. Initial message: ${task}\n\nUse tell with this agent ID only if you know something it needs. It sends a final handoff on completion or disconnect.`, { quiet: true });
+    if (completing) this.markCompleting(id);
+    return !known;
+  }
+  async adopt(window: RemoteWindow, { announce = true } = {}) {
+    const { id, cwd, task } = window;
+    if (this.registerWindow(window) && announce) await this.report(`[${id}] User started a connected conversation in ${cwd}, in a Pi window of its own. That agent is handling this request with the user directly; don't do it yourself. Initial message: ${task}\n\nUse tell with this agent ID only if you know something it needs. It sends a final handoff on completion or disconnect.`, { quiet: true });
   }
   private prepareRemoteEnd(run: RunInfo, reason: FinishReason, written?: RemoteHandoff) {
     run.handoff = { reason, ...(written?.unread?.length ? { unread: written.unread } : {}) }; run.ended = Date.now();
@@ -1025,6 +1063,7 @@ export class Children {
     }
     transition(run, reason === 'complete' ? 'completed' : 'interrupted');
     this.save(run);
+    this.inheritChildren(run.id);
   }
   /** A window in its own process has ended. `written`: the handoff it wrote itself (/complete), plus any guidance/reports it never read; without text the compactor writes it from the window's transcript. */
   async endRemote(id: string, reason: FinishReason, written?: RemoteHandoff) {
@@ -1032,13 +1071,13 @@ export class Children {
     const run = this.history.records.get(id);
     if (!run?.window || run.handoff) return;
     this.prepareRemoteEnd(run, reason, written);
-    const work = this.deliverHandoff(run, undefined, written?.text).then(() => this.cutOffUnder(id, false));
+    const work = this.deliverHandoff(run, undefined, written?.text);
     this.completions.add(work);
     try { await work; } finally { this.completions.delete(work); this.changed(); }
   }
   async recoverHandoffs() {
     // Windows that found no owner queued themselves; one still running without a reason is left for later.
-    // Register every ended queued window up front so the status line, inspector and app see the full count while they fold.
+    // Register and transfer synchronously, before startup's concurrent resumeCutOff() scans for roots.
     const pending: { id: string; run: RunInfo; written: RemoteHandoff }[] = [];
     for (const window of queuedWindows(this.profileDirectory)) {
       if (!window.reason && alive(window.pid)) continue;
@@ -1048,7 +1087,7 @@ export class Children {
         if (!known || known.window && !known.handoff?.delivered) {
           // Its own ending wins over the `owner-stopped` one a restart gave a record whose window was gone by then.
           if (known && !isActiveRun(known)) delete known.handoff;
-          else await this.adopt(rest, { announce: false });
+          else this.registerWindow(rest);
           const run = this.history.records.get(window.id);
           if (run?.window && !run.handoff) {
             this.prepareRemoteEnd(run, reason, { text, undelivered: missed, unread });
@@ -1061,6 +1100,7 @@ export class Children {
     // A window in its own process that is still active is still running there.
     const eligible = [...this.history.records.values()].filter(run => run.connected && !this.running.has(run.id) && !run.handoff?.delivered && placement(run) === 'here' && !pendingIds.has(run.id));
     for (const run of eligible) {
+      if (run.window) this.inheritChildren(run.id);
       run.handoff ??= { reason: 'owner-stopped' };
       transition(run, run.handoff.reason === 'complete' ? 'completed' : 'interrupted'); this.save(run);
     }
@@ -1068,10 +1108,7 @@ export class Children {
       for (const { id, run, written } of pending) {
         try {
           await this.deliverHandoff(run, undefined, written.text);
-          if (run.handoff?.delivered) {
-            await this.cutOffUnder(id, false);
-            unqueueWindow(this.profileDirectory, id);
-          }
+          if (run.handoff?.delivered) unqueueWindow(this.profileDirectory, id);
         } catch (error) { this.warn(`Could not take the handoff of window ${id}: ${String(error)}`); }
       }
       for (const run of eligible) await this.deliverHandoff(run);
@@ -1095,7 +1132,8 @@ export class Children {
         if (deferred.aborted) return;
         this.warn(`${run.id} could not write its own handoff, so the compactor writes it: ${error instanceof Error ? error.message : String(error)}`);
       }
-      const records = [run, ...this.history.descendants(run.id)];
+      const inherited = [...this.history.records.values()].filter(child => child.inheritedFrom === run.id);
+      const records = [run, ...this.history.descendants(run.id), ...inherited.flatMap(child => [child, ...this.history.descendants(child.id)])];
       let evidence: HandoffEvidence[] = records.map(record => ({ run: record, messages: [] }));
       if (summary === undefined) {
         evidence = records.map((record): HandoffEvidence => {
@@ -1109,6 +1147,13 @@ export class Children {
           if (deferred.aborted) return;
           summary = withUndelivered(run, `Automatic summary unavailable: ${String(error)}\nInitial request: ${run.task}\nLast recorded result: ${run.report ?? 'No final answer recorded.'}\nRead the saved transcript or run metadata for the full work and user corrections.`);
         }
+      }
+      if (inherited.length) {
+        const labels = inherited.map(child => {
+          const status = child.cutOff ? 'cut off; tell resumes it' : child.pausedOnClose ? 'paused; tell resumes it' : child.state;
+          return `${child.id} (${status})`;
+        });
+        summary += `\nTransferred to Main (do not duplicate): ${labels.join(', ')}.`;
       }
       const source = evidence.map(({ run: record, transcriptError }) => {
         const location = this.options.rootReport || record.machine ? fullChat(record.id)
@@ -1251,7 +1296,7 @@ export class Children {
     this.closing = true; this.deferHandoffs();
     // Machine projections live only in history, never in the local running map.
     // Only work in progress is picked up at the next start: not paused runs waiting for the user, runs being stopped, or connected windows (they hand off).
-    for (const { info } of this.running.values()) if (!info.connected && (info.state === 'running' || info.state === 'waiting')) info.cutOff = true;
+    for (const { info } of this.running.values()) if (!info.connected) markForRestart(info);
     await Promise.allSettled([...this.running.keys()].map(id => this.stop(id, 'pi')));
     await Promise.allSettled(this.launches);
     await Promise.allSettled(this.completions);

@@ -1501,7 +1501,35 @@ test('a window\'s subagents that a Pi restart cut off are named to it when it re
     assert.match(told[0], /subagents aaaa0001 were working, so they stopped\. tell resumes one/);
     assert.equal(children.history.records.get('aaaa0001')?.cutOff, true, 'cut off until the window resumes it, so its own cut-off agents stay named to it');
     await children.endRemote('gone0001', 'disconnected');
-    assert.match(reports.at(-1) ?? '', /subagents bbbb0001 of connected window gone0001 were working, so they stopped\. The window ended before it could resume them/);
-    assert.ok(!children.history.records.get('bbbb0001')?.cutOff);
+    assert.match(reports.at(-1) ?? '', /Transferred to Main.*bbbb0001 \(cut off; tell resumes it\)/);
+    assert.equal(children.history.records.get('bbbb0001')?.cutOff, true);
   } finally { await children.close(); removeDir(dir); }
+});
+
+test('Main can continue a paused window agent and adopt another with its subtree intact', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'optchat-inherit-'));
+  const { children, asked, memory } = await busyChildren(dir, []);
+  try {
+    const window = { id: 'window01', task: 'talk', cwd: dir, model: 'optchat-test/child', thinking: 'minimal', pid: process.pid };
+    await children.adopt(window);
+    const disconnect = children.connectWindow(window.id, () => true);
+    const [paused, root] = await children.spawn([{ task: 'pause' }, { task: 'manage' }], dir, undefined, window.id);
+    const [leaf] = await children.spawn([{ task: 'nested' }], dir, undefined, root);
+    await until(() => asked.length === 3);
+    assert.equal(await children.interrupt(paused), 'paused');
+    disconnect();
+    await children.adopt({ ...window, completing: true }); // Re-registration during /complete.
+    await children.endRemote(window.id, 'complete', { text: 'handoff' });
+    assert.equal(children.live(root)!.info.depth, 1);
+    assert.equal(children.live(leaf)!.info.parentId, root);
+    assert.equal(children.live(leaf)!.info.depth, 2);
+    await assert.rejects(children.guide(window.id, paused, 'too late'), /own children/);
+    await children.tell(paused, 'carry on');
+    await until(() => !children.live(paused));
+    assert.match(await children.tell(paused, 'one more'), /resumed/);
+    const boss = await coordinate(children, dir, [root]);
+    assert.equal(children.live(root)!.info.parentId, boss);
+    assert.equal(children.live(leaf)!.info.depth, 3);
+    await until(() => children.live(boss)?.session.isStreaming === true);
+  } finally { await children.close(); await memory.close(); removeDir(dir); }
 });

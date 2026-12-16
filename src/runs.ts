@@ -122,6 +122,12 @@ export function requireLocal(run: RunInfo) {
   if (placement(run) === 'machine') throw new Error(`${run.id} runs on ${run.machine} and cannot be managed locally.`);
 }
 
+/** Remember why a run ended before shutdown or crash recovery overwrites its state. */
+export function markForRestart(run: RunInfo) {
+  if (run.state === 'running' || run.state === 'waiting') run.cutOff = true;
+  else if (run.state === 'paused') run.pausedOnClose = true;
+}
+
 /** Metadata sits beside the SDK's canonical child transcripts, inside this profile. */
 export class RunHistory {
   readonly records = new Map<string, RunInfo>();
@@ -137,8 +143,7 @@ export class RunHistory {
         // A window in its own process outlives the owner that registered it: it hands off when it ends, to whoever owns the profile then.
         if (isActiveRun(run) && !(run.window && alive(run.window.pid))) {
           if (run.connected) run.handoff ??= { reason: 'owner-stopped' };
-          // Paused runs wait for the user and stopping ones were stopped on purpose: neither is picked up again by itself.
-          else if (run.state === 'running' || run.state === 'waiting') run.cutOff = true;
+          else markForRestart(run);
           transition(run, 'interrupted'); run.ended = Date.now();
           run.report = CUT_OFF;
           for (const g of run.guidance) if (g.state === 'queued') g.state = 'undelivered';

@@ -9,6 +9,8 @@ import { cachePayload } from '../src/core/cache.ts';
 import { childInput } from '../src/core/messages.ts';
 import { projectView } from '../src/child-view.ts';
 import { Children } from '../src/agents.ts';
+import { queueWindow } from '../src/runs.ts';
+import { PendingReports } from '../src/pending-reports.ts';
 import { resumeCutOff } from '../src/files.ts';
 import { serveWindows } from '../src/window-bridge.ts';
 import { Memory } from '../src/memory.ts';
@@ -526,6 +528,81 @@ test('a tell that loses the race with the child finishing is refused, not report
     await refused;
     assert.equal(children.history.records.get(id)?.guidance[0].state, 'undelivered');
   } finally { await cleanup(children); }
+});
+
+test('a window batch transfers its held results to Main once, still in spawn order', async () => {
+  const { dir, releases, hooks, reports, make, cleanup } = await setup('optchat-inherit-group-');
+  const journal = new PendingReports(dir);
+  hooks.hold = journal.hold.bind(journal);
+  const children = make('main', () => ({ ...nested(), groupReports: true }));
+  try {
+    const id = 'window01';
+    await children.adopt({ id, task: 'talk', cwd: dir, model: 'test', thinking: 'off', pid: process.pid }, { announce: false });
+    children.connectWindow(id, () => assert.fail('the group belongs to Main'));
+    const [slow, quick] = await children.spawn([{ task: 'hold slow' }, { task: 'quick' }], dir, undefined, id);
+    await until(() => !children.live(quick) && releases.has('hold slow'));
+    children.markCompleting(id);
+    assert.equal(journal.ready.length, 0);
+    assert.match(new PendingReports(dir).ready[0].text, /quick first report/, 'a restart would release the partial result');
+    releases.get('hold slow')!();
+    await until(() => !children.active);
+    assert.equal(journal.length, 0);
+    assert.equal(reports.length, 1);
+    assert.match(reports[0], new RegExp(`${slow}.*hold slow first report.*${quick}.*quick first report`, 's'));
+  } finally { await cleanup(children); }
+});
+
+test('queued and crashed RPC windows transfer cut-off work before concurrent restart recovery', async () => {
+  const { dir, releases, reports, make, cleanup } = await setup('optchat-inherit-restart-');
+  const first = make('first'), owners = [first];
+  try {
+    const ids: string[] = [];
+    for (const id of ['queued', 'crashed']) {
+      const window = { id, task: 'talk', cwd: dir, model: 'test', thinking: 'off', pid: id === 'queued' ? process.pid : 99999999 };
+      await first.adopt(window, { announce: false });
+      first.connectWindow(id, () => true);
+      ids.push(...await first.spawn([{ task: `hold ${id}` }], dir, undefined, id));
+      if (id === 'queued') queueWindow(dir, { ...window, reason: 'complete', text: 'done' });
+    }
+    await until(() => releases.size === 2);
+    await first.close();
+    const restored = make('next'); owners.push(restored);
+    await Promise.all([restored.recoverHandoffs(), restored.resumeCutOff()]);
+    await until(() => !restored.active);
+    for (const id of ids) {
+      assert.equal(restored.history.records.get(id)!.parentId, undefined);
+      assert.match(users(restored, id).at(-1) ?? '', /^Pi restarted while you were working/);
+      assert.equal(reports.filter(text => text.startsWith(`[${id}]`)).length, 1);
+    }
+  } finally { await cleanup(...owners); }
+});
+
+for (const shutdown of ['crash', 'close']) test(`Main inherits a paused window child without restarting it after owner ${shutdown}`, async () => {
+  const { dir, releases, requests, make, cleanup } = await setup('optchat-paused-window-');
+  const first = make('first'), owners = [first];
+  try {
+    const window = { id: 'window01', task: 'talk', cwd: dir, model: 'test', thinking: 'off', pid: process.pid };
+    await first.adopt(window, { announce: false });
+    first.connectWindow(window.id, () => true);
+    const [id] = await first.spawn([{ task: 'hold paused' }], dir, undefined, window.id);
+    await until(() => releases.has('hold paused'));
+    await first.interrupt(id);
+    await until(() => first.live(id)?.info.state === 'paused');
+    const paused = { ...first.history.records.get(id)! };
+    await first.close();
+    if (shutdown === 'crash') first.history.save(paused); // The last record before a hard exit.
+    queueWindow(dir, { ...window, reason: 'complete', text: 'done' });
+
+    const restored = make('next'); owners.push(restored);
+    await Promise.all([restored.recoverHandoffs(), restored.resumeCutOff()]);
+    assert.equal(requests.length, 1, 'still waiting for explicit guidance');
+    assert.equal(restored.history.records.get(id)!.parentId, undefined);
+    await restored.tell(id, 'continue now');
+    await until(() => !restored.active);
+    assert.equal(users(restored, id).at(-1), 'continue now');
+    assert.equal(restored.history.records.get(id)!.pausedOnClose, undefined);
+    assert.equal(restored.history.records.get(id)!.state, 'completed');
+  } finally { await cleanup(...owners); }
 });
 
 test('subagents cut off by Pi closing or crashing are resumed at the next start, and the main agent is told once', async () => {

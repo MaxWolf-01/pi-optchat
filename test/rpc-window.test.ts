@@ -461,7 +461,9 @@ test('a window\'s spawn starts its subagents on the owner, as their parent: thei
     await until(() => readRuns(profilePath(name)).find(run => run.id === id)?.state === 'interrupted');
     release();
     await until(() => owner.sent.some(s => s.last.includes(`[${slow.id}] Reply:`)));
-    assert.match(owner.sent.find(s => s.last.includes(`[${slow.id}] Reply:`))!.last, new RegExp(`For connected window ${id}, which has ended`));
+    const after = readRuns(profilePath(name));
+    assert.equal(after.find(run => run.id === slow.id)!.parentId, undefined);
+    assert.equal(after.find(run => run.id === quick.id)!.parentId, id, 'finished before disconnect');
     assert.ok(!window.sent.some(s => s.last.includes(`[${slow.id}]`)));
   } finally { release(); await window.close(); await owner.close(); }
 });
@@ -1034,7 +1036,7 @@ test('a report for a window that is writing its handoff goes to the main chat, n
     await until(() => window.sent.some(s => s.last.startsWith(HANDOFF_REQUEST)));
     releaseChild();
     await until(() => readRuns(profilePath(name)).find(run => run.id === late.id)?.state === 'completed');
-    await new Promise(resolve => setTimeout(resolve, 200)); // The report is on its way to the window.
+    assert.equal(readRuns(profilePath(name)).find(run => run.id === late.id)!.parentId, undefined, 'Main owns it before the handoff finishes');
     releaseHandoff();
     await completing;
     const handoffOf = (s: { last: string }) => /^\[\w+\] Connected conversation completed by user/.test(s.last);
@@ -1043,6 +1045,7 @@ test('a report for a window that is writing its handoff goes to the main chat, n
     assert.match(delivered, /Handoff: the user asked about the colour/, 'the handoff is the window\'s answer to the handoff request');
     assert.doesNotMatch(delivered, new RegExp(`\\[${late.id}\\] Reply`));
     await until(() => owner.sent.some(s => s.last.startsWith(`[${late.id}] Reply:`)));
-    assert.match(owner.sent.find(s => s.last.startsWith(`[${late.id}] Reply:`))!.last, /which has ended/, 'an ordinary report, saying whose it was');
+    assert.match(owner.sent.find(s => s.last.startsWith(`[${late.id}] Reply:`))!.last, new RegExp(`connected window ${late.parentId}`));
+    assert.match(delivered, new RegExp(`Transferred to Main.*${late.id}`));
   } finally { releaseChild(); releaseHandoff(); await window.close(); await owner.close(); }
 });

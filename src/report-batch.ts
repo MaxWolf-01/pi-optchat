@@ -13,14 +13,26 @@ export class ReportBatch {
     for (const id of ids) this.slots.set(id, undefined);
   }
 
+  private get reports() { return [...this.slots.values()].filter(slot => slot !== undefined); }
+
   /** Only the last child gets the full batch. Until then, Main journals the reports collected so far. */
   collect(report: ChildReport, hold?: HoldReports) {
     if (!this.slots.has(report.id)) throw new Error(`${report.id} is not in this report batch.`);
     if (this.slots.get(report.id) !== undefined) throw new Error(`${report.id} already reported.`);
     this.slots.set(report.id, report);
-    const reports = [...this.slots.values()].filter(slot => slot !== undefined);
+    const reports = this.reports;
     if (reports.length === this.slots.size) return reports;
     if (hold) {
+      hold(this.key, reports.map(r => r.text));
+      this.heldBy = hold;
+    }
+  }
+
+  /** When Main takes over a window batch, journal results collected before the transfer once. */
+  journal(hold?: HoldReports) {
+    if (!hold || this.heldBy) return;
+    const reports = this.reports;
+    if (reports.length) {
       hold(this.key, reports.map(r => r.text));
       this.heldBy = hold;
     }
@@ -32,7 +44,7 @@ export class ReportBatch {
   drop(id: string) {
     const filled = this.holds(id);
     if (!this.slots.delete(id)) throw new Error(`${id} is not in this report batch.`);
-    const reports = [...this.slots.values()].filter(slot => slot !== undefined);
+    const reports = this.reports;
     if (filled && this.heldBy) {
       if (reports.length) this.heldBy(this.key, reports.map(r => r.text));
       else this.delivered();

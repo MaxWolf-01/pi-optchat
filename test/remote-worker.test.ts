@@ -214,6 +214,38 @@ test('a remote root adopted from a window is a peer of its new coordinator’s c
   assert.ok(f.children.transcript(one, two));
 });
 
+test('a lost window release is repaired by the next worker snapshot before Main adopts the root', async t => {
+  const f = await setup(t);
+  let dropped = false;
+  f.bridge(frame => dropped = frame.kind === 'release');
+  const window = await f.window();
+  const [id] = await window.spawn(['hold survivor']);
+  await f.home.endRemote('window01', 'complete', { text: 'done' });
+  assert.equal(f.home.history.records.get(id)!.parentId, undefined);
+  await until(() => dropped);
+  assert.equal(f.children.live(id)!.info.homeWindow, 'window01');
+  f.bridge();
+  const reply = await f.home.start([{ task: 'hold boss' }], f.dir, undefined, undefined, [id], 'lab');
+  assert.equal(f.home.history.records.get(id)!.parentId, reply.slice(9, 17));
+  assert.equal(readRuns(f.workspace).find(run => run.id === id)!.homeWindow, undefined);
+});
+
+test('remote updates and results identify the window that handed the agent to Main', async t => {
+  const f = await setup(t); f.bridge();
+  const window = await f.window();
+  const [id] = await window.spawn(['hold survivor']);
+  f.home.markCompleting('window01');
+  await until(() => f.release.has('hold survivor') && !f.children.live(id)!.info.homeWindow);
+  const tool = f.children.live(id)!.session.agent.state.tools.find(t => t.name === 'tell_parent')!;
+  await tool.execute('update', { message: 'Still working.' });
+  f.release.get('hold survivor')!();
+  await until(() => f.reports.ready.length === 2);
+  const [update, result] = f.reports.ready;
+  assert.match(update.text, new RegExp(`^\\[${id}\\] Message from subagent.*Still working.*connected window window01`, 's'));
+  assert.match(result.text, new RegExp(`^\\[${id}\\] finished hold survivor.*connected window window01`, 's'));
+  assert.deepEqual(window.messages, []);
+});
+
 test('a grouped window report still belongs to the window after deleting its first child', async t => {
   const f = await setup(t, 2, true); f.bridge();
   const window = await f.window();

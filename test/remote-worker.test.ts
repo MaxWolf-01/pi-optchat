@@ -48,8 +48,8 @@ async function setup(t: TestContext, maxAgents = 4, groupReports = false, worksp
   const open = (shutdown?: () => void) => serveWorker(workspace, workspace, registry, warn, { noticeMs: maxAgents === 1 ? 60 : undefined, shutdown, idleMs: 200 });
   let worker = await open();
   const catalog = createConnection(profileSocket(dir, 'remote')), connects: string[] = [];
-  const idle: string[] = [], busy: string[] = [];
-  receive<CatalogEvent>(catalog, frame => { if (frame.kind === 'connect') connects.push(frame.machine); if (frame.kind === 'idle') idle.push(frame.machine); if (frame.kind === 'busy') busy.push(frame.machine); }, warn);
+  const idle: string[] = [], busy: string[] = [], uses: string[] = [];
+  receive<CatalogEvent>(catalog, frame => { if (frame.kind === 'connect') connects.push(frame.machine); if (frame.kind === 'idle') idle.push(frame.machine); if (frame.kind === 'busy') busy.push(frame.machine); if (frame.useMemory) uses.push(frame.machine); }, warn);
   send(catalog, { kind: 'machines', machines: ['lab'] });
   const bridge = (drop?: (frame: ToWorker | ToHome) => boolean, cwd?: string) => {
     const a = createConnection(profileSocket(dir, 'remote')), b = createConnection(profileSocket(workspace, 'remote'));
@@ -77,7 +77,7 @@ async function setup(t: TestContext, maxAgents = 4, groupReports = false, worksp
     };
     return { messages, spawn };
   };
-  return { dir, workspace, get home() { return home; }, window, get children() { return worker.children; }, calls, release, bridge, start, connects, idle, busy, get memory() { return memory; }, reports,
+  return { dir, workspace, get home() { return home; }, window, get children() { return worker.children; }, calls, release, bridge, start, connects, idle, busy, uses, get memory() { return memory; }, reports,
     async restartHome(session?: string) {
       await close(); await home.close(); await memory.close();
       memory = new Memory(memoryDirectory(dir), async () => 'summary');
@@ -115,10 +115,11 @@ test('relinking updates the default folder for new spawns only, without restarti
   await until(() => f.busy.length);
   const project = mkdtempSync(join(homedir(), 'project-'));
   const name = basename(project);
-  for (const [cwd, expected] of [[name, project], [`~/${name}`, project], ['~', homedir()]] as const) {
-    const before = f.busy.length;
-    f.bridge(undefined, cwd);
-    await until(() => f.busy.length > before);
+  for (const [cwd, expected] of [[name, project], [`~/${name}`, project], ['~', homedir()], [project, project], [undefined, f.workspace]] as const) {
+    // Busy can also mean a fresh dispatch on the previous link. Wait for this worker's handshake.
+    let ready = false;
+    f.bridge(frame => { if (frame.kind === 'ready') ready = true; return false; }, cwd);
+    await until(() => ready);
     const id = await f.start(`inspect ${cwd}`);
     assert.equal(f.children.history.records.get(id)?.cwd, expected);
   }
@@ -263,6 +264,7 @@ test('Home asks for a new link after spawn without another call and waits for th
   f.bridge(); await until(() => f.idle.length > priorIdle);
   assert.equal(f.reports.length, 1);
   assert.match(f.reports.ready[0].text, /finished hold overnight/);
+  assert.deepEqual(f.uses, ['lab']); // Neither reconnect nor the lost ACK requested a second copy.
   assert.equal(f.home.history.records.get(id)?.state, 'completed');
 });
 
@@ -277,12 +279,13 @@ test('a reconnect reports ready even when busy and a slow recovered handoff does
   try {
     f.bridge();
     await until(() => f.busy.length);
+    assert.deepEqual(f.uses, []); // Recovering a handoff must not undo a deletion.
     const started = f.start('new work');
     await until(() => f.calls.some(sent => sent.last.endsWith('new work')));
     await started;
   } finally { f.release.get('hold summary')!(); }
   await until(() => f.idle.length > 1);
-  assert.deepEqual(f.busy, ['lab']);
+  assert.deepEqual(f.uses, ['lab']); // Explicit spawn even on an already busy link.
   assert.ok(f.reports.ready.some(report => report.text.includes('finished hold summary')));
 });
 

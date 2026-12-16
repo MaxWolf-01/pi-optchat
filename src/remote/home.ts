@@ -52,17 +52,17 @@ export class RemoteHome {
     return this.draining.has(machine) || this.links.get(machine)?.pulls.busy || [...this.pending.values()].some(p => p.machine === machine)
       || this.children.ids.some(id => this.children.history.records.get(id)?.machine === machine);
   }
-  private update(machine: string, catalog?: Socket) {
+  private update(machine: string, { catalog, useMemory }: { catalog?: Socket; useMemory?: boolean } = {}) {
     if (this.closing) return;
     const link = this.links.get(machine), needed = this.needsLink(machine);
     if (link && !this.ready.has(link.socket)) return;
     if (link && !needed) this.contact(machine, false);
     if (!link && !needed) return;
     // The first busy/idle event for each link tells the app the worker has received its context.
-    if (!catalog && link?.announcedIdle === !needed) return;
+    if (!useMemory && !catalog && link?.announcedIdle === !needed) return;
     const kind = !link ? 'connect' : needed ? 'busy' : 'idle';
     if (link) link.announcedIdle = !needed;
-    for (const [client, names] of this.catalogs) if ((!catalog || client === catalog) && names.includes(machine)) send(client, { kind, machine });
+    for (const [client, names] of this.catalogs) if ((!catalog || client === catalog) && names.includes(machine)) send(client, { kind, machine, useMemory });
   }
   private route(machine: string, socket?: Socket) {
     for (const p of this.pending.values()) if (p.machine === machine) p.route(socket);
@@ -81,7 +81,7 @@ export class RemoteHome {
     receive<ToHome | Announcement>(socket, async frame => {
       if (frame.kind === 'machines' && !machine) {
         this.catalogs.set(socket, frame.machines);
-        for (const name of frame.machines) this.update(name, socket);
+        for (const name of frame.machines) this.update(name, { catalog: socket });
         return;
       }
       if (frame.kind === 'link' && !machine && frame.machine) {
@@ -168,7 +168,11 @@ export class RemoteHome {
       const wait = socket ? 30 * 60_000 : operation.action === 'tell' || operation.action === 'interrupt' ? this.retryMs : 30_000;
       timeout = setTimeout(() => reject(new Error(`${machine} ${socket ? 'did not reply' : 'is offline or unreachable'}. ${operation.action} was not confirmed. Check its agents before retrying.`)), wait);
       if (socket) {
-        if (contact) this.contact(machine, true);
+        if (contact) {
+          this.contact(machine, true);
+          // Background catch-up is also busy. Only a new work request may recreate a deleted replica.
+          if (!sent) this.update(machine, { useMemory: true });
+        }
         sent = true;
         send(socket, request);
       }

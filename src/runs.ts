@@ -116,7 +116,7 @@ export function sessionMessages(file: string): AgentMessage[] {
 }
 
 /** Top-level subagents share the same main agent across Pi sessions. Connected windows are parents, not peers. */
-export const isSibling = (a: RunInfo, b: RunInfo) => a.id !== b.id && !a.connected && !b.connected && a.machine === b.machine && a.parentId === b.parentId;
+export const isSibling = (a: RunInfo, b: RunInfo) => a.id !== b.id && !a.connected && !b.connected && a.machine === b.machine && a.parentId === b.parentId && (a.parentId !== undefined || a.homeWindow === b.homeWindow);
 
 export function requireLocal(run: RunInfo) {
   if (placement(run) === 'machine') throw new Error(`${run.id} runs on ${run.machine} and cannot be managed locally.`);
@@ -162,9 +162,11 @@ export class RunHistory {
       } catch { this.warnings.push(`Could not read historical child: ${file}`); }
     }
   }
+  onSave?: (run: RunInfo) => void;
+  onRemove?: (id: string) => void;
   save(run: RunInfo) {
     atomicWrite(join(this.directory, run.machine ? 'remote' : '.', `${run.id}.optchat.json`), JSON.stringify(run));
-    this.records.set(run.id, run);
+    this.records.set(run.id, run); this.onSave?.(run);
   }
   /** The transcript goes first: left behind, it would come back at the next start as a historical child. */
   remove(id: string) {
@@ -173,6 +175,11 @@ export class RunHistory {
     const file = run?.sessionFile;
     if (file) rmSync(file, { force: true });
     rmSync(join(this.directory, `${id}.optchat.json`), { force: true });
+    this.records.delete(id); this.onRemove?.(id);
+  }
+  forget(machine: string, id: string) {
+    if (this.records.get(id)?.machine !== machine) return;
+    rmSync(join(this.directory, 'remote', `${id}.optchat.json`), { force: true });
     this.records.delete(id);
   }
   /** Main can read any run. A subagent can read siblings and descendants, not its siblings' children. */

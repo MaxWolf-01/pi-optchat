@@ -1,6 +1,6 @@
 import { createHash } from 'node:crypto';
 import { chmodSync, existsSync, lstatSync, mkdirSync, readFileSync, readdirSync, realpathSync, rmSync, statSync, unlinkSync, writeFileSync, type Stats } from 'node:fs';
-import { createConnection, createServer } from 'node:net';
+import { createConnection, createServer, type Server } from 'node:net';
 import { homedir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { record } from './core/cache.ts';
@@ -121,7 +121,7 @@ export class ProfileBusyError extends Error {
   constructor(readonly owner: string) { super(`Profile already running: ${owner}`); }
 }
 /** POSIX keeps a socket file in the profile itself, so every Pi on the profile finds the same one whatever its TMPDIR, and Git skips it. Windows has no Unix sockets, so the profile path is hashed into a named pipe in the machine-wide pipe namespace. */
-export function profileSocket(dir: string, purpose: 'lock' | 'windows' = 'lock') {
+export function profileSocket(dir: string, purpose: 'lock' | 'windows' | 'remote' = 'lock') {
   if (!isWindows) return join(dir, `${purpose}.sock`);
   // Hash the directory's real identity, so another casing, a junction or a symlink to the same profile finds the same pipe.
   let identity = resolve(dir); try { identity = realpathSync.native(identity); } catch {}
@@ -175,8 +175,13 @@ export async function profileOwner(dir: string): Promise<Owner | undefined> {
 
 /** OS-owned socket lifetime, no timeout-based stealing of a busy profile. */
 export async function lockProfile(dir: string, description: string) {
-  const socketPath = profileSocket(dir); checkSocketPath(socketPath);
   const server = createServer(socket => { socket.on('error', () => socket.destroy()); socket.end(description); });
+  return bindSocket(server, profileSocket(dir));
+}
+
+/** Bind exclusively before opening state. Only replace a socket if connecting confirms it is stale. */
+export async function bindSocket(server: Server, socketPath: string) {
+  checkSocketPath(socketPath);
   const listen = () => new Promise<void>((resolve, reject) => {
     const failed = (error: Error) => { server.off('listening', ready); reject(error); };
     const ready = () => { server.off('error', failed); resolve(); };

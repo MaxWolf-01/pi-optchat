@@ -1,11 +1,14 @@
 import { chmodSync } from 'node:fs';
 import { createServer, type Socket } from 'node:net';
+import { Type } from 'typebox';
 import { Value } from 'typebox/value';
-import { INTERRUPTED, SPAWN, type Children } from './agents.ts';
+import { HOME_SPAWN, INTERRUPTED, type Children } from './agents.ts';
+import { PAGE } from './core/memory.ts';
+import { runPage } from './core/tools.ts';
 import type { AgentMessage } from '@earendil-works/pi-agent-core';
 import { record } from './core/cache.ts';
 import { checkPatch, checkSocketPath, isWindows, profileSocket, removeStaleSocket, type ConfigPatch } from './profiles.ts';
-import { textContent } from './transcript.ts';
+import { runTranscript, textContent } from './transcript.ts';
 import { isActiveRun, isRemoteWindow, type RunInfo } from './runs.ts';
 import { HANDOFF_REQUEST } from './prompts.ts';
 import { connectWindow, isAssistant, isImportAction, wire, type Action, type ImportAction, type AttachableAgent, type LiveState, type WindowMessage } from './window-client.ts';
@@ -14,9 +17,12 @@ import type { AssistantMessage, UserMessage } from '@earendil-works/pi-ai';
 const errorText = (error: unknown) => error instanceof Error ? error.message : String(error);
 /** What a registered window may still ask: its agent and conversation are its own, its subagents run here. The reply to
  * `register` lists them, so a window knows what an older owner can't do. */
-const REMOTE_ACTIONS: readonly Action[] = ['handoff', 'tell-main', 'spawn', 'tell', 'models', 'completing'];
-/** Capabilities advertised in the `register` reply: every remote action plus `handoff-meta` (`undelivered`/`unread` fields on `handoff` frames). */
-const REMOTE_CAPABILITIES = [...REMOTE_ACTIONS, 'handoff-meta'].join(' ');
+const REMOTE_ACTIONS: readonly Action[] = ['handoff', 'tell-main', 'spawn', 'spawn-machine', 'tell', 'models', 'completing'];
+/** `zoom` runs on its own socket. `handoff-meta` advertises `undelivered`/`unread` fields on `handoff` frames. */
+const REMOTE_CAPABILITIES = [...REMOTE_ACTIONS, 'zoom', 'handoff-meta'].join(' ');
+const ZOOM = Type.Object({ id: Type.String({ pattern: '^[\\w-]+$' }), page: Type.Object({
+  offset: Type.Optional(Type.Integer({ minimum: 0 })), limit: Type.Optional(Type.Integer({ minimum: 1, maximum: PAGE })),
+}) });
 const SHORTENED = '\n[Display shortened; full text is saved in the transcript.]';
 /** Stays under the 4 MB frame bound even when JSON escapes some characters. */
 const ANSWER_LIMIT = 1_000_000;
@@ -71,6 +77,13 @@ export async function serveWindows(directory: string, children: Children, availa
                 && (info.state === 'running' || info.state === 'waiting' || info.state === 'paused'))
               .map(info => ({ id: info.id, task: info.task.slice(0, 200), title: info.title, state: info.state })) : [];
             send({ kind: 'reply', id: frame.id, text: JSON.stringify(agents) }); return;
+          } else if (frame.action === 'zoom') {
+            ready();
+            const args: unknown = JSON.parse(frame.text ?? 'null');
+            if (!Value.Check(ZOOM, args)) throw new Error('An agent ID and page are required');
+            const transcript = await children.page(args.id, args.page, controller.signal);
+            const text = Array.isArray(transcript) ? runPage(runTranscript(transcript), args.page.offset, args.page.limit) : transcript?.page;
+            send({ kind: 'reply', id: frame.id, text }); return;
           } else if (frame.action === 'configure') {
             // Another app's settings change (pi-optchat/files' updateConfig), checked again here and applied as the settings page does.
             if (!configure) throw new Error('This Pi takes no settings changes');
@@ -129,14 +142,15 @@ export async function serveWindows(directory: string, children: Children, availa
             if (!child) throw new Error('Send your first request to start a conversation');
             if (remote && !REMOTE_ACTIONS.includes(frame.action)) throw new Error('This window runs its own agent');
             if (!remote && frame.action !== 'tell-main' && REMOTE_ACTIONS.includes(frame.action)) throw new Error(`Only a window running its own agent asks for ${frame.action}`);
-            if (frame.action === 'spawn') {
+            if (frame.action === 'spawn' || frame.action === 'spawn-machine') {
               ready();
               let tasks: unknown;
               try { tasks = JSON.parse(frame.text ?? ''); } catch { tasks = undefined; }
               // Ordinary spawns still use the bare tasks array, including with older owners.
               const args = Array.isArray(tasks) ? { tasks } : tasks;
-              if (!Value.Check(SPAWN, args) || !frame.cwd) throw new Error('Tasks and a working directory are required');
-              send({ kind: 'reply', id: frame.id, text: await children.start(args.tasks, frame.cwd, controller.signal, child, args.adopt) }); return;
+              if (!Value.Check(HOME_SPAWN, args) || !frame.cwd) throw new Error('Tasks and a working directory are required');
+              if ((frame.action === 'spawn-machine') !== (args.machine !== undefined)) throw new Error('Machine spawns require spawn-machine and a machine name');
+              send({ kind: 'reply', id: frame.id, text: await children.start(args.tasks, frame.cwd, controller.signal, child, args.adopt, args.machine) }); return;
             }
             if (frame.action === 'tell') {
               ready(); // It may resume a finished child.
@@ -166,7 +180,9 @@ export async function serveWindows(directory: string, children: Children, availa
             // The Agents page's stop: the agent and its own agents end, and its report says the user stopped it.
             if (frame.action === 'stop') {
               if (!attached) throw new Error('Only an agent you attached to stops from here; /complete ends this conversation');
-              await started(children.stop(child)); send({ kind: 'reply', id: frame.id }); return;
+              if (children.history.records.get(child)?.machine) await children.stop(child);
+              else await started(children.stop(child));
+              send({ kind: 'reply', id: frame.id }); return;
             }
             if (frame.action === 'resume') {
               // Checked against the agent, not the view, which notices a finish only at its next tick.

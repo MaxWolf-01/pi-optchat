@@ -1,0 +1,75 @@
+import { mkdirSync } from 'node:fs';
+import { createServer, type Socket } from 'node:net';
+import type { Task } from '../agents.ts';
+import type { PageRequest } from '../core/tools.ts';
+import type { Report } from '../pending-reports.ts';
+import { bindSocket, profileSocket, type ModelChoice } from '../profiles.ts';
+import type { RunInfo } from '../run-record.ts';
+import type { Settings } from '../settings.ts';
+
+import type { Announcement, CatalogEvent } from './catalog.ts';
+export type { Announcement, CatalogEvent } from './catalog.ts';
+
+export type Context = { view: string; instructions: string; choice: ModelChoice; settings: Settings; session: string };
+export type Root = { ids: string[]; parent?: string; context: Context };
+export type Operation =
+  | ({ action: 'spawn'; tasks: Task[]; adopt?: string[] } & Root)
+  | { action: 'tell'; id: string; message: string; source: 'manager' | 'user'; context: Context }
+  | { action: 'stop' | 'delete'; id: string }
+  | { action: 'zoom'; id: string; page: PageRequest };
+export type Request = { kind: 'request'; opId: string; operation: Operation };
+export type Reply = { kind: 'reply'; opId: string } & ({ text: string } | { error: string });
+export type Event = Report & { seq: number; id: string; parent?: string; user?: boolean };
+export type ToWorker = Request | { kind: 'hello'; version: 1 } | { kind: 'ack'; seq: number };
+export type ToHome = Reply | { kind: 'event'; event: Event } | { kind: 'run'; run: RunInfo }
+  | { kind: 'deleted'; id: string } | { kind: 'ready'; ids: string[]; idle: boolean } | { kind: 'idle'; idle: boolean };
+
+export function send(socket: Socket, frame: ToHome | ToWorker | Announcement | CatalogEvent) {
+  if (!socket.writable) return;
+  if (socket.writableLength > 4_000_000) { socket.destroy(); return; }
+  return socket.write(JSON.stringify(frame) + '\n');
+}
+/** A snapshot can exceed the socket queue many times. A dropped bridge must also release the writer. */
+export function drain(socket: Socket) {
+  return new Promise<void>(resolve => {
+    const done = () => {
+      socket.off('drain', done).off('close', done).off('error', done);
+      resolve();
+    };
+    socket.once('drain', done).once('close', done).once('error', done);
+  });
+}
+/** Ordered JSON lines between matching OptChat installations. A broken pipe loses no worker state. */
+export function receive<T>(socket: Socket, handle: (frame: T) => void | Promise<void>, warn: (text: string) => void) {
+  let buffer = '', queue = Promise.resolve();
+  socket.setEncoding('utf8').on('data', chunk => {
+    buffer += chunk;
+    for (let end; (end = buffer.indexOf('\n')) !== -1;) {
+      if (end > 4_000_000) { socket.destroy(); return; }
+      const line = buffer.slice(0, end); buffer = buffer.slice(end + 1);
+      queue = queue.then(() => { if (!socket.destroyed) return handle(JSON.parse(line)); })
+        .catch(error => { socket.destroy(); warn(`Remote agent link: ${String(error)}`); });
+    }
+    if (buffer.length > 4_000_000) socket.destroy();
+  });
+}
+
+/** The app runs a single worker per workspace; Home already holds its profile lock. */
+export async function listen(directory: string, accept: (socket: Socket) => void) {
+  mkdirSync(directory, { recursive: true, mode: 0o700 });
+  let closing = false;
+  const sockets = new Set<Socket>();
+  const server = createServer(socket => {
+    if (closing) { socket.destroy(); return; }
+    sockets.add(socket);
+    socket.on('error', () => socket.destroy()).on('close', () => sockets.delete(socket));
+    accept(socket);
+  });
+  const close = await bindSocket(server, profileSocket(directory, 'remote'));
+  return async (drain?: () => Promise<void>) => {
+    closing = true;
+    for (const socket of sockets) socket.destroy();
+    // Keep the socket exclusively bound until the workspace is safe to reopen.
+    try { await drain?.(); } finally { await close(); }
+  };
+}

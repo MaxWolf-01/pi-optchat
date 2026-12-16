@@ -1,0 +1,135 @@
+import { existsSync, readFileSync } from 'node:fs';
+import type { Socket } from 'node:net';
+import { join } from 'node:path';
+import type { ModelRegistry } from '@earendil-works/pi-coding-agent';
+import { Children } from '../agents.ts';
+import { runPage } from '../core/tools.ts';
+import { MemoryReplica } from '../memory-replica.ts';
+import { defaults } from '../profiles.ts';
+import { atomicWrite } from '../store.ts';
+import { runTranscript } from '../transcript.ts';
+import { Outbox } from './outbox.ts';
+import { drain, listen, receive, send, type Context, type Operation, type Reply, type Request, type ToHome, type ToWorker } from './protocol.ts';
+
+/** Mutations are serialized across connections. Save the intent before running: after a process crash an
+ * incomplete receipt means uncertain, never permission to launch a second copy or repeat a steer. */
+async function execute(dir: string, { opId, operation }: Request, perform: (op: Operation) => Promise<string>): Promise<Reply> {
+  if (!/^[a-zA-Z0-9-]+$/.test(opId)) throw new Error('Invalid operation ID.');
+  const file = join(dir, 'operations', opId + '.json');
+  if (operation.action !== 'zoom') {
+    if (existsSync(file)) return JSON.parse(readFileSync(file, 'utf8'));
+    atomicWrite(file, JSON.stringify({ kind: 'reply', opId, error: 'Worker restarted before confirming this operation. Check its agents before retrying.' }));
+  }
+  let reply: Reply;
+  try { reply = { kind: 'reply', opId, text: await perform(operation) }; }
+  catch (error) { reply = { kind: 'reply', opId, error: error instanceof Error ? error.message : String(error) }; }
+  if (operation.action !== 'zoom') atomicWrite(file, JSON.stringify(reply));
+  return reply;
+}
+
+export const OFFLINE = 'The main agent may be offline. Continue independently where possible. Your updates and final report will be delivered on reconnect; do not wait for a prompt reply.';
+
+type WorkerOptions = { builtins?: () => Iterable<string>; noticeMs?: number };
+
+/** A worker owns only its workspace. Its Pi RPC process and children outlive any number of app connections. */
+export async function serveWorker(dir: string, cwd: string, registry: ModelRegistry, warn: (text: string) => void,
+  options: WorkerOptions = {}) {
+  if (existsSync(join(dir, 'config.json'))) throw new Error('A worker needs its own workspace, not a profile.');
+  // Exclusive bind before recovery: a second startup must not mark the first worker’s runs cut off.
+  let worker: ReturnType<typeof openWorker> | undefined;
+  const close = await listen(dir, socket => worker ? worker.accept(socket) : socket.destroy());
+  try { worker = openWorker(dir, cwd, registry, warn, options); }
+  catch (error) { await close(); throw error; }
+  return { children: worker.children, close: () => close(worker.close) };
+}
+
+function openWorker(dir: string, cwd: string, registry: ModelRegistry, warn: (text: string) => void,
+  { builtins, noticeMs = 180_000 }: WorkerOptions) {
+  let link: Socket | undefined, timer: NodeJS.Timeout | undefined, closing = false;
+  const publish = (frame: ToHome) => { if (link) send(link, frame); };
+  // Changes to runs still flow during a snapshot. Wait to replay the journal until Home sees ready.
+  let syncing = false;
+  const outbox = new Outbox(dir, event => { if (!syncing) publish({ kind: 'event', event }); });
+  const file = join(dir, 'context.json');
+  let context: Context | undefined = existsSync(file) ? JSON.parse(readFileSync(file, 'utf8')) : undefined;
+  const memory = new MemoryReplica(join(dir, 'replica'), context?.view ?? '', (kind, text) => outbox.record({ text, quiet: true, user: kind === 'user' }));
+  const parent = (id: string) => children.history.records.get(id)?.homeWindow;
+  const children: Children = new Children(memory, registry, () => context?.choice ?? defaults.subagent, () => context?.instructions ?? '',
+    async (text, options) => outbox.record({ text, ...options }), warn, dir, {
+      builtins, settings: () => context?.settings ?? defaults,
+      hold: (key, texts) => outbox.hold(key, texts.length ? { parent: parent(key), text: texts.join('\n\n'), count: texts.length } : undefined),
+      rootReport: (id, text, count, batch) => outbox.record({ parent: parent(id), text, count }, batch),
+    });
+  children.history.onSave = run => publish({ kind: 'run', run });
+  children.history.onRemove = id => publish({ kind: 'deleted', id });
+  const idle = () => !children.active && outbox.empty;
+  let lastIdle = idle();
+  function activity() {
+    const current = idle();
+    if (current !== lastIdle) { lastIdle = current; publish({ kind: 'idle', idle: current }); }
+  }
+  children.subscribe(activity);
+  outbox.onChange = activity;
+  function disconnected() {
+    if (closing || link || !children.active || timer) return;
+    timer = setTimeout(() => {
+      for (const run of children.working) if (!run.parentId && run.state !== 'stopping') void children.tell(run.id, OFFLINE).catch(error => warn(String(error)));
+    }, noticeMs).unref();
+  }
+  async function perform(op: Operation) {
+    if (op.action === 'spawn' || op.action === 'tell') {
+      atomicWrite(file, JSON.stringify(op.context));
+      context = op.context; memory.seed = context.view;
+    }
+    switch (op.action) {
+      case 'spawn': {
+        if (!op.ids.length || op.ids.length !== op.tasks.length || new Set(op.ids).size !== op.ids.length ||
+          op.ids.some(id => !/^[a-f0-9]{8}$/.test(id) || children.history.records.has(id))) throw new Error('Invalid or duplicate remote run ID.');
+        for (const id of op.adopt ?? []) {
+          let run = children.history.records.get(id);
+          while (run?.parentId) run = children.history.records.get(run.parentId);
+          if (run?.homeWindow !== op.parent) throw new Error('You can only adopt your own descendants.');
+        }
+        return children.start(op.tasks, cwd, undefined, undefined, op.adopt, op);
+      }
+      case 'tell': return children.tell(op.id, op.message, op.source);
+      case 'stop': await children.stop(op.id); return 'Stopped.';
+      case 'delete': await children.remove(op.id); return 'Deleted.';
+      case 'zoom': {
+        const messages = children.transcript(op.id);
+        if (!messages) throw new Error(`No run ${op.id}.`);
+        return runPage(runTranscript(messages), op.page.offset, op.page.limit);
+      }
+    }
+  }
+  let queue = children.resumeCutOff().then(disconnected).catch(error => warn(`Could not resume remote agents: ${String(error)}`));
+  function accept(socket: Socket) {
+    socket.on('close', () => { if (socket === link) { link = undefined; disconnected(); } });
+    receive<ToWorker>(socket, async frame => {
+      if (frame.kind === 'hello') {
+        if (frame.version !== 1) throw new Error(`Unsupported worker protocol version ${frame.version}.`);
+        link?.destroy(); link = socket; clearTimeout(timer); timer = undefined;
+        syncing = true;
+        for (const run of children.history.records.values()) {
+          if (send(socket, { kind: 'run', run }) === false) await drain(socket);
+          if (link !== socket || !socket.writable) return;
+        }
+        syncing = false;
+        lastIdle = idle();
+        publish({ kind: 'ready', ids: [...children.history.records.keys()], idle: lastIdle });
+        outbox.replay(); return;
+      }
+      if (link !== socket) throw new Error('Worker handshake required.');
+      if (frame.kind === 'ack') { outbox.ack(frame.seq); return; }
+      if (frame.kind !== 'request') throw new Error('Unknown worker request.');
+      const run = async () => {
+        const reply = await execute(dir, frame, perform);
+        send(socket, reply); activity(); disconnected();
+      };
+      const fail = (error: unknown) => { warn(String(error)); socket.destroy(); };
+      if (frame.operation.action === 'zoom') void run().catch(fail);
+      else queue = queue.then(run).catch(fail);
+    }, warn);
+  }
+  return { children, accept, async close() { closing = true; clearTimeout(timer); await queue; await children.close(); } };
+}

@@ -1,16 +1,17 @@
 import { after, test } from 'node:test';
 import assert from 'node:assert/strict';
 import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, writeFileSync } from 'node:fs';
+import { createConnection, createServer } from 'node:net';
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
 import { createAgentSession, DefaultResourceLoader, ModelRuntime, SessionManager, SettingsManager, type ExtensionUIContext } from '@earendil-works/pi-coding-agent';
 import optchat from '../src/index.ts';
 import { Children } from '../src/agents.ts';
-import { createProfile, loadConfig, lockProfile, profilePath, saveConfig } from '../src/profiles.ts';
+import { createProfile, loadConfig, lockProfile, profilePath, profileSocket, saveConfig } from '../src/profiles.ts';
 import { textContent } from '../src/transcript.ts';
 import { ROLE_STATUS, type Role } from '../src/rpc-window.ts';
 import { fixtureProvider, type Sent } from './fixtures/rpc-provider.ts';
-import { connectWindow, type WindowEvent } from '../src/window-client.ts';
+import { connectWindow, wire, type WindowEvent } from '../src/window-client.ts';
 import { removeDir } from './support.ts';
 import { readRuns } from '../src/run-record.ts';
 import { HANDOFF_REQUEST } from '../src/prompts.ts';
@@ -40,7 +41,7 @@ const logged = (name: string) => readdirSync(join(profilePath(name), 'main')).fl
   .map(line => { const entry: unknown = JSON.parse(line); return entry && typeof entry === 'object' && 'text' in entry ? String(entry.text) : ''; });
 
 /** An RPC session on `profile`, as a host like T3 Code starts one per thread. */
-async function rpc(name: string, connect?: string, mode: 'rpc' | 'json' = 'rpc', flag = mode === 'rpc', hold?: Parameters<typeof fixtureProvider>[1]) {
+async function rpc(name: string, connect?: string, mode: 'rpc' | 'json' = 'rpc', flag = mode === 'rpc', hold?: Parameters<typeof fixtureProvider>[1], workspace?: string) {
   const dir = mkdtempSync(join(root, 's-'));
   const sent: Sent[] = [], notes: string[] = [], errors: string[] = [], roles: Role[] = [];
   const runtime = await ModelRuntime.create({ authPath: join(dir, 'auth.json'), modelsPath: null, modelsStorePath: join(dir, 'models.json'), refreshOnCreate: false });
@@ -51,6 +52,7 @@ async function rpc(name: string, connect?: string, mode: 'rpc' | 'json' = 'rpc',
   await loader.reload();
   const manager = SessionManager.create(dir, join(dir, 'sessions'));
   const { session } = await createAgentSession({ modelRuntime: runtime, model: runtime.getModel('fixture', 'fixture'), resourceLoader: loader, settingsManager, sessionManager: manager });
+  if (workspace) session.extensionRunner.setFlagValue('optchat-worker', workspace);
   if (flag) session.extensionRunner.setFlagValue('optchat-profile', name);
   if (connect) session.extensionRunner.setFlagValue('optchat-connect', connect);
   const uiContext: ExtensionUIContext = { ...session.extensionRunner.getUIContext(), notify: message => { notes.push(message); },
@@ -429,6 +431,81 @@ test('a window\'s spawn starts its subagents on the owner, as their parent: thei
     assert.match(owner.sent.find(s => s.last.includes(`[${slow.id}] Reply:`))!.last, new RegExp(`For connected window ${id}, which has ended`));
     assert.ok(!window.sent.some(s => s.last.includes(`[${slow.id}]`)));
   } finally { release(); await window.close(); await owner.close(); }
+});
+
+test('an older owner only receives ordinary spawns, still as bare tasks', async () => {
+  const name = profile(), spawns: unknown[] = [];
+  const legacy = createServer(socket => {
+    const send = wire(socket, frame => {
+      if (frame.kind !== 'request') return;
+      if (frame.action !== 'register') spawns.push([frame.action, frame.text]);
+      send({ kind: 'reply', id: frame.id, text: frame.action === 'register' ? 'spawn tell models' : 'Started locally' });
+    });
+  });
+  await new Promise<void>(resolve => legacy.listen(profileSocket(profilePath(name), 'windows'), resolve));
+  const window = await rpc(name, 'join');
+  try {
+    const tasks = [{ task: 'build' }];
+    assert.match(await window.ask(`CALL spawn ${JSON.stringify({ tasks, machine: 'lab' })}`) ?? '', /older pi-optchat/);
+    assert.match(await window.ask(`CALL spawn ${JSON.stringify({ tasks })}`) ?? '', /Started locally/);
+    assert.deepEqual(spawns, [['spawn', JSON.stringify(tasks)]]);
+  } finally { await window.close(); legacy.close(); }
+});
+
+test('a connected window starts, zooms and receives a report from a dedicated RPC worker', async () => {
+  const name = profile(), owner = await rpc(name), window = await rpc(name), workspace = join(root, 'worker');
+  const held = Promise.withResolvers<string>();
+  const worker = await rpc('', undefined, 'rpc', false, request => request.endsWith('build') ? held.promise : undefined, workspace);
+  const home = createConnection(profileSocket(profilePath(name), 'remote'));
+  const satellite = createConnection(profileSocket(workspace, 'remote'));
+  try {
+    assert.deepEqual(worker.errors, []);
+    home.write('{"kind":"link","machine":"lab"}\n');
+    home.pipe(satellite).pipe(home);
+    const args = { tasks: [{ task: 'build' }], machine: 'lab' };
+    assert.match(await window.ask(`CALL spawn ${JSON.stringify(args)}`) ?? '', /Started:/);
+    const role = window.role(); assert.ok(role?.role === 'window');
+    const run = readRuns(profilePath(name)).find(run => run.machine === 'lab')!;
+    assert.equal(run.parentId, role.id); assert.equal(run.sessionFile, undefined);
+    assert.equal(readRuns(workspace)[0].id, run.id);
+    assert.equal(existsSync(join(workspace, 'main')), false);
+    await until(() => worker.sent.some(s => s.last.endsWith('build')));
+    assert.match(await window.ask(`CALL zoom ${JSON.stringify({ id: run.id })}`) ?? '', /build/);
+    held.resolve('remote result');
+    await until(() => window.sent.some(s => s.last.startsWith(`[${run.id}] remote result`)));
+    assert.ok(!owner.sent.some(s => s.last.includes(`[${run.id}]`)));
+  } finally {
+    held.resolve('remote result'); home.destroy(); satellite.destroy();
+    await worker.close(); await window.close(); await owner.close();
+  }
+});
+
+test('remote zoom forwards a single page; aborting an in-flight read leaves the window connected', async t => {
+  const name = profile(), owner = await rpc(name), window = await rpc(name);
+  const dir = join(profilePath(name), 'runs', 'remote'), id = 'ba5eba11';
+  mkdirSync(dir, { recursive: true });
+  writeFileSync(join(dir, `${id}.optchat.json`), JSON.stringify({ id, machine: 'lab', state: 'running', task: 'build', cwd: '/',
+    parentSession: 'session', model: 'fixture', thinking: 'off', started: 1, depth: 1, guidance: [] }));
+  const read = Promise.withResolvers<void>();
+  const page = t.mock.method(Children.prototype, 'page', async (_id: string, request: { offset?: number }, signal?: AbortSignal) => {
+    if (!request.offset) {
+      signal?.addEventListener('abort', () => read.resolve(), { once: true });
+      await read.promise;
+    }
+    return { page: 'abc\n[characters 4-7 of 7]' };
+  });
+  try {
+    const zoom = () => window.ask(`CALL zoom ${JSON.stringify({ id, offset: 4, limit: 3 })}`);
+    assert.equal(await zoom(), 'Reply: abc\n[characters 4-7 of 7]');
+    assert.deepEqual(page.mock.calls[0].arguments.slice(0, 2), [id, { offset: 4, limit: 3 }]);
+    const reading = window.ask(`CALL zoom ${JSON.stringify({ id })}`);
+    await until(() => page.mock.callCount() === 2);
+    const aborting = window.session.abort();
+    await until(() => !!page.mock.calls[1].arguments[2]?.aborted);
+    await aborting; await reading;
+    assert.equal(await zoom(), 'Reply: abc\n[characters 4-7 of 7]');
+    assert.ok(window.roles.every(role => role.role === 'window' && role.connected));
+  } finally { read.resolve(); await window.close(); await owner.close(); }
 });
 
 test('a window\'s agent messages the main agent with tell_main, which only a window has', async () => {

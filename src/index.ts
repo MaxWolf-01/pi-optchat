@@ -6,6 +6,8 @@ import { getSupportedThinkingLevels } from '@earendil-works/pi-ai';
 import type { AgentMessage } from '@earendil-works/pi-agent-core';
 import { parseArgs, parseSessionEntries, type ExtensionAPI, type ExtensionContext, type ExtensionCommandContext, type CustomEntry, type FileEntry, type SessionStartEvent } from '@earendil-works/pi-coding-agent';
 import { Type } from 'typebox';
+import { serveHome } from './remote/home.ts';
+import { serveWorker } from './remote/worker.ts';
 import { Memory } from './memory.ts';
 import { storeFor } from './store.ts';
 import { createCompressor } from './compactor.ts';
@@ -19,7 +21,7 @@ import { boundedMessage, refreshedRun, refreshBudget, refreshPoint } from './cor
 import { registerReportRenderer, type ReportDetails } from './report-message.ts';
 import { memoryTools } from './tools.ts';
 import { result, searchTool } from './core/tools.ts';
-import { Children, loadedBuiltins, modelsTool, refreshContextFiles, SPAWN } from './agents.ts';
+import { Children, loadedBuiltins, modelsTool, refreshContextFiles, HOME_SPAWN } from './agents.ts';
 import { isActiveRun, isHandingOff, type RunInfo } from './runs.ts';
 import { exportBrowser } from './browser.ts';
 import { Inbox } from './inbox.ts';
@@ -76,6 +78,8 @@ export default function optchat(pi: ExtensionAPI) {
   let joined: Awaited<ReturnType<typeof joinHeadless>> | undefined;
   /** An RPC session on a profile another Pi owns: a connected window whose agent runs here (--optchat-connect). */
   let rpcWindow: Awaited<ReturnType<typeof openRemoteWindow>> | undefined;
+  let worker: Awaited<ReturnType<typeof serveWorker>> | undefined;
+  let closeHome: (() => Promise<void>) | undefined;
   let closeWindows: (() => Promise<void>) | undefined;
   let recovery: Promise<void> | undefined;
   let run: AgentMessage[] = [];
@@ -121,6 +125,7 @@ export default function optchat(pi: ExtensionAPI) {
     if (a) title.show(text => ctx.ui.setTitle(text), mainTitle(a.name, working, a.children.ids.length));
   };
   const errorText = (error: unknown) => error instanceof Error ? error.message : String(error);
+  pi.registerFlag('optchat-worker', { description: 'Serve remote agents in this dedicated workspace (RPC only)', type: 'string' });
   pi.registerFlag('optchat-profile', { description: 'OptChat profile (required for noninteractive sessions without a saved binding)', type: 'string' });
   pi.registerFlag('optchat-connect', { description: 'pi -p or RPC on a profile open in another Pi: auto (join it if busy, default), join (only join), off (error if busy)', type: 'string', default: 'auto' });
   pi.registerFlag('optchat-agent', { description: 'Open an existing background agent by exact ID in this terminal (TUI only; requires a running profile owner)', type: 'string' });
@@ -213,6 +218,7 @@ export default function optchat(pi: ExtensionAPI) {
     if (report && !stopping) sendReport(reports, report);
   };
   const stop = async () => {
+    const satellite = worker; worker = undefined; await satellite?.close();
     remote?.close(); remote = undefined; joined?.close(); joined = undefined;
     const window = rpcWindow; rpcWindow = undefined; await window?.close();
     inspectorController?.abort(); unmountNavigation?.(); unmountNavigation = undefined;
@@ -222,6 +228,7 @@ export default function optchat(pi: ExtensionAPI) {
     try {
       // Ending connected windows and recovery must not wait on handoff summaries: the next start writes and delivers them.
       old.children.deferHandoffs();
+      await closeHome?.(); closeHome = undefined;
       await closeWindows?.(); closeWindows = undefined;
       await recovery;
       await old.children.close(); flush(); if (!pendingImport(old.dir)) old.inbox.recover(old.memory);
@@ -298,6 +305,7 @@ export default function optchat(pi: ExtensionAPI) {
       if (ctx.mode !== 'print' && ctx.mode !== 'json') closeWindows = await serveWindows(dir, children, () => !stopping && !importing && !pendingImport(dir), deliverReport, patch => configure(ctx, patch), (action, text) => {
         const reply = importFromApp(ctx, action, text); replying.add(reply); return reply;
       });
+      if (ctx.mode === 'tui' || ctx.mode === 'rpc') closeHome = await serveHome(dir, children, () => !stopping && !importing && !pendingImport(dir), text => ctx.ui.notify(text, 'error'));
       untitle = children.subscribe(() => { showTitle(ctx); status(ctx); }); showTitle(ctx);
       unstatus = memory.onChange(() => status(ctx));
       status(ctx);
@@ -314,6 +322,7 @@ export default function optchat(pi: ExtensionAPI) {
       }
       setImmediate(() => { if (active?.memory === memory && !pendingImport(dir)) for (const r of queuedReports) if (!r.quiet) sendReport(reports, r); });
     } catch (error) {
+      await closeHome?.(); closeHome = undefined;
       await closeWindows?.(); closeWindows = undefined;
       untitle?.(); untitle = undefined; title.clear();
       unstatus?.(); unstatus = undefined;
@@ -349,6 +358,12 @@ export default function optchat(pi: ExtensionAPI) {
     const settled = boundName !== undefined && entries.some(e => e.type === 'message' || e.type === 'custom_message');
     const flag = pi.getFlag('optchat-profile');
     try {
+      const workspace = pi.getFlag('optchat-worker');
+      if (workspace !== undefined) {
+        if (ctx.mode !== 'rpc' || typeof workspace !== 'string' || !workspace.trim() || flag !== undefined) throw new Error('--optchat-worker needs an RPC workspace, not a profile.');
+        worker ??= await serveWorker(workspace, ctx.cwd, ctx.modelRegistry, text => ctx.ui.notify(text, 'error'), { builtins: () => loadedBuiltins(pi) });
+        return;
+      }
       if (boundName && typeof flag === 'string' && flag !== boundName) throw new Error(`Session belongs to ${boundName}; cannot resume it as ${flag}.`);
       // RPC binds extensions twice after new_session and the like (see openProfile): the window already serves this session.
       if (rpcWindow?.session === ctx.sessionManager.getSessionId()) return;
@@ -605,7 +620,7 @@ export default function optchat(pi: ExtensionAPI) {
   registerConnectedRenderer(pi);
   registerReportRenderer(pi);
   const memory = () => rpcWindow?.memory() ?? required().memory;
-  const [zoom, date] = memoryTools(memory, id => rpcWindow ? rpcWindow.transcript(id) : required().children.transcript(id));
+  const [zoom, date] = memoryTools(memory, (id, page, signal) => rpcWindow ? rpcWindow.page(id, page, signal) : required().children.page(id, page, signal));
   pi.registerTool(zoom); pi.registerTool(date);
   pi.registerTool({ ...searchTool(memory), defaultActive: false });
   // The tool and its prompt line change together, once per toggle, so the cached prefix is otherwise stable.
@@ -615,10 +630,10 @@ export default function optchat(pi: ExtensionAPI) {
   };
   pi.registerTool({ name: 'spawn', label: 'Spawn background agents',
     description: 'Start background subagents, returning IDs immediately. Use only when the user asks. Give each task the cwd of the project it works on, so the subagent starts there with that project\'s AGENTS.md. Leave a task\'s model unset for the profile\'s default; name one only when the user asks, with an id from models(). Each receives the current memory view and read-only zoom/date. Whether children may delegate further, and how many agents may run at once, is set per profile. Completion reports arrive automatically; never poll or sleep waiting for them.',
-    parameters: SPAWN,
+    parameters: HOME_SPAWN,
     async execute(_id, args, signal, _update, ctx) {
-      if (rpcWindow) return result(await rpcWindow.delegate('spawn', JSON.stringify(args.adopt ? args : args.tasks)));
-      const text = await required().children.start(args.tasks, ctx.cwd, signal, undefined, args.adopt); status(ctx);
+      if (rpcWindow) return result(await rpcWindow.spawn(args));
+      const text = await required().children.start(args.tasks, ctx.cwd, signal, undefined, args.adopt, args.machine); status(ctx);
       return result(text);
     },
   });
@@ -711,7 +726,7 @@ export default function optchat(pi: ExtensionAPI) {
   /** /optchat import, from the terminal or an app: the guards, staging with the old memory closed, the run, then a new session. */
   const openImport = async (ctx: ExtensionCommandContext, start: ImportStart) => {
     const a = required();
-    if (!ctx.isIdle() || a.children.active || a.reports.length) throw new Error('Finish active work and pending reports before importing.');
+    if (!ctx.isIdle() || a.children.active || a.children.remoteActive || a.reports.length) throw new Error('Finish active work and pending reports before importing.');
     importing = true; importController = new AbortController(); let closed = false;
     status(ctx);
     const signal = importController.signal;

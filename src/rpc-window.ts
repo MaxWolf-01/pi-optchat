@@ -1,6 +1,9 @@
 import { randomUUID } from 'node:crypto';
 import { existsSync } from 'node:fs';
 import type { AgentMessage } from '@earendil-works/pi-agent-core';
+import type { Static } from 'typebox';
+import type { HOME_SPAWN } from './agents.ts';
+import type { PageRequest } from './core/tools.ts';
 import type { BeforeAgentStartEvent, ExtensionAPI, ExtensionCommandContext, ExtensionContext } from '@earendil-works/pi-coding-agent';
 import { readMemory, type Memory } from './memory.ts';
 import { fingerprint } from './store.ts';
@@ -147,14 +150,41 @@ export async function openRemoteWindow(pi: ExtensionAPI, ctx: ExtensionContext, 
   syncTools(loadConfig(dir).memorySearch);
   publish();
 
+  /** A spawn waits for memory to settle, which can take minutes; timing out would drop this window's connection. */
+  const delegate = async (action: 'spawn' | 'spawn-machine' | 'tell' | 'models', text?: string) => {
+    await register({ quiet: true });
+    if (!connection || !registered) throw new Error('No main window is reachable, so this window can\'t reach subagents now. Try again once the profile is open in Pi or the OptChat app.');
+    if (!owns.includes(action)) throw new Error(`The main window runs an older pi-optchat, which does not support ${action} for a connected window. Restart it after updating pi-optchat, then try again.`);
+    return await connection.request(action, text, ctx.cwd, { timeout: 30 * 60_000 }) ?? '';
+  };
+
   return {
     id, profile, session: ctx.sessionManager.getSessionId(),
     get completed() { return completed; },
     memory: (): Memory => memory,
-    /** A subagent or window's chat, for zoom: the owner's run record names its transcript. */
-    transcript(run: string): AgentMessage[] | undefined {
+    /** Read local chats even without an owner. A machine's transcript needs the owner's link. */
+    async page(run: string, page: PageRequest, signal?: AbortSignal) {
+      signal?.throwIfAborted();
       if (!/^[\w-]+$/.test(run)) return undefined;
-      try { return runMessages(readRun(dir, run)); } catch { return undefined; }
+      try {
+        const info = readRun(dir, run);
+        if (!info.machine) return runMessages(info);
+      } catch { return undefined; }
+      await register({ quiet: true });
+      if (!connection || !registered) throw new Error('No main window is reachable for remote zoom');
+      if (!owns.includes('zoom')) throw new Error('Update and restart the main window to zoom remote agents');
+      // A short-lived socket lets cancellation abort the owner's lookup without ending this conversation.
+      const lookup = await connectWindow(dir, () => {}, () => {});
+      signal?.addEventListener('abort', lookup.close, { once: true });
+      try {
+        signal?.throwIfAborted();
+        const text = await lookup.request('zoom', JSON.stringify({ id: run, page }));
+        return text === undefined ? undefined : { page: text };
+      } finally {
+        signal?.removeEventListener('abort', lookup.close);
+        lookup.close();
+        signal?.throwIfAborted();
+      }
     },
     async beforeRun(event: BeforeAgentStartEvent) {
       const config = loadConfig(dir);
@@ -196,14 +226,12 @@ export async function openRemoteWindow(pi: ExtensionAPI, ctx: ExtensionContext, 
       // Frames run in order on the owner, so this can wait behind a spawn settling memory (see delegate).
       await connection.request('tell-main', text, undefined, { from, timeout: 30 * 60_000 });
     },
-    /** The agent's spawn, tell and models, which the owner runs: its subagents run there, with this window as their parent. */
-    async delegate(action: 'spawn' | 'tell' | 'models', text?: string) {
-      await register({ quiet: true });
-      if (!connection || !registered) throw new Error('No main window is reachable, so this window can\'t reach subagents now. Try again once the profile is open in Pi or the OptChat app.');
-      if (!owns.includes(action)) throw new Error('The main window runs an older pi-optchat, which starts no subagents for a connected window. Restart it after updating pi-optchat, then try again.');
-      // A spawn waits for memory to settle, which can take minutes; timing out would drop this window's connection.
-      return await connection.request(action, text, ctx.cwd, { timeout: 30 * 60_000 }) ?? '';
+    /** Older owners accept bare tasks and may ignore extra fields on an object. Never send a machine spawn as either. */
+    spawn(args: Static<typeof HOME_SPAWN>) {
+      if (args.machine !== undefined) return delegate('spawn-machine', JSON.stringify(args));
+      return delegate('spawn', JSON.stringify(args.adopt ? args : args.tasks));
     },
+    delegate,
     /** /complete: the window writes its handoff as one more turn of its own (its context still cached), then hands it to the owner. */
     async complete(command: ExtensionCommandContext) {
       if (completed) { command.ui.notify('This conversation is already completed.', 'info'); return; }

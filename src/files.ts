@@ -21,3 +21,4 @@ export { attachAgent, resumeCutOff, updateConfig, type AttachedAgent, type LiveS
  * with the description `profileOwner` reads back), the socket path, which is a named pipe on Windows, and the socket's framing. */
 export { describeOwner, lockProfile, profileSocket, removeStaleSocket } from './profiles.ts';
 export { wire } from './window-client.ts';
+export type { Announcement, CatalogEvent } from './remote/catalog.ts';

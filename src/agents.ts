@@ -1,3 +1,4 @@
+import { isDeepStrictEqual } from 'node:util';
 import { randomUUID } from 'node:crypto';
 import { copyFileSync, existsSync, readFileSync, statSync } from 'node:fs';
 import { join, dirname, resolve } from 'node:path';
@@ -26,7 +27,9 @@ import { ReportBatch, type ChildReport, type HoldReports } from './report-batch.
 import { UsageLedger } from './usage.ts';
 import { fullChat, refreshFraction, runLabel, textContent } from './transcript.ts';
 import { Type, type Static } from 'typebox';
-import { result } from './core/tools.ts';
+import { result, type PageRequest } from './core/tools.ts';
+import type { RemoteHome } from './remote/home.ts';
+import type { Event as RemoteEvent, Root } from './remote/protocol.ts';
 import { HANDOFF_TIMEOUT, handoffText, withUndelivered, type HandoffEvidence } from './handoff.ts';
 import { DEFAULT_SETTINGS, type Settings } from './settings.ts';
 import { THINKING } from './profiles.ts';
@@ -68,6 +71,8 @@ interface Options { parentSession?: string; usage?: UsageLedger; createSession?:
   builtins?: () => Iterable<string>;
   /** Journals the reports a main-agent spawn has so far while its other children still run (none: the batch was delivered), so a crash cannot lose them. */
   hold?: HoldReports;
+  /** Worker roots report even during shutdown. Their parent isn't a local run. */
+  rootReport?: (id: string, text: string, count?: number, batch?: string) => void;
   /** Read on every spawn, so a changed profile setting applies to the next one. Missing settings take their defaults. */
   settings?: () => Partial<Settings>;
   /** The compactor's handoff, when the window can't write its own. */
@@ -97,6 +102,8 @@ export const TASKS = Type.Array(Type.Object({ task: Type.String(), title: Type.O
   thinking: Type.Optional(Type.Unsafe<typeof THINKING[number]>({ type: 'string', enum: [...THINKING], description: 'Leave unset for the profile\'s subagent level. Set only when the user asks for one.' })) }), { minItems: 1 });
 export const SPAWN = Type.Object({ tasks: TASKS, adopt: Type.Optional(Type.Array(Type.String(), { minItems: 1,
   description: 'Give one new task ownership of these subagent IDs from your subtree. Their reports go to it instead of you. Needs room for another level. Already finished results are included.' })) });
+export const HOME_SPAWN = Type.Object({ ...SPAWN.properties, machine: Type.Optional(Type.String({ minLength: 1,
+  description: 'Set only when the user asks to run on a specific machine. Runs the whole batch there. Its cwd paths are on that machine (default: worker directory).' })) });
 export type Task = Static<typeof TASKS>[number];
 export type { ReportOptions };
 /** The tool beside spawn that lists what a task's `model` may be. */
@@ -159,6 +166,7 @@ export class Children {
   /** Remote windows currently writing their /complete handoff, so tell refuses them even if they reconnect. */
   private readonly completingWindows = new Set<string>();
   readonly history: RunHistory;
+  remote?: RemoteHome;
   private readonly listeners = new Set<() => void>();
   private closing = false;
   private launching = 0;
@@ -197,7 +205,9 @@ export class Children {
     return names.map(name => name === fallback ? `${name}  (subagent default, thinking ${profile.thinking})` : name).join('\n');
   }
   private find(name: string) { const slash = name.indexOf('/'); return slash > 0 ? this.registry.find(name.slice(0, slash), name.slice(slash + 1)) : undefined; }
-  get ids() { return [...this.running.keys()]; }
+  private get projected() { return [...this.history.records.values()].filter(run => run.machine && isActiveRun(run)); }
+  get ids() { return [...this.running.keys(), ...this.projected.map(run => run.id)]; }
+  get remoteActive() { return !!this.remote?.busy || this.projected.length > 0; }
   get active() { return this.completions.size > 0 || this.launching > 0 || this.settling > 0; }
   live(id: string) { return this.running.get(id); }
   collectUsage() {
@@ -227,8 +237,31 @@ export class Children {
     const tail = live.streaming ?? live.session.messages.at(-1);
     return tail && !retained.includes(tail) ? [...retained, tail] : retained;
   }
+  page(id: string, page: PageRequest, signal?: AbortSignal, reader?: string) {
+    const run = this.history.records.get(id);
+    if (!run?.machine) return this.transcript(id, reader);
+    if (!this.history.canRead(reader, id)) return;
+    if (!this.remote) throw new Error(`${run.machine} is offline.`);
+    return this.remote.call(run.machine, { action: 'zoom', id, page }, signal).then(page => ({ page }));
+  }
+  project(machine: string, { sessionFile, homeWindow, cutOff, ...run }: RunInfo) {
+    const existing = this.history.records.get(run.id);
+    if (existing && existing.machine !== machine) throw new Error(`Run ID conflict: ${run.id}`);
+    const projection = { ...run, machine, parentId: run.parentId ?? homeWindow };
+    if (!isDeepStrictEqual(projection, existing)) this.save(projection);
+  }
+  forget(machine: string, id: string) { this.history.forget(machine, id); this.changed(); }
+  async remoteReport({ id, parent, text, count, quiet, user }: RemoteEvent) {
+    if (user) return this.memory.log('user', text, `remote:${id}`);
+    if (parent && this.live(parent)?.info.connected && await this.toParent(parent, text)) return;
+    if (parent) return this.toWindow(parent, text, count, id);
+    await this.report(text, { id, count, quiet });
+  }
+  private context(view: string) {
+    return { view, settings: this.settings, choice: this.choice(), instructions: this.instructions(), session: this.options.parentSession ?? '' };
+  }
   /** Runs at work now: running, waiting for children, or stopping; not paused. */
-  get working() { return [...this.running.values()].filter(live => isRunning(live.info)).map(live => live.info); }
+  get working() { return [...this.running.values()].map(live => live.info).concat(this.projected).filter(isRunning); }
   subscribe(listener: () => void) { this.listeners.add(listener); return () => { this.listeners.delete(listener); }; }
   private changed() { for (const listener of this.listeners) listener(); }
   private save(info: RunInfo) { this.history.save(info); this.changed(); }
@@ -261,7 +294,21 @@ export class Children {
     return (await this.launch(tasks, cwd, signal, parentId, connected)).ids;
   }
   /** The spawn tools' answer, saying how this spawn's reports will come back. */
-  async start(tasks: Task[], cwd: string, signal?: AbortSignal, parentId?: string, adopt?: string[]) {
+  async start(tasks: Task[], cwd: string, signal?: AbortSignal, parentId?: string, adopt?: string[], target?: string | Root) {
+    if (typeof target === 'string') {
+      const machine = target;
+      const remote = this.remote;
+      if (!remote) throw new Error(`Unknown machine: ${machine}. No machine link is configured.`);
+      if (parentId && !this.parentRun(parentId)?.connected) throw new Error('Only Main and connected windows can target a machine.');
+      const ids = tasks.map(() => randomUUID().slice(0, 8));
+      if (new Set(ids).size !== ids.length || ids.some(id => this.history.records.has(id))) throw new Error('Run ID collision. Retry spawn.');
+      this.settling++;
+      try {
+        const context = this.context(await this.memory.launch(signal));
+        return remote.call(machine, { action: 'spawn', ids, tasks, parent: parentId, adopt, context }, signal);
+      } finally { this.settling--; }
+    }
+    const root = target;
     if (adopt) {
       if (tasks.length !== 1) throw new Error('With adopt, supply exactly one task to manage the adopted subagents.');
       const adoption = new Adoption(this.history, adopt, parentId, id => {
@@ -269,14 +316,14 @@ export class Children {
         return this.live(id);
       });
       try {
-        const { ids } = await this.launch(tasks, cwd, signal, parentId, false, adoption);
+        const { ids } = await this.launch(tasks, cwd, signal, parentId, false, adoption, root);
         return `Started: ${ids[0]}. It takes over active work from ${adopt.join(', ')} and receives any finished results. Its report will arrive automatically.`;
       } finally { adoption.release(); }
     }
-    const { ids, grouped } = await this.launch(tasks, cwd, signal, parentId);
+    const { ids, grouped } = await this.launch(tasks, cwd, signal, parentId, false, undefined, root);
     return `Started: ${ids.join(', ')}. ${grouped && ids.length > 1 ? 'Their reports will arrive together, as one message, once all of them have finished.' : 'Reports will arrive automatically.'}`;
   }
-  private async launch(tasks: Task[], cwd: string, signal: AbortSignal | undefined, parentId: string | undefined, connected = false, adoption?: Adoption) {
+  private async launch(tasks: Task[], cwd: string, signal: AbortSignal | undefined, parentId: string | undefined, connected = false, adoption?: Adoption, root?: Root) {
     for (const directory of tasks.map(t => taskDirectory(cwd, t.cwd))) if (!existsSync(directory) || !statSync(directory).isDirectory()) throw new Error(`No such directory: ${directory}`);
     const profile = this.choice();
     const runs = tasks.map(task => {
@@ -288,7 +335,7 @@ export class Children {
     if (this.closing) throw new Error('Profile is closing.');
     this.settling++;
     let view: string;
-    try { view = await this.memory.launch(signal); } finally { this.settling--; }
+    try { view = root?.context.view ?? await this.memory.launch(signal); } finally { this.settling--; }
     const parent = parentId ? this.parentRun(parentId) : undefined;
     if (parentId && (!parent || parent.state !== 'running')) throw new Error('The parent is no longer running.');
     const depth = parent ? level(parent) + 1 : 1;
@@ -298,7 +345,7 @@ export class Children {
     if (depth > subagentLevels) throw new Error(`Delegation depth limit reached: this profile allows ${subagentLevels} level${subagentLevels === 1 ? '' : 's'} of subagents.`);
     if (this.closing) throw new Error('Profile is closing.');
     if (this.full(tasks.length)) throw new Error(`Profile limit: at most ${maxAgents} active agents, including parents and descendants. Reduce the batch or continue without delegating.`);
-    const { launched, adopted } = await this.track(this.launchBatch({ tasks: runs, cwd, depth, parentId, connected, signal, cancelled,
+    const { launched, adopted } = await this.track(this.launchBatch({ tasks: runs, cwd, depth, parentId, connected, signal, cancelled, root,
       ready: parent => adoption?.commit(parent, subagentLevels, groupReports, (child, owner, nextBatch) => this.detach(child, owner, nextBatch)) }));
     // Grouped, the last child of this spawn to finish delivers every report; otherwise each reports on its own.
     const ids = launched.map(c => c.info.id);
@@ -326,7 +373,7 @@ export class Children {
     launch.then(done, done);
     return launch;
   }
-  private async launchBatch({ tasks, cwd, depth, parentId, connected, signal, cancelled, ready }: { tasks: (Omit<Task, 'model' | 'thinking'> & { model: Model<Api>; thinking: ModelChoice['thinking'] })[]; cwd: string; depth: number;
+  private async launchBatch({ tasks, cwd, depth, parentId, connected, signal, cancelled, ready, root }: { root?: Root; tasks: (Omit<Task, 'model' | 'thinking'> & { model: Model<Api>; thinking: ModelChoice['thinking'] })[]; cwd: string; depth: number;
     parentId?: string; connected: boolean; signal?: AbortSignal; cancelled: () => boolean; ready: (parent: RunInfo) => string | undefined }) {
     const launched: LiveRun[] = [];
     let reserved = tasks.length;
@@ -335,13 +382,13 @@ export class Children {
       for (const task of tasks) {
         signal?.throwIfAborted();
         if (cancelled()) throw new Error('Parent or profile is stopping.');
-        const id = randomUUID().slice(0, 8), directory = taskDirectory(cwd, task.cwd);
+        const id = root?.ids[launched.length] ?? randomUUID().slice(0, 8), directory = taskDirectory(cwd, task.cwd);
         const session = await this.open({ id, directory, depth, connected, model: task.model, thinking: task.thinking,
           sessionManager: SessionManager.create(directory, join(this.profileDirectory, 'runs')) });
         // One short line without brackets, so the `[id · title]` head of its reports stays parseable and small.
         const title = oneLine(task.title ?? '').replace(/[[\]]/g, '').trim().slice(0, 128).trimEnd();
         const info: RunInfo = { id, task: task.task, ...(title ? { title } : {}), cwd: directory, model: `${task.model.provider}/${task.model.id}`, thinking: session.thinkingLevel,
-          parentSession: this.options.parentSession ?? '', parentId, depth, sessionFile: session.sessionFile, started: Date.now(), state: 'running', guidance: [], ...(connected ? { connected: true } : {}) };
+          parentSession: root?.context.session ?? this.options.parentSession ?? '', homeWindow: root?.parent, parentId, depth, sessionFile: session.sessionFile, started: Date.now(), state: 'running', guidance: [], ...(connected ? { connected: true } : {}) };
         const live: LiveRun = { session, info, updated: Date.now(), tools: new Map(), pendingReports: [], pendingGuidance: [], steering: Promise.resolve() };
         launched.push(live); this.save(info); this.running.set(id, live);
         this.launching--; reserved--;
@@ -412,10 +459,10 @@ export class Children {
     const { session } = await (this.options.createSession ?? createAgentSession)({ cwd: directory, resourceLoader: loader, settingsManager,
       model: o.model, thinkingLevel: o.thinking, sessionManager: o.sessionManager,
       customTools: [
-        ...memoryTools(signal => this.memory.read(signal), run => this.transcript(run, id)),
+        ...memoryTools(signal => this.memory.read(signal), (run, page, signal) => this.page(run, page, signal, id)),
         ...(memorySearch ? [searchTool(signal => this.memory.read(signal))] : []),
         ...(connected ? [] : [this.peersTool(id)]),
-        ...(delegates ? [...this.delegationTools(id, directory, subagentLevels, maxAgents), modelsTool(provider => this.models(provider))] : []),
+        ...(delegates ? [...this.delegationTools(id, directory, subagentLevels, maxAgents, connected), modelsTool(provider => this.models(provider))] : []),
         this.parentTool(id, connected),
       ],
       excludeTools: delegates ? [] : ['spawn', 'tell', 'models'],
@@ -436,10 +483,10 @@ export class Children {
       },
     };
   }
-  private delegationTools(parentId: string, cwd: string, levels: number, maxAgents: number) {
+  private delegationTools(parentId: string, cwd: string, levels: number, maxAgents: number, connected: boolean) {
     return [{ name: 'spawn', label: 'Delegate task', description: `Delegate parts of your task. Results arrive automatically after this run; never poll or sleep waiting. models() lists the ids a task's model may name. Maximum depth ${levels} and ${maxAgents} active agents per profile.`,
-      parameters: SPAWN,
-      execute: async (_id: string, args: Static<typeof SPAWN>, signal?: AbortSignal) => result(await this.start(args.tasks, cwd, signal, parentId, args.adopt)),
+      parameters: connected ? HOME_SPAWN : SPAWN,
+      execute: async (_id: string, args: Static<typeof HOME_SPAWN>, signal?: AbortSignal) => result(await this.start(args.tasks, cwd, signal, parentId, args.adopt, args.machine)),
     }, { name: 'tell', label: 'Guide child', description: 'Send guidance to one of your direct children. A finished child is resumed with its earlier conversation, and its new report arrives automatically.',
       parameters: Type.Object({ id: Type.String(), message: Type.String() }),
       execute: async (_id: string, args: { id: string; message: string }) => result(await this.guide(parentId, args.id, args.message)),
@@ -455,7 +502,7 @@ export class Children {
         const run = this.history.records.get(id);
         const parentId = run?.parentId;
         const text = `${reportHead(run ?? { id })} ${connected ? 'Connected agent message' : 'Message from subagent (still running)'}: ${message}`;
-        if (!await this.toParent(parentId, text)) throw new Error('Your parent is no longer running.');
+        if (!await this.toParent(parentId, text, id)) throw new Error('Your parent is no longer running.');
         return result(parentId ? `Message sent to parent ${parentId}.` : 'Message sent to the main agent.');
       },
     };
@@ -491,13 +538,14 @@ export class Children {
       : `Pi restarted while subagents ${ids} of connected window ${id} were working, so they stopped. The window ended before it could resume them; spawn new ones if their work is still needed.`);
   }
   /** A report or message for a window in its own Pi: to it while it is open, else to the main chat, saying whose it was. */
-  private async toWindow(id: string, text: string, count?: number) {
+  private async toWindow(id: string, text: string, count?: number, eventId?: string) {
     const window = this.history.records.get(id);
     if (window && placement(window) === 'window' && this.windows.get(id)?.send(text)) return;
-    await this.report(`${text}\n\n(For connected window ${id}, which has ended, so it reaches you instead.)`, { count });
+    await this.report(`${text}\n\n(For connected window ${id}, which has ended, so it reaches you instead.)`, { count, ...(eventId && { id: eventId }) });
   }
   /** A mid-run message to a child's parent: false if that parent is no longer running. */
-  private async toParent(parentId: string | undefined, text: string) {
+  private async toParent(parentId: string | undefined, text: string, id?: string) {
+    if (!parentId && id && this.options.rootReport) { this.options.rootReport(id, text); return true; }
     if (!parentId) { await this.report(text); return true; }
     if (this.history.records.get(parentId)?.window) { await this.toWindow(parentId, text); return true; }
     const parent = this.running.get(parentId);
@@ -602,7 +650,7 @@ export class Children {
               this.save(info);
               // In a grouped spawn the note takes the run's place, so its siblings' reports are not held until the user comes back; its later report arrives on its own.
               const note = `${reportHead(info)} Interrupted by the user; it waits for their next message, so no report until then.`;
-              if (!info.connected) await (live.batch ? this.deliver(live, note) : this.toParent(info.parentId, note))
+              if (!info.connected) await (live.batch ? this.deliver(live, note) : this.toParent(info.parentId, note, info.id))
                 .catch(error => this.warn(`Could not tell the parent about the interrupt: ${String(error)}`));
             }
             continue;
@@ -726,7 +774,8 @@ export class Children {
   private async dispatch(parentId: string | undefined, reports: ChildReport[], batch?: ReportBatch) {
     if (parentId && !this.history.records.get(parentId)?.window) return this.queueReports(parentId, reports);
     const text = reports.map(r => r.text).join('\n\n'), count = batch ? reports.length : undefined;
-    if (this.closing) this.memory.log('work', text);
+    if (!parentId && this.options.rootReport) this.options.rootReport(reports[0].id, text, count, batch?.key);
+    else if (this.closing) this.memory.log('work', text);
     else try { await (parentId ? this.toWindow(parentId, text, count) : this.report(text, { count })); }
     catch (error) {
       this.memory.log('work', text);
@@ -738,6 +787,11 @@ export class Children {
   async tell(id: string, message: string, source: 'manager' | 'user' = 'manager', caller?: string) {
     if (this.deleting.has(id)) throw new Error(`${id} is being deleted by the user.`);
     const live = this.running.get(id), run = this.history.records.get(id);
+    if (run?.machine && this.remote) {
+      if (caller && caller !== run.parentId) throw new Error('You can only guide your own children.');
+      if (!isActiveRun(run) && caller !== run.parentId) throw new Error(`Only its parent can resume ${id}.`);
+      return this.remote.call(run.machine, { action: 'tell', id, message, source, context: this.context(await this.memory.view()) });
+    }
     if (run) requireLocal(run);
     if (!live && run && placement(run) === 'window') {
       const trimmed = message.trim();
@@ -1076,7 +1130,7 @@ export class Children {
   }
   private async askForHandoff(session: AgentSession, run: RunInfo, signal: AbortSignal) {
     // Its children that this ending stopped never reported to it, so it is told they were stopped.
-    const stopped = this.history.descendants(run.id).filter(child => child.parentId === run.id && child.state !== 'completed' && child.state !== 'failed').map(child => child.id);
+    const stopped = this.history.descendants(run.id).filter(child => !child.machine && child.parentId === run.id && child.state !== 'completed' && child.state !== 'failed').map(child => child.id);
     const limit = AbortSignal.any([AbortSignal.timeout(this.options.windowHandoffTimeout ?? HANDOFF_TIMEOUT), signal]);
     limit.throwIfAborted();
     // It may check facts with tools first, as in any turn. The handoff is its final reply: text next to an earlier tool call never counts.
@@ -1097,6 +1151,8 @@ export class Children {
   }
   /** Ends a run and its descendants; `cause` is said in its report (the user's Ctrl+X by default). */
   async stop(id: string, cause: StopCause = 'user') {
+    const machine = this.history.records.get(id)?.machine;
+    if (machine && this.remote) { await this.remote.call(machine, { action: 'stop', id }); return; }
     const live = this.running.get(id);
     if (!live) throw new Error(`No running subagent ${id}.`);
     const descendants: LiveRun[] = [];
@@ -1115,6 +1171,7 @@ export class Children {
   async remove(id: string) {
     const record = this.history.records.get(id);
     if (!record) throw new Error(`No subagent ${id}.`);
+    if (record.machine && this.remote) { await this.remote.call(record.machine, { action: 'delete', id }); return; }
     requireLocal(record);
     if (placement(record) === 'window') throw new Error(`${id} is a connected window in a Pi process of its own: it ends when that window runs /complete or closes, and can be deleted then.`);
     if (this.deleting.has(id)) throw new Error(`${id} is already being deleted.`);
@@ -1123,6 +1180,7 @@ export class Children {
     const runs = () => [id, ...this.history.descendants(id).map(run => run.id)], marked = new Set<string>();
     // An overlapping delete of a descendant keeps its own marks, so neither delete clears the other's.
     const mark = () => { for (const run of runs()) if (!this.deleting.has(run)) { marked.add(run); this.deleting.add(run); } };
+    if (this.history.descendants(id).some(child => child.machine)) throw new Error('Delete this window’s remote agents first.');
     mark(); this.changed();
     try {
       // Launches and resumes register their runs before they settle, and a stopped parent can still have children launching.

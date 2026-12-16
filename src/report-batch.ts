@@ -3,7 +3,7 @@ export type HoldReports = (batch: string, texts: string[]) => void;
 
 /** Each child has one slot in spawn order. A pause fills it with a note; the child reports independently afterwards. */
 export class ReportBatch {
-  private readonly key: string;
+  readonly key: string;
   private readonly slots = new Map<string, ChildReport | undefined>();
   private heldBy?: HoldReports;
 

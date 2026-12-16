@@ -51,7 +51,7 @@ export class Adoption {
       return [info, ...this.history.descendants(info.id)].map(run => {
         const depth = run.depth + delta;
         if (depth > limit) throw new Error(`Adopting ${info.id} needs at least ${depth} subagent levels. This profile allows ${limit}.`);
-        return { run, root: run === info, depth, before: { depth: run.depth, parentId: run.parentId } };
+        return { run, root: run === info, depth, before: { depth: run.depth, parentId: run.parentId, homeWindow: run.homeWindow } };
       });
     });
   }
@@ -66,7 +66,7 @@ export class Adoption {
     let saved = 0;
     try {
       for (const { run, root, depth } of changes) {
-        if (root) run.parentId = parent.id;
+        if (root) { run.parentId = parent.id; delete run.homeWindow; }
         run.depth = depth;
         this.history.save(run);
         saved++;

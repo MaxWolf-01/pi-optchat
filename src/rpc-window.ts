@@ -8,8 +8,7 @@ import type { PageRequest } from './core/tools.ts';
 import type { BeforeAgentStartEvent, ExtensionAPI, ExtensionCommandContext, ExtensionContext } from '@earendil-works/pi-coding-agent';
 import { MemoryReplica } from './memory-replica.ts';
 import { checkWorkspace, readContext } from './remote/workspace.ts';
-import { readMemory } from './memory.ts';
-import { fingerprint } from './store.ts';
+import { MemoryReader } from './memory.ts';
 import { defaults, loadConfig, memoryDirectory, profilePath, readInstructions } from './profiles.ts';
 import { allowSearch, IMPORT_GUIDANCE, SEARCH_DOC, VIEW_DOC } from './core/prompts.ts';
 import { WINDOW, WINDOW_STEERABLE, windowHandoff } from './prompts.ts';
@@ -43,16 +42,14 @@ async function windowMemory(dir: string, worker: boolean) {
       view: () => replica.view(),
     };
   }
-  let read = fingerprint(memoryDirectory(dir)), memory = await readMemory(memoryDirectory(dir));
+  const reader = new MemoryReader();
+  let memory = await reader.read(memoryDirectory(dir));
   return {
     read: () => memory,
     settings: () => ({ ...loadConfig(dir), instructions: `${readInstructions(dir)}\n\n${IMPORT_GUIDANCE}` }),
     async view() {
       // The owner may be mid-write. Keep the last good snapshot if a refresh fails.
-      try {
-        const directory = memoryDirectory(dir), now = fingerprint(directory);
-        if (now !== read) { memory = await readMemory(directory); read = now; }
-      } catch {}
+      try { memory = await reader.read(memoryDirectory(dir)); } catch {}
       return memory.render();
     },
   };

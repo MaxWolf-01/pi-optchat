@@ -29,6 +29,28 @@ export async function readMemory(directory: string) {
   return memory;
 }
 
+/** Incrementally refreshes a read-only Memory from disk: tails appended log bytes on same-directory growth
+ * and falls back to a full reload when the generation changes or any tracked file shrinks or is replaced. */
+export class MemoryReader {
+  private state?: { directory: string; store: FileReader; memory: Memory };
+  async read(directory: string): Promise<Memory> {
+    if (this.state?.directory === directory) {
+      const delta = this.state.store.tail();
+      if (delta === 'unchanged') return this.state.memory;
+      if (delta !== 'reload') {
+        this.state.memory.applyDelta(delta);
+        delta.commit();
+        return this.state.memory;
+      }
+    }
+    const store = new FileReader(directory, () => {});
+    const memory = new Memory({ directory, store, saved: store.load() }, () => Promise.reject(new Error('This memory is read-only.')), () => {});
+    await memory.close();
+    this.state = { directory, store, memory };
+    return memory;
+  }
+}
+
 function fileMemory(directory: string, warn: (s: string) => void) {
   const store = new FileStore(directory, warn);
   return { directory, store, saved: store.load() };

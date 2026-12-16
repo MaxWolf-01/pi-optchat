@@ -1,7 +1,8 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
+import { execFileSync } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
-import { appendFileSync, existsSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
+import { appendFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, renameSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { ModelRegistry, ModelRuntime } from '@earendil-works/pi-coding-agent';
@@ -10,10 +11,11 @@ import { Children } from '../src/agents.ts';
 import { runPage, searchTool } from '../src/core/tools.ts';
 import { applyMemoryDelta, commitMemoryPlan, markMemorySync, memoryDelta, memoryDirectory, memoryGeneration, memoryManifest,
   memoryPlan, placement, readMemory, readMemoryChunk, readRun, readRuns, stageMemoryChunk, type RunInfo } from '../src/files.ts';
-import { Memory } from '../src/memory.ts';
+import { Memory, MemoryReader } from '../src/memory.ts';
 import { MemoryReplica } from '../src/memory-replica.ts';
+import { appendDelta } from '../src/replica-sync.ts';
 import { RunHistory } from '../src/runs.ts';
-import { atomicWrite } from '../src/store.ts';
+import { atomicWrite, logTailCount } from '../src/store.ts';
 import { memoryTools } from '../src/tools.ts';
 
 const temp = () => mkdtempSync(join(tmpdir(), 'remote-core-'));
@@ -314,4 +316,198 @@ test(`reliability: resume a growing replica across torn UTF-8 records and lost c
     assert.ok(reader.text(1) === text);
     assert.deepEqual(plan().files, []);
   }
+});
+
+test('delta-staged log appends ignore stale deltas after a simulated post-commit crash', async () => {
+  const home = temp(), replica = temp(), name = 'main/2026-12-16.jsonl';
+  const row = (i: number, body: string) => JSON.stringify({ i, date: '2026-12-16T00:00:00.000Z', kind: 'user', text: body }) + '\n';
+  atomicWrite(join(home, name), row(0, 'initial'));
+  sync(home, replica);
+  const firstSize = readFileSync(join(replica, name)).length;
+
+  // Append a second message and sync normally via delta staging.
+  appendFileSync(join(home, name), row(1, 'second '.repeat(10)));
+  sync(home, replica);
+  const secondSize = readFileSync(join(replica, name)).length;
+  assert.ok(secondSize > firstSize);
+
+  // Simulate a crash that left an old .<firstSize>.delta file on disk after the file already grew to secondSize.
+  writeFileSync(join(replica, `${name}.${firstSize}.delta`), 'stale-bytes');
+  assert.equal(memoryManifest(replica).staged?.[name], undefined);
+
+  // A third message larger than the stale delta must sync from secondSize without skipping bytes.
+  appendFileSync(join(home, name), row(2, 'third '.repeat(40)));
+  sync(home, replica);
+  assert.equal(readFileSync(join(replica, name), 'utf8'), readFileSync(join(home, name), 'utf8'));
+  assert.equal((await readMemory(replica)).root.length, 3);
+});
+
+test('MemoryReader incrementally tails appended messages, summaries, and views, and falls back on shrink or rewrite', async () => {
+  const home = temp(), replica = temp();
+  await writeMemory(home, 'alpha', 'beta');
+  sync(home, replica);
+
+  const reader = new MemoryReader();
+  const first = await reader.read(replica);
+  assert.equal(first.root.length, 2);
+  assert.equal(first.text(0), 'alpha');
+  assert.equal(first.text(1), 'beta');
+
+  // Append messages and summaries (plus updated view.json) — incremental tail must match a fresh readMemory().
+  await writeMemory(home, 'gamma', 'delta');
+  sync(home, replica);
+  const tailed = await reader.read(replica);
+  const fresh = await readMemory(replica);
+  assert.equal(tailed, first, 'same-generation append updates the cached Memory in place');
+  assert.equal(tailed.root.length, 4);
+  assert.equal(tailed.render(), fresh.render());
+  assert.deepEqual(tailed.entries(), fresh.entries());
+
+  // A torn trailing line in main/ is skipped while partial, then picked up cleanly once completed.
+  const mainFile = join(replica, 'main', readdirSync(join(replica, 'main')).sort().at(-1)!);
+  const fullLine = JSON.stringify({ i: 4, kind: 'user', text: 'epsilon', date: '2026-12-16T00:00:00.000Z' }) + '\n';
+  appendFileSync(mainFile, fullLine.slice(0, 20));
+  assert.equal((await reader.read(replica)).root.length, 4);
+  appendFileSync(mainFile, fullLine.slice(20));
+  const completed = await reader.read(replica);
+  assert.equal(completed.root.length, 5);
+  assert.equal(completed.text(4), 'epsilon');
+
+  // Replacing a log with shorter content triggers a clean full reload.
+  writeFileSync(mainFile, readFileSync(mainFile, 'utf8').replace('alpha', 'a'));
+  const reloaded = await reader.read(replica);
+  assert.notEqual(reloaded, first);
+  assert.equal(reloaded.text(0), 'a');
+  assert.equal(reloaded.root.length, 5);
+});
+
+test('MemoryReplica.view skips loading the replica on cold start until newer messages sync', async () => {
+  const home = temp(), replica = temp();
+  await writeMemory(home, 'zero', 'one');
+  sync(home, replica);
+  const upToDateView = (await readMemory(home)).render();
+
+  const cold = new MemoryReplica(replica, { view: upToDateView, generation: '.' }, () => {});
+  assert.equal(await cold.view(), upToDateView);
+
+  await writeMemory(home, 'two');
+  sync(home, replica);
+  const updated = await cold.view();
+  assert.match(updated, /2\+1\|user: two/);
+});
+
+test('appendDelta precondition failure leaves dst untouched, while mid-write failure rolls back to base', () => {
+  const dir = temp();
+  const dst = join(dir, 'log.jsonl'), delta = join(dir, 'log.jsonl.10.delta');
+  writeFileSync(dst, '0123456789EXTRA_DATA');
+  writeFileSync(delta, 'abcde');
+
+  // Precondition failure (dst.size !== base) must NOT enter rollback and must NOT truncate dst.
+  assert.throws(() => appendDelta(dst, delta, 10, 5), /Replica changed/);
+  assert.equal(readFileSync(dst, 'utf8'), '0123456789EXTRA_DATA');
+  assert.equal(existsSync(delta), true);
+
+  // Missing dst fails cleanly without leaking src.
+  assert.throws(() => appendDelta(join(dir, 'missing.jsonl'), delta, 0, 5));
+
+  // Mid-write failure after writing the first 256 KiB chunk rolls dst back to exact base via ftruncateSync.
+  const baseData = 'base-header\n';
+  writeFileSync(dst, baseData);
+  writeFileSync(delta, Buffer.alloc(260 * 1024, 0x61));
+  assert.throws(() => appendDelta(dst, delta, baseData.length, 300 * 1024), /Incomplete delta/);
+  assert.equal(readFileSync(dst, 'utf8'), baseData);
+});
+
+test('unverified staged crash remnants are discarded, while durably checkpointed stages resume across restart', () => {
+  const home = temp(), replica = temp();
+  mkdirSync(join(home, 'main'), { recursive: true });
+  const big = JSON.stringify({ i: 0, kind: 'user', text: 'x'.repeat(20_000), date: '2026-12-16T00:00:00.000Z' }) + '\n';
+  writeFileSync(join(home, 'main', '2026-12-16.jsonl'), big);
+  writeFileSync(join(home, 'view.json'), JSON.stringify({ parts: [[0, 0]] }));
+
+  // 1. Simulate crash remnants written by a dead process (neither in liveStaged nor in staged.json).
+  const part = join(replica, 'main', '2026-12-16.jsonl.part');
+  mkdirSync(join(replica, 'main'), { recursive: true });
+  writeFileSync(part, Buffer.alloc(1024, 0));
+  assert.throws(() => stageMemoryChunk(replica, '.', 'main/2026-12-16.jsonl', 1024, Buffer.from('next')), /Replica changed/);
+  assert.throws(() => commitMemoryPlan(replica, { generation: '.', files: [{ name: 'main/2026-12-16.jsonl', offset: 0, size: 1024 }] }), /Incomplete or changed/);
+  assert.deepEqual(memoryManifest(replica).staged, {});
+  assert.equal(existsSync(part), false, 'unverified .part crash remnant is discarded');
+
+  // Same for an unverified .delta remnant against an already-synced log.
+  sync(home, replica);
+  const logFile = join(replica, 'main', '2026-12-16.jsonl');
+  const baseSize = readFileSync(logFile).length;
+  const unverifiedDelta = `${logFile}.${baseSize}.delta`;
+  writeFileSync(unverifiedDelta, Buffer.alloc(50, 0));
+  assert.deepEqual(memoryManifest(replica).staged, {});
+  assert.equal(existsSync(unverifiedDelta), false, 'unverified .delta crash remnant is discarded');
+
+  // 2. Durably checkpointed stage (via markMemorySync offline) resumes cleanly in a fresh process,
+  //    but fails verification and is discarded if bytes are corrupted to the same length.
+  const replica2 = temp();
+  const half = Math.floor(big.length / 2);
+  stageMemoryChunk(replica2, '.', 'main/2026-12-16.jsonl', 0, Buffer.from(big.slice(0, half)));
+  markMemorySync(replica2, 'offline');
+  assert.equal(existsSync(join(replica2, 'staged.json')), true);
+
+  // Fresh process verifies staged.json (ino + size + sha256) and reports resumable offset.
+  const probe = (dir: string) => JSON.parse(execFileSync(process.execPath, [
+    '--import', 'tsx', '-e', `import { memoryManifest } from './src/replica-sync.ts'; console.log(JSON.stringify(memoryManifest(${JSON.stringify(dir)}).staged));`,
+  ], { encoding: 'utf8' }).trim());
+  assert.deepEqual(probe(replica2), { 'main/2026-12-16.jsonl': half });
+
+  // Corrupting bytes in the checkpointed .part (keeping exact same length!) causes the fresh process to reject and discard it.
+  const corruptPart = join(replica2, 'main', '2026-12-16.jsonl.part');
+  const bytes = Buffer.from(readFileSync(corruptPart));
+  bytes[0] ^= 0xff;
+  writeFileSync(corruptPart, bytes);
+  assert.deepEqual(probe(replica2), {});
+  assert.equal(existsSync(corruptPart), false);
+});
+
+test('MemoryReader reloads on same-size atomic rename or same-size in-place log rewrite', async () => {
+  const dir = temp();
+  await writeMemory(dir, 'aaaaa', 'bbbbb');
+  const reader = new MemoryReader();
+  const first = await reader.read(dir);
+  assert.equal(first.text(0), 'aaaaa');
+
+  const mainFile = join(dir, 'main', readdirSync(join(dir, 'main'))[0]);
+  const original = readFileSync(mainFile, 'utf8');
+
+  // Same-size atomic rename (new inode, exact same byte length).
+  const swapped = original.replace('aaaaa', 'zzzzz');
+  assert.equal(Buffer.byteLength(swapped), Buffer.byteLength(original));
+  const tmpFile = `${mainFile}.swap`;
+  writeFileSync(tmpFile, swapped);
+  renameSync(tmpFile, mainFile);
+  const afterRename = await reader.read(dir);
+  assert.notEqual(afterRename, first);
+  assert.equal(afterRename.text(0), 'zzzzz');
+
+  // Same-size in-place overwrite (same inode, exact same byte length, updated mtimeNs/ctimeNs).
+  const rewritten = swapped.replace('bbbbb', 'yyyyy');
+  assert.equal(Buffer.byteLength(rewritten), Buffer.byteLength(swapped));
+  writeFileSync(mainFile, rewritten);
+  const afterOverwrite = await reader.read(dir);
+  assert.notEqual(afterOverwrite, afterRename);
+  assert.equal(afterOverwrite.text(1), 'yyyyy');
+});
+
+test('logTailCount and MemoryReplica.view handle backwards calendar filenames from timezone or clock changes', async () => {
+  const home = temp(), replica = temp();
+  mkdirSync(join(home, 'main'), { recursive: true });
+  // Message 0 is in 2026-12-16.jsonl; newer message 1 is in earlier calendar file 2026-12-15.jsonl.
+  writeFileSync(join(home, 'main', '2026-12-16.jsonl'), JSON.stringify({ i: 0, kind: 'user', text: 'first', date: '2026-12-16T01:00:00.000Z' }) + '\n');
+  writeFileSync(join(home, 'main', '2026-12-15.jsonl'), JSON.stringify({ i: 1, kind: 'user', text: 'second', date: '2026-12-15T23:00:00.000Z' }) + '\n');
+  writeFileSync(join(home, 'view.json'), JSON.stringify({ parts: [[0, 0], [0, 1]] }));
+  sync(home, replica);
+
+  assert.equal(logTailCount(replica), 2);
+  const staleFrozen = '<chat>\n0+1|user: first\n</chat>';
+  const cold = new MemoryReplica(replica, { view: staleFrozen, generation: '.' }, () => {});
+  const rendered = await cold.view();
+  assert.notEqual(rendered, staleFrozen);
+  assert.match(rendered, /^1\+1\|/m);
 });

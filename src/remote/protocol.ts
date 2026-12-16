@@ -1,3 +1,4 @@
+import { createHash } from 'node:crypto';
 import { mkdirSync } from 'node:fs';
 import { createServer, type Socket } from 'node:net';
 import type { Task } from '../agents.ts';
@@ -11,25 +12,42 @@ import { REMOTE_PROTOCOL, type Announcement, type CatalogEvent } from './catalog
 export { REMOTE_PROTOCOL, type Announcement, type CatalogEvent };
 
 export type Context = { view: string; generation?: string; instructions: string; choice: ModelChoice; settings: Settings & { compactor?: ModelChoice }; session: string };
-export type Root = { ids: string[]; parent?: string; context: Context };
+export type Root = { ids: string[]; parent?: string; context?: Context };
+export type ResolvedRoot = { ids: string[]; parent?: string; context: Context };
 export type Operation =
   | ({ action: 'spawn'; tasks: Task[]; adopt?: string[] } & Root)
-  | { action: 'tell'; id: string; message: string; source: 'manager' | 'user'; context: Context }
-  | { action: 'resume'; id: string; message: string; context: Context }
+  | { action: 'tell'; id: string; message: string; source: 'manager' | 'user'; context?: Context }
+  | { action: 'resume'; id: string; message: string; context?: Context }
   | { action: 'stop' | 'delete' | 'interrupt'; id: string }
   | { action: 'zoom'; id: string; page: PageRequest };
 export type Request = { kind: 'request'; opId: string; operation: Operation };
-export type Reply = { kind: 'reply'; opId: string } & ({ text: string } | { error: string });
+export type Reply = { kind: 'reply'; opId: string; contextHash?: string } & ({ text: string } | { error: string });
 export type Event = Report & { seq: number; id: string; parent?: string; user?: boolean };
 export type Transcript = { kind: 'transcript'; id: string; data?: string; error?: string };
-export type ToWorker = Request | { kind: 'pull'; id: string } | { kind: 'hello'; version: typeof REMOTE_PROTOCOL; cwd?: string; context?: Context } | { kind: 'ack'; seq: number }
-  | { kind: 'release'; id: string; window: string };
+export type ToWorker = Request | { kind: 'pull'; id: string }
+  | { kind: 'hello'; version: typeof REMOTE_PROTOCOL; cwd?: string; context?: Context; known?: Record<string, string> }
+  | { kind: 'ack'; seq: number } | { kind: 'release'; id: string; window: string };
 export type ToHome = Reply | Transcript | { kind: 'event'; event: Event } | { kind: 'run'; run: RunInfo }
-  | { kind: 'deleted'; id: string } | { kind: 'ready'; ids: string[]; idle: boolean } | { kind: 'idle'; idle: boolean };
+  | { kind: 'deleted'; id: string } | { kind: 'ready'; ids: string[]; idle: boolean; contextHash?: string } | { kind: 'idle'; idle: boolean };
 
+export function contextHash(context: Context): string {
+  return createHash('sha256').update(JSON.stringify(context)).digest('hex');
+}
+/** Canonical digest of a run's projected fields so Home and Worker agree when a finished run is already synced. */
+export function runDigest(run: RunInfo): string {
+  const guidance = run.guidance.filter(g => g.state !== 'delivered');
+  return createHash('sha256').update(JSON.stringify([
+    run.id, run.task, run.cwd, run.model, run.thinking, run.title ?? null,
+    run.parentSession, run.started, run.ended ?? null, run.parentId ?? run.homeWindow ?? null,
+    run.depth, run.state, run.report ?? null, run.inheritedFrom ?? null,
+    run.connected ?? false, run.handoff ?? null, run.pausedOnClose ?? false, guidance,
+  ])).digest('hex').slice(0, 16);
+}
+
+export const MAX_FRAME = 4_000_000;
 export function send(socket: Socket, frame: ToHome | ToWorker | Announcement | CatalogEvent) {
   if (!socket.writable) return;
-  if (socket.writableLength > 4_000_000) { socket.destroy(); return; }
+  if (socket.writableLength > MAX_FRAME) { socket.destroy(); return; }
   return socket.write(JSON.stringify(frame) + '\n');
 }
 /** A snapshot can exceed the socket queue many times. A dropped bridge must also release the writer. */
@@ -44,16 +62,25 @@ export function drain(socket: Socket) {
 }
 /** Ordered JSON lines between matching OptChat installations. A broken pipe loses no worker state. */
 export function receive<T>(socket: Socket, handle: (frame: T) => void | Promise<void>, warn: (text: string) => void) {
-  let buffer = '', queue = Promise.resolve();
-  socket.setEncoding('utf8').on('data', chunk => {
-    buffer += chunk;
-    for (let end; (end = buffer.indexOf('\n')) !== -1;) {
-      if (end > 4_000_000) { socket.destroy(); return; }
-      const line = buffer.slice(0, end); buffer = buffer.slice(end + 1);
+  let chunks: Buffer[] = [], size = 0, queue = Promise.resolve();
+  socket.on('data', (raw: Buffer | string) => {
+    const chunk = typeof raw === 'string' ? Buffer.from(raw) : raw;
+    let start = 0;
+    for (let end; (end = chunk.indexOf(10, start)) !== -1; start = end + 1) {
+      if (socket.destroyed) return;
+      const part = chunk.subarray(start, end);
+      if (size + part.length > MAX_FRAME) { chunks = []; size = 0; socket.destroy(); return; }
+      const line = chunks.length ? Buffer.concat([...chunks, part], size + part.length).toString('utf8') : part.toString('utf8');
+      chunks = []; size = 0;
       queue = queue.then(() => { if (!socket.destroyed) return handle(JSON.parse(line)); })
         .catch(error => { socket.destroy(); warn(`Remote agent link: ${String(error)}`); });
     }
-    if (buffer.length > 4_000_000) socket.destroy();
+    if (start < chunk.length && !socket.destroyed) {
+      const tail = start ? chunk.subarray(start) : chunk;
+      size += tail.length;
+      if (size > MAX_FRAME) { chunks = []; size = 0; socket.destroy(); return; }
+      chunks.push(tail);
+    }
   });
 }
 

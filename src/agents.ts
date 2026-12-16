@@ -32,7 +32,7 @@ import { fullChat, refreshFraction, runLabel, textContent } from './transcript.t
 import { Type, type Static } from 'typebox';
 import { result, type PageRequest } from './core/tools.ts';
 import type { RemoteHome } from './remote/home.ts';
-import type { Event as RemoteEvent, Root } from './remote/protocol.ts';
+import type { Event as RemoteEvent, ResolvedRoot } from './remote/protocol.ts';
 import { HANDOFF_TIMEOUT, handoffText, withUndelivered, type HandoffEvidence } from './handoff.ts';
 import { DEFAULT_SETTINGS, type Settings } from './settings.ts';
 import { THINKING } from './profiles.ts';
@@ -364,7 +364,7 @@ export class Children {
     return (await this.launch(tasks, cwd, signal, parentId, connected)).ids;
   }
   /** The spawn tools' answer, saying how this spawn's reports will come back. */
-  async start(tasks: Task[], cwd: string, signal?: AbortSignal, parentId?: string, adopt?: string[], target?: string | Root) {
+  async start(tasks: Task[], cwd: string, signal?: AbortSignal, parentId?: string, adopt?: string[], target?: string | ResolvedRoot) {
     if (typeof target === 'string') {
       const machine = target;
       const remote = this.remote;
@@ -393,7 +393,7 @@ export class Children {
     const { ids, grouped } = await this.launch(tasks, cwd, signal, parentId, false, undefined, root);
     return `Started: ${ids.join(', ')}. ${grouped && ids.length > 1 ? 'Their reports will arrive together, as one message, once all of them have finished.' : 'Reports will arrive automatically.'}`;
   }
-  private async launch(tasks: Task[], cwd: string, signal: AbortSignal | undefined, parentId: string | undefined, connected = false, adoption?: Adoption, root?: Root) {
+  private async launch(tasks: Task[], cwd: string, signal: AbortSignal | undefined, parentId: string | undefined, connected = false, adoption?: Adoption, root?: ResolvedRoot) {
     for (const directory of tasks.map(t => taskDirectory(cwd, t.cwd))) if (!existsSync(directory) || !statSync(directory).isDirectory()) throw new Error(`No such directory: ${directory}`);
     const profile = this.choice();
     const runs = tasks.map(task => {
@@ -405,7 +405,7 @@ export class Children {
     if (this.closing) throw new Error('Profile is closing.');
     this.settling++;
     let view: string;
-    try { view = root?.context.view ?? await this.memory.launch(signal); } finally { this.settling--; }
+    try { view = root ? root.context.view : await this.memory.launch(signal); } finally { this.settling--; }
     const parent = parentId ? this.parentRun(parentId) : undefined;
     if (parentId && (!parent || parent.state !== 'running')) throw new Error('The parent is no longer running.');
     const depth = parent ? level(parent) + 1 : 1;
@@ -443,7 +443,7 @@ export class Children {
     launch.then(done, done);
     return launch;
   }
-  private async launchBatch({ tasks, cwd, depth, parentId, connected, signal, cancelled, ready, root }: { root?: Root; tasks: (Omit<Task, 'model' | 'thinking'> & { model: Model<Api>; thinking: ModelChoice['thinking'] })[]; cwd: string; depth: number;
+  private async launchBatch({ tasks, cwd, depth, parentId, connected, signal, cancelled, ready, root }: { root?: ResolvedRoot; tasks: (Omit<Task, 'model' | 'thinking'> & { model: Model<Api>; thinking: ModelChoice['thinking'] })[]; cwd: string; depth: number;
     parentId?: string; connected: boolean; signal?: AbortSignal; cancelled: () => boolean; ready: (parent: RunInfo) => string | undefined }) {
     const launched: LiveRun[] = [];
     let reserved = tasks.length;

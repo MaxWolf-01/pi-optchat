@@ -68,23 +68,32 @@ function parse(value: unknown): Frame {
   throw new Error('Invalid window message');
 }
 
+const MAX_FRAME = 4_000_000;
 /** Local JSONL protocol, bounded before parsing. On POSIX the socket file is mode 0600, so only its OS user can connect; a Windows named pipe has no file permissions, so its hashed profile name is the only separation. */
 export function wire(socket: Socket, receive: (frame: Frame) => void) {
-  let buffer = '';
-  socket.setEncoding('utf8');
+  let chunks: Buffer[] = [], size = 0;
   socket.on('error', () => {});
-  socket.on('data', (text: string) => {
-    buffer += text;
-    if (buffer.length > 4_000_000) { socket.destroy(); return; }
-    let newline: number;
-    while ((newline = buffer.indexOf('\n')) >= 0) {
-      const line = buffer.slice(0, newline); buffer = buffer.slice(newline + 1);
+  socket.on('data', (raw: Buffer | string) => {
+    const chunk = typeof raw === 'string' ? Buffer.from(raw) : raw;
+    let start = 0;
+    for (let end; (end = chunk.indexOf(10, start)) !== -1; start = end + 1) {
+      if (socket.destroyed) return;
+      const part = chunk.subarray(start, end);
+      if (size + part.length > MAX_FRAME) { chunks = []; size = 0; socket.destroy(); return; }
+      const line = chunks.length ? Buffer.concat([...chunks, part], size + part.length).toString('utf8') : part.toString('utf8');
+      chunks = []; size = 0;
       try { receive(parse(JSON.parse(line))); } catch { socket.destroy(); return; }
+    }
+    if (start < chunk.length && !socket.destroyed) {
+      const tail = start ? chunk.subarray(start) : chunk;
+      size += tail.length;
+      if (size > MAX_FRAME) { chunks = []; size = 0; socket.destroy(); return; }
+      chunks.push(tail);
     }
   });
   return (frame: Frame) => {
     if (socket.destroyed) return;
-    if (socket.writableLength > 4_000_000) { socket.destroy(); return; }
+    if (socket.writableLength > MAX_FRAME) { socket.destroy(); return; }
     socket.write(JSON.stringify(frame) + '\n');
   };
 }

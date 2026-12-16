@@ -1,11 +1,13 @@
 import assert from 'node:assert/strict';
+import { once } from 'node:events';
 import { mkdtempSync, renameSync } from 'node:fs';
+import { createConnection, createServer } from 'node:net';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
 import { isWindows, profileSocket, ProfileBusyError } from '../src/profiles.ts';
 import { Outbox } from '../src/remote/outbox.ts';
-import { listen, type Event } from '../src/remote/protocol.ts';
+import { listen, receive, type Event } from '../src/remote/protocol.ts';
 import { removeDir } from './support.ts';
 
 test('an oversized batch remains replayable after restart and does not block the next report', t => {
@@ -42,4 +44,35 @@ test('a remote listener replaces a stale socket but refuses a live one without a
   const close = await open();
   t.after(async () => { await close(); removeDir(dir); });
   await assert.rejects(open(), ProfileBusyError);
+});
+
+test('receive decodes multi-MB frames with split UTF-8 across chunks and rejects oversize frames', async t => {
+  const dir = mkdtempSync(join(tmpdir(), 'proto-')), sock = profileSocket(dir, 'remote');
+  const got: { text: string }[] = [], warnings: string[] = [];
+  const server = createServer(socket => receive<{ text: string }>(socket, frame => { got.push(frame); }, msg => warnings.push(msg)));
+  await new Promise<void>(resolve => server.listen(sock, resolve));
+  t.after(async () => { await new Promise<void>(resolve => server.close(() => resolve())); removeDir(dir); });
+
+  const client = createConnection(sock);
+  await once(client, 'connect');
+  const text = '🍋hello🌍'.repeat(200_000); // ~2.6 MB with 4-byte UTF-8 chars
+  const payload = Buffer.from(`${JSON.stringify({ text })}\n${JSON.stringify({ text: 'second' })}\n`);
+  // Slice on an odd prime stride so multi-byte UTF-8 sequences split across chunks.
+  for (let off = 0; off < payload.length; off += 49_157) {
+    if (!client.write(payload.subarray(off, Math.min(payload.length, off + 49_157)))) await once(client, 'drain');
+  }
+  const deadline = Date.now() + 5000;
+  while (got.length < 2 && Date.now() < deadline) await new Promise(r => setTimeout(r, 10));
+  assert.equal(got.length, 2);
+  assert.equal(got[0].text, text);
+  assert.equal(got[1].text, 'second');
+  assert.deepEqual(warnings, []);
+
+  // Oversize frame (> 4,000,000 bytes without a newline) destroys the socket without invoking the handler.
+  client.on('error', () => {});
+  const closed = new Promise<void>(resolve => client.once('close', () => resolve()));
+  const oversize = Buffer.alloc(65_536, 0x61);
+  for (let sent = 0; sent < 4_200_000 && !client.destroyed; sent += oversize.length) client.write(oversize);
+  await closed;
+  assert.equal(got.length, 2);
 });

@@ -81,6 +81,7 @@ class Sawtooth {
   private lineSize(part: Part) { return bytes(`${start(part)}+${2 ** part.l}|\n`) + (this.node(part)?.size ?? UNBUILT_BYTES); }
   get size() { return VIEW_FRAME_BYTES + this.measured + (this.parts.length ? 0 : 1); } // render() keeps a blank line in an empty view.
   push(part: Part) { this.parts.push(part); this.measured += this.lineSize(part); }
+  reset() { this.parts.length = 0; this.measured = 0; this.merging = false; }
   /** The line covering message `at`. The lines tile the log in order, so a binary search finds it. */
   covering(at: number): Part | undefined {
     for (let lo = 0, hi = this.parts.length - 1; lo <= hi;) {
@@ -185,6 +186,38 @@ export class Memory {
     const loaded = this.load(saved.view);
     for (let i = loaded; i < this.root.length; i++) { this.push(i); this.fit(i + 1); }
     this.fit(); this.save(); this.schedule();
+  }
+  /** Apply appended entries, summary nodes, and/or a newer view onto a closed read-only snapshot.
+   * Validates everything before mutating so a damaged or noncontiguous tail leaves this snapshot intact. */
+  applyDelta(delta: { entries: unknown[]; tree: unknown[]; view?: string; viewChanged?: boolean }) {
+    const log = delta.entries;
+    const entries = log.every(isMessage) ? [...log].sort((a, b) => a.i - b.i) : undefined;
+    if (!entries || entries.some((entry, idx) => entry.i !== this.root.length + idx))
+      throw new Error('Invalid/noncontiguous OptChat log; refusing to change it.');
+    const nextLength = this.root.length + entries.length;
+    const nodes: Node[] = [];
+    for (const value of delta.tree) {
+      const node = savedNode(value);
+      if (!node || node.l < 0 || node.i < 0 || end(node) > nextLength) throw new Error('Invalid OptChat summary record.');
+      nodes.push(node);
+    }
+    const prevLength = this.root.length;
+    for (const { i, kind, date, receipt, origin } of entries)
+      this.root.push({ i, kind, date, ...(receipt ? { receipt } : {}), ...(origin ? { origin } : {}) });
+    for (const node of nodes) {
+      this.tree.set(key(node), node);
+      if (node.l === 0) this.unbuilt.delete(node.i);
+    }
+    for (let i = prevLength; i < this.root.length; i++) if (!this.node({ l: 0, i })) this.unbuilt.add(i);
+    if (delta.viewChanged || nodes.length > 0) {
+      this.chat.reset();
+      this.compaction.reset();
+      const loaded = this.load(delta.view);
+      for (let i = loaded; i < this.root.length; i++) { this.push(i); this.fit(i + 1); }
+    } else {
+      for (let i = prevLength; i < this.root.length; i++) { this.push(i); this.fit(i + 1); }
+    }
+    this.fit();
   }
   append(kind: Kind, text: string, date = new Date().toISOString(), receipt?: string, origin?: Origin) {
     if (this.stopped) throw new Error('Memory is closed.');

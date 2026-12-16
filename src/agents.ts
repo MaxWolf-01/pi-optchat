@@ -24,7 +24,7 @@ import type { ModelChoice, ProfileConfig } from './profiles.ts';
 import { cachePayload } from './core/cache.ts';
 import { childInput, splitChildTask } from './core/messages.ts';
 import { alive, markForRestart, runMessages, windowEntries, placement, requireLocal, CUT_OFF, reportHead, RunHistory, isActiveRun, isRunning, isSibling, transition, savedSession, undelivered, sentText, queuedWindows, unqueueWindow, type Guidance, type RemoteHandoff, type RemoteWindow, type RunInfo, type RunState, type FinishReason } from './runs.ts';
-import { Adoption } from './adoption.ts';
+import { Adoption, type WindowDestination } from './adoption.ts';
 import { ReportBatch, type ChildReport, type HoldReports } from './report-batch.ts';
 import { atomicWrite } from './store.ts';
 import { UsageLedger } from './usage.ts';
@@ -283,13 +283,15 @@ export class Children {
     if (existing && existing.machine !== machine) throw new Error(`Run ID conflict: ${run.id}`);
     const projection: RunInfo = { ...run, machine, parentId: run.parentId ?? homeWindow };
     // Home owns the window. A worker may have missed its ending, or launched a child while disconnected.
-    if (existing?.inheritedFrom) projection.inheritedFrom = existing.inheritedFrom;
     if (homeWindow) {
       const owner = this.history.records.get(homeWindow);
       const ended = owner?.connected && (owner.handoff || this.completingWindows.has(homeWindow));
-      if (projection.inheritedFrom === homeWindow || ended && survivesWindow(source)) {
+      // A fresh worker projection without homeWindow acknowledges release. Provenance alone must not undo a later adoption.
+      const releasing = existing?.pendingRelease && existing.inheritedFrom === homeWindow;
+      if (releasing || ended && survivesWindow(source)) {
         delete projection.parentId;
         projection.inheritedFrom = homeWindow;
+        projection.pendingRelease = true;
         this.remote?.release(machine, run.id, homeWindow);
       }
     }
@@ -363,6 +365,12 @@ export class Children {
   async spawn(tasks: Task[], cwd: string, signal?: AbortSignal, parentId?: string, connected = false) {
     return (await this.launch(tasks, cwd, signal, parentId, connected)).ids;
   }
+  private adoption(ids: string[], caller?: string, homeOwner?: string) {
+    return new Adoption(this.history, ids, caller, id => {
+      if (this.deleting.has(id) || this.resuming.has(id)) throw new Error(`${id} is being deleted or resumed.`);
+      return this.live(id);
+    }, homeOwner);
+  }
   /** The spawn tools' answer, saying how this spawn's reports will come back. */
   async start(tasks: Task[], cwd: string, signal?: AbortSignal, parentId?: string, adopt?: string[], target?: string | ResolvedRoot) {
     if (typeof target === 'string') {
@@ -381,10 +389,7 @@ export class Children {
     const root = target;
     if (adopt) {
       if (tasks.length !== 1) throw new Error('With adopt, supply exactly one task to manage the adopted subagents.');
-      const adoption = new Adoption(this.history, adopt, parentId, id => {
-        if (this.deleting.has(id) || this.resuming.has(id)) throw new Error(`${id} is being deleted or resumed.`);
-        return this.live(id);
-      });
+      const adoption = this.adoption(adopt, parentId, root?.parent);
       try {
         const { ids } = await this.launch(tasks, cwd, signal, parentId, false, adoption, root);
         return `Started: ${ids[0]}. It takes over active work from ${adopt.join(', ')} and receives any finished results. Its report will arrive automatically.`;
@@ -416,7 +421,7 @@ export class Children {
     if (this.closing) throw new Error('Profile is closing.');
     if (this.full(tasks.length)) throw new Error(`Profile limit: at most ${maxAgents} active agents, including parents and descendants. Reduce the batch or continue without delegating.`);
     const { launched, adopted } = await this.track(this.launchBatch({ tasks: runs, cwd, depth, parentId, connected, signal, cancelled, root,
-      ready: parent => adoption?.commit(parent, subagentLevels, groupReports, (child, owner, nextBatch) => this.detach(child, owner, nextBatch)) }));
+      ready: parent => adoption?.commit({ parentId: parent.id, depth: parent.depth }, subagentLevels, groupReports, (child, owner, nextBatch) => this.detach(child, owner, nextBatch)) }));
     // Grouped, the last child of this spawn to finish delivers every report; otherwise each reports on its own.
     const ids = launched.map(c => c.info.id);
     // Even a single grouped child queues a pause note as a report instead of steering a busy parent.
@@ -578,7 +583,8 @@ export class Children {
         const parentId = run?.parentId;
         const text = `${reportHead(run ?? { id })} ${connected ? 'Connected agent message' : 'Message from subagent (still running)'}: ${message}`;
         if (!await this.toParent(parentId, text, id)) throw new Error('Your parent is no longer running.');
-        return result(parentId ? `Message sent to parent ${parentId}.` : 'Message sent to the main agent.');
+        const recipient = parentId ?? run?.homeWindow;
+        return result(recipient ? `Message sent to parent ${recipient}.` : 'Message sent to the main agent.');
       },
     };
   }
@@ -632,19 +638,24 @@ export class Children {
     this.completingWindows.add(id);
     this.inheritChildren(id);
   }
-  /** Terminal windows stop their local subtree at handoff. Their remote children, like all RPC window
-   * children, outlive that session and transfer to Main. */
+  /** Terminal windows stop local work they started. Work handed over by Main, remote children
+   * and all RPC window children outlive the session and transfer to Main. */
   private inheritChildren(id: string) {
     const owner = this.history.records.get(id);
     if (!owner?.connected) return;
     for (const child of this.history.records.values()) {
-      if (child.parentId !== id || !survivesWindow(child) || !owner.window && !child.machine) continue;
-      delete child.parentId;
-      child.inheritedFrom = id;
-      this.save(child);
-      if (child.machine) this.remote?.release(child.machine, child.id, id);
-      this.live(child.id)?.batch?.journal(this.options.hold);
+      if (child.parentId !== id || !survivesWindow(child) || !owner.window && !child.machine && !child.returnToMain) continue;
+      this.returnToMain(child, id);
     }
+  }
+  private returnToMain(child: RunInfo, id: string) {
+    delete child.returnToMain;
+    delete child.parentId;
+    child.inheritedFrom = id;
+    if (child.machine) child.pendingRelease = true;
+    this.save(child);
+    if (child.machine) this.remote?.release(child.machine, child.id, id);
+    this.live(child.id)?.batch?.journal(this.options.hold);
   }
   /** A window that survived the owner restart can still resume its own cut-off children. */
   private async cutOffUnder(id: string) {
@@ -791,7 +802,7 @@ export class Children {
         const failed = last?.role === 'assistant' && (last.stopReason === 'error' || last.stopReason === 'aborted');
         if (!paused && !session.isStreaming && failed) live.completeQueued = false;
         // An error ends the turn, not the run: children still at work report to it and it answers them, as the main agent does.
-        if (!paused && !session.isStreaming && failed && !live.pendingReports.length && !this.directChildren(info.id).length) break;
+        if (!paused && !session.isStreaming && failed && !live.pendingGuidance.length && !live.pendingReports.length && !this.directChildren(info.id).length) break;
         if (live.pendingGuidance.length) {
           transition(info, 'running'); this.save(info);
           const guidance = live.pendingGuidance.shift()!;
@@ -825,6 +836,10 @@ export class Children {
       transition(info, info.state === 'stopping' ? 'stopped' : 'failed');
       info.report = info.state === 'stopped' && live.stoppedBy ? stoppedReport(live.stoppedBy, session.getLastAssistantText()) : `${info.state}: ${String(error)}`;
     } finally {
+      if (info.connected) {
+        info.handoff ??= { reason: 'failed' };
+        this.inheritChildren(info.id);
+      }
       const children = this.directChildren(info.id);
       await Promise.allSettled(children.map(child => this.stop(child.info.id, 'parent')));
       await Promise.allSettled(children.flatMap(child => child.completion ? [child.completion] : []));
@@ -832,9 +847,7 @@ export class Children {
       for (const g of info.guidance) if (g.state === 'queued') g.state = 'undelivered';
       // A connected run hands off while its session is still open, since the window writes its own handoff. Its session is shut down only here.
       try {
-        if (info.connected) {
-          info.handoff ??= { reason: 'failed' };
-          this.inheritChildren(info.id);
+        if (info.connected && info.handoff) {
           // Pi's queue must be empty before the handoff turn, or it would take a cancelled message as new input. Guidance in it is
           // already marked undelivered; the rest (a child's message) joins the reports the window never read.
           await live.requeueing;
@@ -892,8 +905,8 @@ export class Children {
   }
   private detach(child: RunInfo, owner?: string, nextBatch?: ReportBatch) {
     const live = this.running.get(child.id);
-    // A finished worker has left the live map, but its siblings can still be holding its report.
-    const batch = live ? live.batch : [...this.running.values()].find(run => run.batch?.holds(child.id))?.batch;
+    // A finished or paused worker has spent its slot, but its siblings may still hold its report.
+    const batch = live?.batch ?? [...this.running.values()].find(run => run.batch?.holds(child.id))?.batch;
     if (live) live.batch = nextBatch;
     if (owner) this.running.get(owner)?.wake?.();
     const reports = batch?.drop(child.id);
@@ -914,6 +927,76 @@ export class Children {
     }
     batch?.delivered();
   }
+  private windowSender(id: string) {
+    if (this.completingWindows.has(id)) throw new Error(`${id} is finishing. Its handoff will arrive on its own.`);
+    const target = this.windows.get(id);
+    const offline = `${id} is a connected window in its own Pi process and is not connected right now, so tell can't reach it. Its handoff arrives when it ends.`;
+    if (!target) throw new Error(offline);
+    if (!target.receives) throw new Error(`${id} runs an older pi-optchat that can't receive tell messages. Update and restart that window to message it.`);
+    return (text: string) => { if (!target.send(text)) throw new Error(offline); };
+  }
+  /** Queue a whole handover as one turn. The write/send must succeed before we detach any reports. */
+  private handoverSender(id: string) {
+    const live = this.live(id);
+    if (!live) {
+      const run = this.history.records.get(id);
+      if (!run || placement(run) !== 'window') throw new Error(`${id} is no longer open.`);
+      return this.windowSender(id);
+    }
+    if (live.completeQueued || live.info.handoff || !['running', 'waiting', 'paused'].includes(live.info.state)) throw new Error(`${id} is finishing.`);
+    return (text: string) => {
+      const guidance: Guidance = { text, date: Date.now(), state: 'queued', from: 'manager' };
+      live.info.guidance.push(guidance);
+      try { this.save(live.info); } catch (error) { live.info.guidance.pop(); throw error; }
+      live.pendingGuidance.push(guidance); live.wake?.();
+    };
+  }
+  /** A worker targeting Home returns the notice instead of delivering it locally. */
+  commitWindowAdoption(ids: string[], target: WindowDestination) {
+    const adoption = this.adoption(ids);
+    const { subagentLevels, groupReports } = this.settings;
+    try {
+      const notice = adoption.commit(target, subagentLevels, groupReports,
+        (child, owner, batch) => this.detach(child, owner, batch));
+      this.changed();
+      return notice;
+    } finally { adoption.release(); }
+  }
+  /** Main's tell with adopt: a single owner commits the entire selection. No sessions move between machines. */
+  async handover(id: string, message: string, ids: string[]) {
+    const window = this.history.records.get(id);
+    if (this.closing || this.deleting.has(id) || !window?.connected || window.handoff || !['running', 'waiting', 'paused'].includes(window.state)) {
+      throw new Error(`Adopt requires an open connected window, not ${id}.`);
+    }
+    if (!message.trim()) throw new Error('Message is empty.');
+    const locations = new Set(ids.map(child => {
+      const run = this.history.records.get(child);
+      if (!run) throw new Error(`No subagent ${child}.`);
+      return run.machine;
+    }));
+    if (window.machine) locations.add(window.machine);
+    if (locations.size > 1) throw new Error('Adopt requires agents on one machine. A remote window can only take agents on its own machine.');
+    const [machine] = locations;
+    if (machine && !this.remote) throw new Error(`${machine} is offline.`);
+    if (window.machine && this.remote) {
+      return this.remote.call(window.machine, { action: 'adopt', ids, window: id, message, context: await this.remoteContext() });
+    }
+    const text = (notice: string) => `[Main agent guidance]\n${message.trim()}\n\n${notice}`;
+    const send = this.handoverSender(id);
+    if (machine && this.remote) {
+      const notice = await this.remote.call(machine, { action: 'adopt', ids, homeWindow: id, context: await this.remoteContext() });
+      try { this.handoverSender(id)(text(notice)); }
+      catch (error) {
+        // The window closed while the worker committed. Return even finished runs to Main so they can be resumed.
+        for (const child of ids) {
+          const run = this.history.records.get(child);
+          if (run?.parentId === id) this.returnToMain(run, id);
+        }
+        throw new Error(`Could not notify ${id}; handed-over agents returned to Main. ${String(error)}`);
+      }
+    } else this.commitWindowAdoption(ids, { parentId: id, notify: notice => send(text(notice)) });
+    return `Handed ${ids.join(', ')} to connected window ${id}.`;
+  }
   /** `caller` is the agent sending a manager message: undefined for the main agent, else the parent subagent's ID. */
   async tell(id: string, message: string, source: 'manager' | 'user' = 'manager', caller?: string) {
     if (this.deleting.has(id)) throw new Error(`${id} is being deleted by the user.`);
@@ -927,12 +1010,7 @@ export class Children {
     if (!live && run && placement(run) === 'window') {
       const trimmed = message.trim();
       if (!trimmed) throw new Error('Message is empty.');
-      if (this.completingWindows.has(id)) throw new Error(`${id} is finishing. Its handoff will arrive on its own.`);
-      const target = this.windows.get(id);
-      if (!target) throw new Error(`${id} is a connected window in its own Pi process and is not connected right now, so tell can't reach it. Its handoff arrives when it ends.`);
-      if (!target.receives) throw new Error(`${id} runs an older pi-optchat that can't receive tell messages. Update and restart that window to message it.`);
-      const text = source === 'manager' ? `[Main agent guidance]\n${trimmed}` : trimmed;
-      if (!target.send(text)) throw new Error(`${id} is a connected window in its own Pi process and is not connected right now, so tell can't reach it. Its handoff arrives when it ends.`);
+      this.windowSender(id)(source === 'manager' ? `[Main agent guidance]\n${trimmed}` : trimmed);
       return 'Message sent to the connected window.';
     }
     if (!live && source === 'manager' && run) return this.track(this.resume(id, message, { caller }));
@@ -1330,12 +1408,12 @@ export class Children {
     if (!live) throw new Error(`No running subagent ${id}.`);
     const descendants: LiveRun[] = [];
     const collect = (run: LiveRun) => { descendants.push(run); for (const child of this.directChildren(run.info.id)) collect(child); };
+    if (live.info.connected) this.inheritChildren(id);
     collect(live);
     const stopping = descendants.filter(run => transition(run.info, 'stopping'));
     for (const run of stopping) {
       if (run.info.connected) {
         run.info.handoff ??= { reason: 'owner-stopped' };
-        this.inheritChildren(run.info.id);
       } else run.stoppedBy ??= run === live ? cause : 'parent';
       run.wake?.();
       try { this.save(run.info); } catch (error) { this.warn(`Could not save stop status: ${String(error)}`); }

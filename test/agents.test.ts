@@ -1532,3 +1532,78 @@ test('Main can continue a paused window agent and adopt another with its subtree
     await until(() => children.live(boss)?.session.isStreaming === true);
   } finally { await children.close(); await memory.close(); removeDir(dir); }
 });
+
+test('a terminal window manages a paused worker and a nested subtree, returning surviving work to Main', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'optchat-terminal-handover-'));
+  const reports: string[] = [];
+  const { children, memory, asked } = await busyChildren(dir, reports, { settings: () => ({ ...nested(), groupReports: true }) });
+  try {
+    const [window] = await children.spawn([{ task: 'assistant' }], dir, undefined, undefined, true);
+    const [paused, root, finished] = await children.spawn([{ task: 'pause' }, { task: 'root' }, { task: 'done' }], dir);
+    const [child] = await children.spawn([{ task: 'child' }], dir, undefined, root);
+    await until(() => asked.length === 5);
+    await children.stop(finished);
+    await until(() => !children.live(finished));
+    await children.interrupt(paused);
+    await children.interrupt(window);
+    await children.handover(window, 'Review together.', [root, paused, finished]);
+    assert.ok(!reports.some(text => text.includes(`[${paused}] Interrupted`)));
+    await until(() => asked.some(turn => turn.some(text => text.includes('Review together.'))));
+    const note = children.live(window)!.info.guidance[0].text;
+    assert.match(note, new RegExp(`You now manage ${root}.*You now manage ${paused}.*paused.*${finished}.*Already finished`, 's'));
+    assert.equal(children.history.records.get(finished)?.parentId, window);
+    assert.equal(children.live(root)?.info.depth, 1);
+    assert.equal(children.live(child)?.info.depth, 2);
+    await children.guide(window, paused, 'continue');
+    await until(() => children.live(paused) === undefined && asked.some(turn => turn.some(text => text.startsWith(`[${paused}]`))));
+    assert.ok(!reports.some(text => text.includes('Now doing: continue')));
+    await children.finish(window, 'complete');
+    assert.equal(children.live(root)?.info.inheritedFrom, window);
+    assert.equal(children.live(child)?.info.parentId, root);
+    await assert.rejects(children.guide(window, root, 'late'), /own children/);
+    await assert.rejects(children.handover(window, 'late', [root]), /open connected window/);
+  } finally { await children.close(); await memory.close(); removeDir(dir); }
+});
+
+test('a window handover validates the whole tree and rolls back metadata and grouping on failed save or delivery', async t => {
+  const dir = mkdtempSync(join(tmpdir(), 'optchat-window-rollback-'));
+  let levels = 2;
+  const { children, memory } = await busyChildren(dir, [], { settings: () => ({ ...nested(), subagentLevels: levels, groupReports: true }) });
+  try {
+    const id = 'window01';
+    await children.adopt({ id, task: 'talk', cwd: dir, model: 'optchat-test/child', thinking: 'minimal', pid: process.pid }, { announce: false });
+    const [first, second] = await children.spawn([{ task: 'first' }, { task: 'second' }], dir);
+    const [child] = await children.spawn([{ task: 'nested' }], dir, undefined, second);
+    const batch = children.live(first)!.batch, move = () => children.handover(id, 'take over', [first, second]);
+    await assert.rejects(children.handover(first, 'no', [second]), /open connected window/);
+    await assert.rejects(move(), /not connected/);
+    children.connectWindow(id, () => true, { receives: false });
+    await assert.rejects(move(), /older pi-optchat/);
+    children.connectWindow(id, () => false);
+    await assert.rejects(move(), /not connected/);
+    const inbox: string[] = [];
+    children.connectWindow(id, text => { inbox.push(text); return true; });
+    levels = 1;
+    await assert.rejects(move(), /at least 2 subagent levels/);
+    levels = 2;
+    const save = children.history.save.bind(children.history);
+    const fault = t.mock.method(children.history, 'save', (run: Parameters<typeof save>[0]) => {
+      if (run.id === second && run.parentId) throw new Error('write failed');
+      save(run);
+    });
+    await assert.rejects(move(), /write failed/);
+    fault.mock.restore();
+    assert.deepEqual(inbox, []);
+    assert.equal(children.live(first)?.batch, batch);
+    assert.equal(children.live(second)?.batch, batch);
+    assert.equal(children.live(first)?.info.parentId, undefined);
+    assert.equal(children.live(second)?.info.parentId, undefined);
+    assert.equal(children.live(child)?.info.parentId, second);
+    await children.handover(id, 'just one', [second]);
+    await assert.rejects(children.handover(id, 'again', [child]), /own descendants/);
+    await assert.rejects(children.handover(id, 'self', [id]), /Cannot adopt connected window/);
+    children.markCompleting(id);
+    await assert.rejects(move(), /finishing/);
+    assert.equal(children.live(second)?.info.inheritedFrom, id);
+  } finally { await children.close(); await memory.close(); removeDir(dir); }
+});

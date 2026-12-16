@@ -1,15 +1,13 @@
 export interface ChildReport { id: string; text: string }
-export type HoldReports = (batch: string, texts: string[], eventId?: string) => void;
+export type HoldReports = (batch: string, texts: string[], eventId?: string, member?: string) => void;
 
 /** Each child has one slot in spawn order. A pause fills it with a note; the child reports independently afterwards. */
 export class ReportBatch {
-  readonly key: string;
   private readonly slots = new Map<string, ChildReport | undefined>();
   private heldBy?: HoldReports;
 
-  constructor(ids: readonly string[]) {
+  constructor(ids: readonly string[], readonly key = ids[0]) {
     if (!ids.length) throw new Error('A report batch cannot be empty.');
-    this.key = ids[0];
     for (const id of ids) this.slots.set(id, undefined);
   }
 
@@ -23,7 +21,7 @@ export class ReportBatch {
     const reports = this.reports;
     if (reports.length === this.slots.size) return reports;
     if (hold) {
-      hold(this.key, reports.map(r => r.text), eventId);
+      hold(this.key, reports.map(r => r.text), eventId, report.id);
       this.heldBy = hold;
     }
   }
@@ -33,7 +31,7 @@ export class ReportBatch {
     if (!hold || this.heldBy) return;
     const reports = this.reports;
     if (reports.length) {
-      hold(this.key, reports.map(r => r.text));
+      hold(this.key, reports.map(r => r.text), undefined, reports[0].id);
       this.heldBy = hold;
     }
   }
@@ -46,7 +44,7 @@ export class ReportBatch {
     if (!this.slots.delete(id)) throw new Error(`${id} is not in this report batch.`);
     const reports = this.reports;
     if (filled && this.heldBy) {
-      if (reports.length) this.heldBy(this.key, reports.map(r => r.text));
+      if (reports.length) this.heldBy(this.key, reports.map(r => r.text), undefined, reports[0].id);
       else this.delivered();
     }
     if (reports.length && reports.length === this.slots.size) return reports;

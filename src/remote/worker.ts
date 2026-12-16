@@ -109,7 +109,7 @@ function openWorker(dir: string, cwd: string, registry: ModelRegistry, warn: (te
       summarizeHandoff: createHandoffSummarizer(registry, compactor, account, undefined, dir),
       get parentSession() { return context?.session; },
       builtins, settings: () => context?.settings ?? defaults,
-      hold: (key, texts, id) => outbox.hold(key, texts.length ? { id, parent: parent(key), text: texts.join('\n\n'), count: texts.length } : undefined),
+      hold: (key, texts, id, member) => outbox.hold(key, texts.length && member ? { id, parent: parent(member), text: texts.join('\n\n'), count: texts.length } : undefined),
       rootReport: (id, report, batch) => outbox.record({ ...report, parent: parent(id) }, batch),
     });
   children.recoverWorkerReports();
@@ -158,13 +158,10 @@ function openWorker(dir: string, cwd: string, registry: ModelRegistry, warn: (te
         if (!effective) throw new Error('Missing worker context.');
         if (!op.ids.length || op.ids.length !== op.tasks.length || new Set(op.ids).size !== op.ids.length ||
           op.ids.some(id => !/^[a-f0-9]{8}$/.test(id) || children.history.records.has(id))) throw new Error('Invalid or duplicate remote run ID.');
-        for (const id of op.adopt ?? []) {
-          let run = children.history.records.get(id);
-          while (run?.parentId) run = children.history.records.get(run.parentId);
-          if (run?.homeWindow !== op.parent) throw new Error('You can only adopt your own descendants.');
-        }
         return children.start(op.tasks, directory, undefined, undefined, op.adopt, { ...op, context: effective });
       }
+      case 'adopt': return 'homeWindow' in op ? children.commitWindowAdoption(op.ids, { homeWindow: op.homeWindow })
+        : children.handover(op.window, op.message, op.ids);
       case 'tell': return children.tell(op.id, op.message, op.source);
       case 'interrupt': return children.interrupt(op.id, 'started');
       case 'resume': return children.resumeByUser(op.id, op.message);

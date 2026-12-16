@@ -21,7 +21,7 @@ type Link = {
 };
 
 const MAX_HELLO_BYTES = MAX_FRAME - 65_536;
-const tracksContact = (operation: Operation) => operation.action === 'spawn' || operation.action === 'tell' || operation.action === 'resume';
+const tracksContact = (operation: Operation) => operation.action === 'spawn' || operation.action === 'adopt' || operation.action === 'tell' || operation.action === 'resume';
 function omitContext(operation: Operation): Operation {
   if (!('context' in operation) || !operation.context) return operation;
   const { context: _, ...rest } = operation;
@@ -114,7 +114,7 @@ export class RemoteHome {
             const known: Record<string, string> = {};
             let used = 0, fits = true;
             for (const run of this.children.history.records.values()) {
-              if (run.machine !== machine || isActiveRun(run) || run.cutOff || run.pausedOnClose) continue;
+              if (run.machine !== machine || isActiveRun(run) || run.cutOff || run.pausedOnClose || run.pendingRelease) continue;
               const value = `${runDigest(run)}:${run.sessionFile && existsSync(run.sessionFile) ? 1 : 0}`;
               const entryBytes = Buffer.byteLength(JSON.stringify(run.id), 'utf8') + Buffer.byteLength(JSON.stringify(value), 'utf8') + 2;
               if (used + entryBytes > budget) { fits = false; break; }

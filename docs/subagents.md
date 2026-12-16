@@ -68,6 +68,8 @@ Every report ends with `Full chat: zoom("<id>")`, so the agent can check it agai
 - With **Group subagent reports** on, workers still running form a new group in the order listed. The old group delivers as soon as its remaining members are done. Paused workers wait for guidance and report separately after resuming.
 - Ownership survives a restart. As for other nested runs, groups do not: the resumed parent is told which children were cut off and can resume them with `tell`.
 
+Main can also hand work to an **open connected window**: `tell({ id: "<window id>", message: "Please coordinate these reviews.", adopt: ["aabbccdd", "11223344"] })`. This uses no extra slot or level. The window gets the message, takes over the selected subtrees, and can resume finished agents with `tell`. Unfinished work returns to Main when the window ends. Pick agents on one machine per call: a Home window can manage local or remote work, while a remote window can only take work on its own machine.
+
 ### Siblings
 
 Subagents started together see each other's IDs and short task labels just after the shared memory view. `peers()` lists active siblings (including paused ones) across spawns, with their state and working directory. A sibling is another subagent of the same parent run, or another direct child of the main agent. Connected windows aren't siblings.

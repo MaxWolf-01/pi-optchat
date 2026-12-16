@@ -21,6 +21,10 @@ export interface RunInfo {
   pendingReport?: string;
   /** RPC window that handed this subtree to Main. Provenance, not a live parent. */
   inheritedFrom?: string;
+  /** Home projection only: the worker has not yet confirmed the release from inheritedFrom. */
+  pendingRelease?: boolean;
+  /** Handed to a window by Main: survive even a terminal window ending. */
+  returnToMain?: boolean;
   /** The machine owning this projected subagent; never a session to resume here. */
   machine?: string;
   /** Worker root whose parent lives on Home, not in the worker's Children. */
@@ -50,6 +54,8 @@ export function isRun(value: unknown): value is RunInfo {
     && (value.pendingReport === undefined || typeof value.pendingReport === 'string')
     && (value.report === undefined || typeof value.report === 'string')
     && (value.inheritedFrom === undefined || typeof value.inheritedFrom === 'string')
+    && (value.pendingRelease === undefined || typeof value.pendingRelease === 'boolean')
+    && (value.returnToMain === undefined || typeof value.returnToMain === 'boolean')
     && (value.machine === undefined || typeof value.machine === 'string' && !!value.machine)
     && (value.homeWindow === undefined || typeof value.homeWindow === 'string' && /^[a-zA-Z0-9-]+$/.test(value.homeWindow))
     && (value.connected === undefined || typeof value.connected === 'boolean')

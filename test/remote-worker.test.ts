@@ -1059,3 +1059,134 @@ test('hello bounds optional known catalog by UTF-8 byte length and falls back to
   assert.equal(hadKnown, false, 'oversized known catalog is omitted so hello stays under MAX_FRAME');
   assert.equal(runsBeforeReady, 20, 'worker falls back cleanly to full snapshot when known is omitted');
 });
+
+test('Main hands worker subtrees and a held result to a Home window, including tell rights and a fresh ordered group', async t => {
+  const f = await setup(t, 6, true); f.bridge();
+  const { messages } = await f.window();
+  const reply = await f.home.start([{ task: 'hold first' }, { task: 'done' }, { task: 'hold second' }], f.dir, undefined, undefined, undefined, 'lab');
+  const [a, done, b] = reply.slice(9).split('.')[0].split(', ');
+  const [nested] = await f.children.spawn([{ task: 'hold nested' }], f.workspace, undefined, a);
+  await until(() => f.home.history.records.has(nested) && f.home.history.records.get(done)?.state === 'completed' && f.release.size === 3);
+  const [local] = await f.home.spawn([{ task: 'hold local' }], f.dir);
+  await assert.rejects(f.home.handover('window01', 'mixed', [a, local]), /one machine/);
+  await f.home.handover('window01', 'Take these.', [b, a, done]);
+  assert.match(messages[0], new RegExp(`Take these.*You now manage ${b}.*You now manage ${a}.*${done}.*Already finished.*Reply:`, 's'));
+  for (const id of [a, b, done]) {
+    const run = f.children.history.records.get(id)!;
+    assert.equal(run.homeWindow, 'window01'); assert.equal(run.parentId, undefined);
+    assert.equal(f.home.history.records.get(id)?.parentId, 'window01');
+  }
+  await assert.rejects(f.home.handover('window01', 'again', [nested]), /own descendants/);
+  assert.equal(f.children.live(nested)?.info.parentId, a);
+  await f.children.live(b)!.session.agent.state.tools.find(t => t.name === 'tell_parent')!.execute('news', { message: 'Good news.' });
+  await until(() => messages.some(text => text.includes('Good news.')));
+  assert.match(await f.home.guide('window01', done, 'another check'), /resumed/);
+  await until(() => messages.some(text => text.startsWith(`[${done}]`)));
+  f.release.get('hold first')!(); f.release.get('hold nested')!();
+  await until(() => !f.children.live(a));
+  assert.ok(!messages.some(text => text.startsWith(`[${a}]`)));
+  f.release.get('hold second')!();
+  await until(() => messages.some(text => text.startsWith(`[${b}] finished`)));
+  assert.match(messages.at(-1)!, new RegExp(`^\\[${b}\\].*\\[${a}\\]`, 's'));
+  assert.equal(f.reports.length, 0);
+});
+
+test('a worker window can take a previously inherited agent, steer it locally, and return it on completion', async t => {
+  const f = await setup(t); f.bridge();
+  const first = await f.window();
+  const [child] = await first.spawn(['hold survivor']);
+  f.home.markCompleting('window01');
+  await until(() => f.children.live(child)?.info.inheritedFrom === 'window01');
+  const inbox: string[] = [], window = await connectWindow(f.workspace, event => inbox.push(event.text), () => {});
+  t.after(() => window.close());
+  await window.request('register', JSON.stringify({ id: 'other', pid: process.pid, task: 'chat', cwd: f.workspace, model: 'fixture', thinking: 'off', receives: true }));
+  await until(() => f.home.history.records.has('other'));
+  await f.home.handover('other', 'Continue here.', [child]);
+  await until(() => inbox.some(text => text.includes(`You now manage ${child}`)));
+  assert.equal(f.home.history.records.get(child)?.inheritedFrom, undefined);
+  assert.equal(f.home.history.records.get(child)?.parentId, 'other');
+  assert.equal(f.children.live(child)?.info.parentId, 'other');
+  assert.match((await window.request('tell', JSON.stringify({ id: child, message: 'carry on' })))!, /queued/);
+  await window.request('completing');
+  await until(() => f.home.history.records.get(child)?.inheritedFrom === 'other');
+  assert.equal(f.home.history.records.get(child)?.parentId, undefined);
+  await window.request('handoff', 'Done.');
+});
+
+test('a failed Home notification releases remote work, which can then move to a different window', async t => {
+  const f = await setup(t); f.bridge();
+  const root = await f.start('hold root');
+  const [nested] = await f.children.spawn([{ task: 'hold nested' }], f.workspace, undefined, root);
+  await until(() => f.home.history.records.has(nested));
+  await f.home.adopt({ id: 'old', pid: process.pid, task: 'chat', cwd: f.dir, model: 'fixture', thinking: 'off' }, { announce: false });
+  t.after(f.home.connectWindow('old', () => false));
+  await assert.rejects(f.home.handover('old', 'here', [nested]), /returned to Main/);
+  await until(() => f.children.live(nested)?.info.inheritedFrom === 'old');
+  const { messages } = await f.window();
+  await f.home.handover('window01', 'here', [nested]);
+  assert.equal(f.children.live(nested)?.info.homeWindow, 'window01');
+  assert.equal(f.children.live(nested)?.info.depth, 1);
+  assert.equal(f.home.history.records.get(nested)?.inheritedFrom, undefined);
+  assert.match(messages[0], /You now manage/);
+  f.home.markCompleting('window01');
+  await until(() => f.children.live(nested)?.info.inheritedFrom === 'window01');
+  assert.equal(f.home.history.records.get(nested)?.parentId, undefined);
+});
+
+test('splitting a worker group at its first member keeps both partial groups addressed to their own parent', async t => {
+  const f = await setup(t, 4, true); f.bridge();
+  const { messages } = await f.window();
+  const reply = await f.home.start(['a', 'b', 'c', 'd'].map(name => ({ task: `hold ${name}` })), f.dir, undefined, undefined, undefined, 'lab');
+  const [a, b, c, d] = reply.slice(9).split('.')[0].split(', ');
+  await until(() => f.release.size === 4);
+  await f.home.handover('window01', 'take two', [a, b]);
+  for (const [name, id] of [['c', c], ['a', a], ['d', d], ['b', b]]) {
+    f.release.get(`hold ${name}`)!();
+    await until(() => !f.children.live(id));
+  }
+  await until(() => messages.length + f.reports.length === 3);
+  assert.match(f.reports.ready[0].text, new RegExp(`^\\[${c}\\].*\\[${d}\\]`, 's'));
+  assert.match(messages[1], new RegExp(`^\\[${a}\\].*\\[${b}\\]`, 's'));
+});
+
+test('a rejected handover can retry to the same Home window, including after a lost rollback and a refused retry', async t => {
+  const f = await setup(t);
+  let dropped = false;
+  f.bridge(frame => dropped = frame.kind === 'release');
+  const child = await f.start('hold retry');
+  await until(() => f.release.has('hold retry'));
+  f.connects.length = 0;
+  const { messages } = await f.window();
+  const reject = f.home.connectWindow('window01', () => false);
+  await assert.rejects(f.home.handover('window01', 'first', [child]), /returned to Main/);
+  reject();
+  await until(() => dropped && f.connects.length);
+  assert.equal(f.children.live(child)?.info.homeWindow, 'window01');
+  t.after(f.home.connectWindow('window01', text => { messages.push(text); return true; }));
+  // The reconnect snapshot still names the window. Even if the next adoption fails, Main must keep the child.
+  const retry = f.home.handover('window01', 'invalid', [child, child]);
+  f.bridge();
+  await assert.rejects(retry, /Duplicate/);
+  assert.equal(f.children.live(child)?.info.homeWindow, undefined);
+  assert.equal(f.home.history.records.get(child)?.parentId, undefined);
+  assert.equal(messages.length, 0);
+  await f.home.handover('window01', 'again', [child]);
+  assert.equal(f.home.history.records.get(child)?.parentId, 'window01');
+  assert.match(messages[0], /again.*You now manage/s);
+  await f.home.guide('window01', child, 'finish');
+  assert.equal(f.children.live(child)?.info.homeWindow, 'window01');
+  f.release.get('hold retry')!();
+  await until(() => messages.some(text => text.startsWith(`[${child}]`)));
+  assert.equal(f.reports.length, 0);
+});
+
+test('a terminal window reads its queued handover even if its current turn aborts without local children', async t => {
+  const f = await setup(t); f.bridge();
+  const [window] = await f.home.spawn([{ task: 'hold window' }], f.dir, undefined, undefined, true);
+  const child = await f.start('hold remote');
+  await until(() => f.release.has('hold window'));
+  await f.home.handover(window, 'coordinate', [child]);
+  await f.home.live(window)!.session.abort();
+  await until(() => f.calls.some(call => call.last.includes(`You now manage ${child}`)));
+  assert.equal(f.home.history.records.get(child)?.parentId, window);
+});

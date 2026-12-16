@@ -16,6 +16,7 @@ export type Root = { ids: string[]; parent?: string; context?: Context };
 export type ResolvedRoot = { ids: string[]; parent?: string; context: Context };
 export type Operation =
   | ({ action: 'spawn'; tasks: Task[]; adopt?: string[] } & Root)
+  | ({ action: 'adopt'; ids: string[]; context?: Context } & ({ homeWindow: string } | { window: string; message: string }))
   | { action: 'tell'; id: string; message: string; source: 'manager' | 'user'; context?: Context }
   | { action: 'resume'; id: string; message: string; context?: Context }
   | { action: 'stop' | 'delete' | 'interrupt'; id: string }

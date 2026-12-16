@@ -1261,3 +1261,27 @@ test('only desktop RPC sessions get window tools and only Main needs a target', 
   assert.ok(!other.session.getActiveToolNames().includes('open_window'));
   assert.deepEqual(calls, [{ action: 'open', title: 'Side', prompt: 'Start' }, { action: 'complete' }]);
 });
+
+test('Main can tell an open RPC window to take over its subagent and receive the result', async () => {
+  const name = profile(), held = Promise.withResolvers<string>();
+  const owner = await rpc(name, undefined, 'rpc', true, request => request.endsWith('Your task:\nworker') ? held.promise : undefined);
+  const window = await rpc(name);
+  try {
+    await owner.ask('Prepare.');
+    assert.match(await owner.ask('CALL spawn {"tasks":[{"task":"worker"}]}') ?? '', /Started/);
+    await window.ask('Reviewing.');
+    const role = window.role(), id = role?.role === 'window' ? role.id : '';
+    await owner.ask('Read window notice.');
+    const worker = readRuns(profilePath(name)).find(run => run.task === 'worker')!.id;
+    const handover = `CALL tell ${JSON.stringify({ id, message: 'Coordinate.', adopt: [worker] })}`;
+    assert.match(await window.ask(handover) ?? '', /Only Main/);
+    const tell = owner.session.agent.state.tools.find(tool => tool.name === 'tell')!;
+    await tell.execute('test', { id, message: 'Coordinate.', adopt: [worker] });
+    await until(() => window.sent.some(s => s.last.includes(`Coordinate.\n\nYou now manage ${worker}`)));
+    await window.session.waitForIdle();
+    assert.match(await window.ask(`CALL tell ${JSON.stringify({ id: worker, message: 'Finish.' })}`) ?? '', /queued/);
+    held.resolve('work done');
+    await until(() => window.sent.some(s => s.last.startsWith(`[${worker}]`)));
+    assert.equal(readRuns(profilePath(name)).find(run => run.id === worker)?.parentId, id);
+  } finally { held.resolve('work done'); await window.close(); await owner.close(); }
+});

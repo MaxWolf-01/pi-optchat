@@ -123,6 +123,6 @@ Subagent transcripts aren't in the summary tree, so subagents use Pi's own compa
 
 ## Remote machines
 
-With a [machine bridge](remote-agents.md), Main or a connected window can specify `machine` alongside `tasks` in `spawn`. It applies to the entire batch. An unknown machine or unsupported window owner errors rather than starting the work locally. Set `cwd` for the **remote** filesystem; the worker's launch directory is the default.
+When a [machine bridge](remote-agents.md) attaches machines to the profile, Main and connected windows on Home see their names and a `machine` parameter on `spawn`. Both appear or disappear on the next turn, without restarting Pi. The choice applies to the entire batch. An unknown machine or unsupported window owner errors rather than starting the work locally. Set `cwd` for the **remote** filesystem; the worker's launch directory is the default.
 
 Each worker enforces the profile's agent limit independently, including its nested subagents. Descendants stay on that machine; `peers` and `adopt` don't cross machines. For remote adoption specify the same machine as the agents being adopted. Home can `tell`, stop, delete and read pages of their chats over the link. Active remote work blocks importing into the profile, not closing Home.

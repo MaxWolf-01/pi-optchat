@@ -3,7 +3,7 @@ import { randomUUID } from 'node:crypto';
 import { existsSync, readFileSync, statSync } from 'node:fs';
 import { join, dirname, resolve } from 'node:path';
 import { homedir } from 'node:os';
-import { createAgentSession, DefaultResourceLoader, SessionManager, SettingsManager, getAgentDir, type AgentSession, type AgentSessionEvent, type ExtensionAPI, type InlineExtension, type InputSource, type ModelRegistry } from '@earendil-works/pi-coding-agent';
+import { createAgentSession, DefaultResourceLoader, SessionManager, SettingsManager, getAgentDir, type AgentSession, type AgentSessionEvent, type ExtensionAPI, type InlineExtension, type InputSource, type ModelRegistry, type ToolDefinition } from '@earendil-works/pi-coding-agent';
 import * as sdk from '@earendil-works/pi-coding-agent';
 import type { AgentMessage } from '@earendil-works/pi-agent-core';
 import type { Api, Model } from '@earendil-works/pi-ai';
@@ -106,7 +106,24 @@ export const TASKS = Type.Array(Type.Object({ task: Type.String(), title: Type.O
 export const SPAWN = Type.Object({ tasks: TASKS, adopt: Type.Optional(Type.Array(Type.String(), { minItems: 1,
   description: 'Give one new task ownership of these subagent IDs from your subtree. Their reports go to it instead of you. Needs room for another level. Already finished results are included.' })) });
 export const HOME_SPAWN = Type.Object({ ...SPAWN.properties, machine: Type.Optional(Type.String({ minLength: 1,
-  description: 'Set only when the user asks to run on a specific machine. Runs the whole batch there. Its cwd paths are on that machine (default: worker directory).' })) });
+  description: 'Remote machine for the whole batch. Each cwd is resolved there, defaulting to the worker directory.' })) });
+/** Keep the prompt and spawn schema in sync without refreshing Pi's tool registry when only names change. */
+export function registerSpawn(pi: ExtensionAPI, tool: Pick<ToolDefinition<typeof HOME_SPAWN>, 'label' | 'description' | 'execute'>) {
+  let parameters = SPAWN;
+  const register = () => pi.registerTool({ ...tool, name: 'spawn', parameters });
+  register();
+  return (machines?: string[]) => {
+    const active = pi.getActiveTools();
+    const next = machines?.length ? HOME_SPAWN : SPAWN;
+    if (next !== parameters) {
+      parameters = next;
+      register();
+      // Pi's registry refresh reactivates allowlisted tools, even ones we disabled for this turn.
+      pi.setActiveTools(active);
+    }
+    return active.includes('spawn') ? machinesHint(machines) : '';
+  };
+}
 export type Task = Static<typeof TASKS>[number];
 export type { ReportOptions };
 /** The tool beside spawn that lists what a task's `model` may be. */
@@ -459,6 +476,7 @@ export class Children {
     thinking?: ModelChoice['thinking']; sessionManager: SessionManager }) {
     const { id, directory, depth, connected } = o;
     const { subagentLevels, maxAgents, memorySearch } = this.settings, delegates = level({ depth, connected }) < subagentLevels;
+    const [spawn, tell] = this.delegationTools(id, directory, subagentLevels, maxAgents);
     // The user's settings list their installed packages; a copy in memory keeps the child from writing them back.
     const settingsManager = SettingsManager.inMemory({ ...SettingsManager.create(directory, getAgentDir()).getSettings(),
       compaction: subagentCompaction(o.model.contextWindow, refreshFraction(this.settings.refreshAt)), cacheWarming: 'off' });
@@ -468,6 +486,8 @@ export class Children {
       extensionFactories: [...builtinExtensions(this.options.builtins?.() ?? []), pi => {
         const provider = this.registry.getRegisteredProviderConfig(o.model.provider);
         if (provider) pi.registerProvider(o.model.provider, provider);
+        // SDK customTools override extension tools. A connected window needs to be able to replace spawn.
+        const syncSpawn = connected && delegates ? registerSpawn(pi, spawn) : undefined;
         if (!connected) childView(pi, o.sessionManager, this.memory, this.options.now);
         // Same multi-skill and mid-message `/skill:` expansion as the main session (for steered/resumed messages and connected windows).
         // Skip `source: 'extension'` (requeued steers, interrupt continuations, child reports, handoffs), which are already prepared.
@@ -488,7 +508,7 @@ export class Children {
         // Read every run, so edits reach a live child's next run (after a pause, or a connected window's next message); Pi sends only the changed sections.
         pi.on('before_agent_start', event => {
           event.systemPromptOptions.customPrompt = allowSearch(`${SUBAGENT}\n\n${VIEW_DOC}${memorySearch ? SEARCH_DOC : ''}`, memorySearch);
-          const hint = connected && delegates ? machinesHint(this.remote?.machines) : '';
+          const hint = syncSpawn?.(this.remote?.machines);
           event.systemPromptOptions.sections.instructions = [this.instructions(), hint, delegates ? delegation(maxAgents, this.choice()) : NO_DELEGATION, STEERABLE, connected ? CONNECTED : NOT_CONNECTED].filter(Boolean).join('\n\n');
           refreshContextFiles(event.systemPromptOptions);
         });
@@ -508,7 +528,8 @@ export class Children {
         ...memoryTools(signal => this.memory.read(signal), (run, page, signal) => this.page(run, page, signal, id)),
         ...(memorySearch ? [searchTool(signal => this.memory.read(signal))] : []),
         ...(connected ? [] : [this.peersTool(id)]),
-        ...(delegates ? [...this.delegationTools(id, directory, subagentLevels, maxAgents, connected), modelsTool(provider => this.models(provider))] : []),
+        ...(delegates && !connected ? [spawn] : []),
+        ...(delegates ? [tell, modelsTool(provider => this.models(provider))] : []),
         this.parentTool(id, connected),
       ],
       excludeTools: delegates ? [] : ['spawn', 'tell', 'models'],
@@ -529,14 +550,14 @@ export class Children {
       },
     };
   }
-  private delegationTools(parentId: string, cwd: string, levels: number, maxAgents: number, connected: boolean) {
+  private delegationTools(parentId: string, cwd: string, levels: number, maxAgents: number) {
     return [{ name: 'spawn', label: 'Delegate task', description: `Delegate parts of your task. Results arrive automatically after this run; never poll or sleep waiting. models() lists the ids a task's model may name. Maximum depth ${levels} and ${maxAgents} active agents per profile.`,
-      parameters: connected ? HOME_SPAWN : SPAWN,
+      parameters: SPAWN,
       execute: async (_id: string, args: Static<typeof HOME_SPAWN>, signal?: AbortSignal) => result(await this.start(args.tasks, cwd, signal, parentId, args.adopt, args.machine)),
     }, { name: 'tell', label: 'Guide child', description: 'Send guidance to one of your direct children. A finished child is resumed with its earlier conversation, and its new report arrives automatically.',
       parameters: Type.Object({ id: Type.String(), message: Type.String() }),
       execute: async (_id: string, args: { id: string; message: string }) => result(await this.guide(parentId, args.id, args.message)),
-    }];
+    }] as const;
   }
   /** Lets a child message its parent mid-run, the way tell lets the parent guide it. */
   private parentTool(id: string, connected: boolean) {

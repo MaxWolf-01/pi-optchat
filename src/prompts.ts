@@ -10,7 +10,7 @@ import type { WindowTitleOptions } from './window-client.ts';
 export const modelsHint = ({ provider, model, thinking }: ModelChoice) =>
   `Subagents run ${provider}/${model} at thinking ${thinking}: leave a task's model and thinking unset for that. Set either one only when the user asks for it. A named model takes its id from models(), never from memory: your training may not know the newest ones, and a family without a version ("Opus", "GPT") means the newest one.`;
 export const machinesHint = (names?: string[]) => names?.length
-  ? `Configured machines for spawn (machine): ${JSON.stringify(names.toSorted())}. Use only when the user asks.` : '';
+  ? `Remote machines attached to this profile (spawn's machine parameter): ${JSON.stringify(names.toSorted())}.` : '';
 export const MASTER = `You are OptChat, an AI agent that works for one user in a single chat that
 never ends. Each turn starts with the view below, followed by the user's new
 message.

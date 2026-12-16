@@ -13,7 +13,7 @@ import { storeFor } from './store.ts';
 import { createCompressor } from './compactor.ts';
 import { applyConfig, createProfile, describeOwner, holdProfile, isWindows, lastProfile, listProfiles, loadConfig, memoryDirectory, profilePath, readInstructions, type ModelChoice, rememberProfile, saveInstructions, ProfileBusyError, type ConfigPatch, type ProfileConfig } from './profiles.ts';
 import { allowSearch, CONTINUITY, IMPORT_GUIDANCE, SEARCH_DOC, TURN_REFRESHED, VIEW_DOC } from './core/prompts.ts';
-import { MASTER, machinesHint, modelsHint } from './prompts.ts';
+import { MASTER, modelsHint } from './prompts.ts';
 import { cachePayload, record } from './core/cache.ts';
 import { saveImages } from './images.ts';
 import { asUser, atWork, buildContext, logMessage, previousExchange, refreshFraction, REPORT_TYPE, RUN_BOUNDARY, textContent, typedText } from './transcript.ts';
@@ -21,7 +21,7 @@ import { boundedMessage, refreshedRun, refreshBudget, refreshPoint } from './cor
 import { registerReportRenderer, type ReportDetails } from './report-message.ts';
 import { memoryTools } from './tools.ts';
 import { result, searchTool } from './core/tools.ts';
-import { Children, loadedBuiltins, modelsTool, refreshContextFiles, HOME_SPAWN } from './agents.ts';
+import { Children, loadedBuiltins, modelsTool, refreshContextFiles, registerSpawn } from './agents.ts';
 import { isActiveRun, isHandingOff, type RunInfo } from './runs.ts';
 import { exportBrowser } from './browser.ts';
 import { Inbox } from './inbox.ts';
@@ -519,7 +519,7 @@ export default function optchat(pi: ExtensionAPI) {
   pi.on('agent_start', (_event, ctx) => { working = true; showTitle(ctx); });
   // Every run starts here, reports sent while Pi is idle too (Pi 1.2+).
   pi.on('before_agent_start', async (event, ctx) => {
-    if (rpcWindow) { await rpcWindow.beforeRun(event); return; }
+    if (rpcWindow) { await rpcWindow.beforeRun(event, syncSpawn); return; }
     if (!active) return; // Plain Pi run: leave Pi's own prompt untouched.
     const a = active;
     flush(); run = []; logged = 0; keep = 0; view = undefined; runStarted = true; wake = event.messageType === 'custom';
@@ -528,7 +528,7 @@ export default function optchat(pi: ExtensionAPI) {
     // Pi's own prompt sections (AGENTS.md files, skills, cwd) stay; the profile's instructions go last.
     syncSearch(a.config);
     event.systemPromptOptions.customPrompt = allowSearch(`${MASTER}\n\n${modelsHint(a.config.subagent)}\n\n${VIEW_DOC}${a.config.previousExchange ? CONTINUITY : ''}${a.config.memorySearch ? SEARCH_DOC : ''}`, a.config.memorySearch);
-    event.systemPromptOptions.sections.instructions = [readInstructions(a.dir), IMPORT_GUIDANCE, machinesHint(a.children.remote?.machines)].filter(Boolean).join('\n\n');
+    event.systemPromptOptions.sections.instructions = [readInstructions(a.dir), IMPORT_GUIDANCE, syncSpawn(a.children.remote?.machines)].filter(Boolean).join('\n\n');
     refreshContextFiles(event.systemPromptOptions);
   });
   const DUPLICATE_REPORT = '(duplicate report, already delivered)';
@@ -658,9 +658,8 @@ export default function optchat(pi: ExtensionAPI) {
     const tools = pi.getActiveTools();
     if (tools.includes('search') !== memorySearch) pi.setActiveTools(memorySearch ? [...tools, 'search'] : tools.filter(name => name !== 'search'));
   };
-  pi.registerTool({ name: 'spawn', label: 'Spawn background agents',
+  const syncSpawn = registerSpawn(pi, { label: 'Spawn background agents',
     description: 'Start background subagents, returning IDs immediately. Use only when the user asks. Give each task the cwd of the project it works on, so the subagent starts there with that project\'s AGENTS.md. Leave a task\'s model unset for the profile\'s default; name one only when the user asks, with an id from models(). Each receives the current memory view and read-only zoom/date. Whether children may delegate further, and how many agents may run at once, is set per profile. Completion reports arrive automatically; never poll or sleep waiting for them.',
-    parameters: HOME_SPAWN,
     async execute(_id, args, signal, _update, ctx) {
       if (rpcWindow) return result(await rpcWindow.spawn(args));
       const text = await required().children.start(args.tasks, ctx.cwd, signal, undefined, args.adopt, args.machine); status(ctx);

@@ -132,7 +132,7 @@ test('terminal windows release their remote children to Main on handoff or stop'
   for (const reason of ['complete', 'disconnected', 'stop'] as const) {
     const [parent] = await f.home.spawn([{ task: `terminal ${reason}` }], f.dir, undefined, undefined, true);
     await until(() => f.home.history.records.get(parent)?.state === 'waiting');
-    assert.match(f.calls.at(-1)!.system, /Configured machines.*lab.*Use only when the user asks/);
+    assert.match(f.calls.at(-1)!.system, /Remote machines attached.*lab/);
     const id = (await f.home.start([{ task: `hold ${reason}` }], f.dir, undefined, parent, undefined, 'lab')).slice(9, 17);
     assert.equal(f.children.history.records.get(id)?.homeWindow, parent);
     if (reason === 'stop') await f.home.stop(parent); else await f.home.finish(parent, reason);

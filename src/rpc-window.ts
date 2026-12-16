@@ -12,7 +12,7 @@ import { readMemory } from './memory.ts';
 import { fingerprint } from './store.ts';
 import { defaults, loadConfig, memoryDirectory, profilePath, readInstructions } from './profiles.ts';
 import { allowSearch, IMPORT_GUIDANCE, SEARCH_DOC, VIEW_DOC } from './core/prompts.ts';
-import { machinesHint, WINDOW, WINDOW_STEERABLE, windowHandoff } from './prompts.ts';
+import { WINDOW, WINDOW_STEERABLE, windowHandoff } from './prompts.ts';
 import { placeView } from './core/messages.ts';
 import { connectWindow, isStringList } from './window-client.ts';
 import { HANDOFF_TIMEOUT, handoffText } from './handoff.ts';
@@ -221,7 +221,7 @@ export async function openRemoteWindow(pi: ExtensionAPI, ctx: ExtensionContext, 
         signal?.throwIfAborted();
       }
     },
-    async beforeRun(event: BeforeAgentStartEvent) {
+    async beforeRun(event: BeforeAgentStartEvent, syncSpawn: (machines?: string[]) => string) {
       task ??= event.messageType === 'user' ? event.prompt : textContent(event.message.content);
       if (!handingOff) {
         config = memory.settings();
@@ -233,9 +233,9 @@ export async function openRemoteWindow(pi: ExtensionAPI, ctx: ExtensionContext, 
       await register();
       let machines: unknown;
       if (registered && connection && owns.includes('machines')) {
-        try { machines = JSON.parse(await connection.request('machines') ?? '[]'); } catch { /* No hint while disconnected. */ }
+        try { machines = JSON.parse(await connection.request('machines') ?? '[]'); } catch { /* No machines if unavailable. */ }
       }
-      const hint = isStringList(machines) ? machinesHint(machines) : '';
+      const hint = syncSpawn(isStringList(machines) ? machines : undefined);
       event.systemPromptOptions.sections.instructions = [config.instructions, WINDOW_STEERABLE, hint].filter(Boolean).join('\n\n');
     },
     /** Pi's messages with the view put in front of the request it was read for. */

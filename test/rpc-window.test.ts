@@ -1,6 +1,6 @@
 import { after, test } from 'node:test';
 import assert from 'node:assert/strict';
-import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, symlinkSync, writeFileSync } from 'node:fs';
 import { createConnection, createServer } from 'node:net';
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
@@ -500,6 +500,9 @@ test('a connected window starts, zooms and receives a report from a dedicated RP
   const satellite = createConnection(profileSocket(workspace, 'remote'));
   try {
     assert.deepEqual(worker.errors, []);
+    await worker.ask('misrouted prompt');
+    assert.match(worker.notes.join(' '), /cannot accept direct prompts/);
+    assert.equal(worker.sent.length, 0);
     home.write('{"kind":"link","machine":"lab"}\n');
     home.pipe(satellite).pipe(home);
     const args = { tasks: [{ task: 'build' }], machine: 'lab' };
@@ -527,6 +530,7 @@ test('a worker window starts on Home’s handshake, uses the replica and queues 
   const owner = await rpc(name);
   t.after(owner.close);
   await owner.ask('The colour is teal.');
+  assert.doesNotMatch(owner.sent[0].system, /Configured machines/);
   const start = () => rpc('', undefined, 'rpc', false, undefined, { worker: workspace });
   const worker = await start();
   t.after(worker.close);
@@ -539,6 +543,8 @@ test('a worker window starts on Home’s handshake, uses the replica and queues 
   home.write('{"kind":"link","machine":"lab"}\n');
   home.pipe(satellite).pipe(home);
   await until(() => existsSync(join(workspace, 'context.json')));
+  await owner.ask('Which machines?');
+  assert.match(owner.sent.at(-1)!.system, /Configured machines.*lab/);
   const window = await rpc('display-only', undefined, 'rpc', true, undefined, { workerWindow: workspace });
   t.after(window.close);
   const first = window.role();
@@ -547,6 +553,7 @@ test('a worker window starts on Home’s handshake, uses the replica and queues 
   const title = await generateWindowTitle(workspace, first.id, { mode: 'initial' });
   assert.ok(title);
   await until(() => readRuns(dir).some(run => run.id === first.id && run.title === title));
+  await assert.rejects(generateWindowTitle(dir, first.id, { mode: 'initial' }), /runs on lab and cannot be managed locally/);
   assert.ok(readUsage(workspace).entries.some(entry => entry.role === 'compactor'));
   assert.match(window.sent[0].system, /Always check the colour/);
   assert.match(window.sent[0].messages.join(''), /The colour is teal/);
@@ -606,7 +613,9 @@ test('a saved worker window belongs to its workspace, not the display name', asy
   const foreign = await open(a, localFile, 'another-profile');
   assert.equal(foreign.role(), undefined);
   assert.match(foreign.errors.join(' '), /session.*workspace/i);
-  const first = await open(a);
+  const alias = join(root, 'alias-a');
+  symlinkSync(a, alias, 'junction');
+  const first = await open(alias);
   await first.ask('Only on machine A');
   const file = first.session.sessionManager.getSessionFile()!;
   await first.ask('/complete'); await first.close();

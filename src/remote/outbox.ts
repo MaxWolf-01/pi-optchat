@@ -7,6 +7,19 @@ import type { Event } from './protocol.ts';
 type Message = Pick<Event, 'text' | 'parent' | 'count' | 'quiet' | 'user'>;
 type Journal = { ackedSeq: number; events: Event[]; held: Record<string, Message> };
 
+// A single unacknowledgeable report would block every later one on reconnect. Bound the encoded
+// payload at replay (including existing journals), leaving room below the 4M frame limit.
+function forWire(event: Event): Event {
+  if (Buffer.byteLength(JSON.stringify(event)) <= 2_000_000) return event;
+  const chats = new Set<string>();
+  for (const [, id] of event.text.matchAll(/^\[([a-f0-9]{8})(?= · |\])/gm)) {
+    chats.add(`zoom("${id}")`);
+    if (chats.size === 64) break;
+  }
+  const where = chats.size ? [...chats].join(', ') : 'the full transcript on the worker';
+  return { ...event, text: `${event.text.slice(0, 4000).toWellFormed()}…\n\nRemote report too large to send in full. See ${where}.` };
+}
+
 /** Only the oldest unacknowledged event is on the wire. Home uses its stable ID as a PendingReports receipt. */
 export class Outbox {
   private readonly file: string;
@@ -23,7 +36,7 @@ export class Outbox {
     atomicWrite(this.file, JSON.stringify(next));
     this.journal = next; this.onChange?.();
   }
-  replay() { if (this.journal.events.length) this.publish(this.journal.events[0]); }
+  replay() { if (this.journal.events.length) this.publish(forWire(this.journal.events[0])); }
   hold(key: string, message?: Message) {
     const held = { ...this.journal.held };
     if (message) held[key] = { ...message, parent: held[key]?.parent ?? message.parent };

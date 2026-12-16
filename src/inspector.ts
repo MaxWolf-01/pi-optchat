@@ -110,7 +110,11 @@ export class Inspector implements Component, Focusable {
       else if (data === 'm') return this.finish('model');
       else if ((data === 'd' || matchesKey(data, 'delete')) && this.selected) {
         if (deleting === this.selected) this.remove(this.selected);
-        else this.confirmDelete = this.selected;
+        else {
+          const run = this.options.children.history.records.get(this.selected);
+          if (run?.connected && (run.machine || run.window) && isActiveRun(run)) this.notice = 'Complete or close this window before deleting it.';
+          else this.confirmDelete = this.selected;
+        }
       }
       else if (matchesKey(data, 'return') && this.selected) return this.finish({ open: this.selected });
     }
@@ -177,6 +181,7 @@ export class Inspector implements Component, Focusable {
     const inner = Math.max(1, width - 2);
     let title = `OptChat · ${profile} · ${pageNames[this.page]}`;
     let info: string, body: string[], hint: string;
+    const deleting = this.confirmDelete && children.history.records.get(this.confirmDelete);
     if (this.page !== 'agents') {
       const lines = this.page === 'usage' ? this.usageLines(inner) : this.activityLines(inner); this.lineCount = lines.length;
       this.scroll = Math.max(0, Math.min(this.scroll, lines.length - this.height));
@@ -193,7 +198,7 @@ export class Inspector implements Component, Focusable {
       const rows = list.slice(this.top, this.top + this.height).map(run => {
         const live = children.live(run.id), tools = live ? [...live.tools.values()].map(t => t.name).join(', ') : '';
         const status = live ? `${run.state === 'stopping' ? 'stopping' : run.state === 'waiting' ? 'waiting for children' : run.state === 'paused' ? 'interrupted · waiting for you' : tools || (live.streaming ? 'responding' : 'working')} · ${elapsed(Date.now() - live.updated)} ago` : isHandingOff(run) ? 'handing off' : run.state;
-        return { run, task: `${'  '.repeat(run.depth - 1)}${run.parentId ? '↳ ' : ''}${agentLabel(run)}`, status, time: elapsed((run.ended ?? Date.now()) - run.started) };
+        return { run, task: `${'  '.repeat(run.depth - 1)}${run.parentId ? '↳ ' : ''}${agentLabel(run)}`, status: run.machine ? `${status} · ${oneLine(run.machine)}` : status, time: elapsed((run.ended ?? Date.now()) - run.started) };
       });
       // Columns: task (flexible) · status · duration (right-aligned); status yields first on narrow screens.
       const timeWidth = Math.max(0, ...rows.map(r => r.time.length));
@@ -208,11 +213,11 @@ export class Inspector implements Component, Focusable {
       });
       if (!body.length) body.push(color('muted', 'No agents yet. Ask the main agent to delegate a task.'));
       info = `${list.filter(isActiveRun).length} active · ${list.length} saved${list.length ? ` · ${cursor + 1}/${list.length}` : ''}`;
-      hint = this.confirmDelete ? `Press d again to ${children.live(this.confirmDelete) ? 'stop and delete' : 'delete'} this agent and the agents it started`
+      hint = deleting ? `Press d again to ${isActiveRun(deleting) ? 'stop and delete' : 'delete'} this agent and the agents it started`
         : this.notice || '↑↓ select · Enter open · m model · d delete · Tab usage · Esc close';
     }
     title = fit(title, Math.max(1, inner - visibleWidth(info) - 2));
-    const tone = this.page !== 'agents' ? 'dim' : this.confirmDelete ? 'warning' : this.notice ? 'error' : 'dim';
+    const tone = this.page !== 'agents' ? 'dim' : deleting ? 'warning' : this.notice ? 'error' : 'dim';
     const footer = wrapTextWithAnsi(hint, inner).map(line => color(tone, line));
     this.hintLines = footer.length;
     const rule = color('border', '─'.repeat(Math.max(1, width)));

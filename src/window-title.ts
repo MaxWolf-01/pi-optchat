@@ -10,7 +10,7 @@ import { splitChildTask, textContent, viewEnd } from './core/messages.ts';
 import { noteLimits, noteRefusal } from './limits.ts';
 import type { ModelChoice } from './profiles.ts';
 import { HANDOFF_REQUEST, windowTitlePrompt } from './prompts.ts';
-import { runMessages } from './runs.ts';
+import { requireLocal, runMessages } from './runs.ts';
 import { parseSkillBlocks } from './skill-tokens.ts';
 import { MAIN_GUIDANCE, typedText } from './transcript.ts';
 import type { WindowTitleOptions } from './window-client.ts';
@@ -107,6 +107,7 @@ export function createWindowTitler(children: Children, registry: ModelRegistry, 
   return async (id: string, { mode, previousTitle }: WindowTitleOptions, disconnected: AbortSignal) => {
     const run = children.history.records.get(id);
     if (!run?.connected) throw new Error('Expected a connected conversation in this profile');
+    requireLocal(run);
     if (mode === 'initial' && run.title) return run.title;
     if (pending.has(id)) throw new Error('Already generating a title for this conversation');
     const selected = choice(), model = registry.find(selected.provider, selected.model);

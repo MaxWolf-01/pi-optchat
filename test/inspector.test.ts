@@ -96,6 +96,16 @@ test('d twice deletes the selected agent and the agents it started; any other ke
     assert.match(selected(), /Task gone-child/);
     await until(() => !children.history.records.has('gone'));
     assert.match(selected(), /Task newest/);
+    const remote = children.project('lab', { id: 'deadbeef', task: 'Build', cwd: dir, model: 'test', thinking: 'high',
+      parentSession: 'parent', depth: 1, started: Date.now(), state: 'running', guidance: [] });
+    inspector.handleInput('\x1b[H');
+    assert.match(selected(), /running · lab/);
+    inspector.handleInput('d');
+    assert.match(footer(), /stop and delete/);
+    inspector.handleInput('x');
+    children.project('lab', { ...remote, connected: true });
+    inspector.handleInput('d');
+    assert.match(footer(), /Complete or close this window/);
   } finally { inspector.dispose(); await children.close(); await memory.close(); removeDir(dir); }
 });
 

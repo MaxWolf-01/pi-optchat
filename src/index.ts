@@ -1,5 +1,5 @@
 import { execFile } from 'node:child_process';
-import { existsSync, readFileSync, writeSync } from 'node:fs';
+import { existsSync, readFileSync, realpathSync, writeSync } from 'node:fs';
 import { join, resolve } from 'node:path';
 import { hostname } from 'node:os';
 import { getSupportedThinkingLevels, type AssistantMessage } from '@earendil-works/pi-ai';
@@ -13,7 +13,7 @@ import { storeFor } from './store.ts';
 import { createCompressor } from './compactor.ts';
 import { applyConfig, createProfile, describeOwner, holdProfile, isWindows, lastProfile, listProfiles, loadConfig, memoryDirectory, profilePath, readInstructions, type ModelChoice, rememberProfile, saveInstructions, ProfileBusyError, type ConfigPatch, type ProfileConfig } from './profiles.ts';
 import { allowSearch, CONTINUITY, IMPORT_GUIDANCE, SEARCH_DOC, TURN_REFRESHED, VIEW_DOC } from './core/prompts.ts';
-import { MASTER, modelsHint } from './prompts.ts';
+import { MASTER, machinesHint, modelsHint } from './prompts.ts';
 import { cachePayload, record } from './core/cache.ts';
 import { saveImages } from './images.ts';
 import { asUser, atWork, buildContext, logMessage, previousExchange, refreshFraction, REPORT_TYPE, RUN_BOUNDARY, textContent, typedText } from './transcript.ts';
@@ -47,6 +47,11 @@ import { showModelPicker, showSettings } from './settings-page.ts';
 import { showMenu } from './menu.ts';
 
 const binding = 'optchat.profile', workerBinding = 'optchat.worker-workspace';
+// Worker session bindings identify a workspace, not the symlink used to reach it.
+function workspacePath(dir: string) {
+  const path = resolve(dir);
+  try { return realpathSync.native(path); } catch { return path; }
+}
 /** The profile a session is bound to; the latest binding wins. */
 function boundProfile(entries: readonly FileEntry[]) {
   const saved = entries.findLast((e): e is CustomEntry => e.type === 'custom' && e.customType === binding);
@@ -371,7 +376,7 @@ export default function optchat(pi: ExtensionAPI) {
         if (ctx.mode !== 'rpc' || typeof windowDir !== 'string' || !windowDir.trim() || workspace !== undefined || pi.getFlag('optchat-agent') !== undefined)
           throw new Error('--optchat-worker-window needs an RPC workspace and cannot run with --optchat-worker or --optchat-agent.');
         // A display name is not an identity: only a session we bound to this workspace may bring history.
-        const dir = resolve(windowDir);
+        const dir = workspacePath(windowDir);
         if ((populated || savedWorker) && savedWorker?.data !== dir)
           throw new Error('This session does not belong to this worker workspace. Open a fresh session.');
         if (rpcWindow?.session === ctx.sessionManager.getSessionId()) return;
@@ -382,7 +387,7 @@ export default function optchat(pi: ExtensionAPI) {
       if (savedWorker) throw new Error('This session belongs to a worker workspace. Reopen it with --optchat-worker-window.');
       if (workspace !== undefined) {
         if (ctx.mode !== 'rpc' || typeof workspace !== 'string' || !workspace.trim() || flag !== undefined) throw new Error('--optchat-worker needs an RPC workspace, not a profile.');
-        worker ??= await serveWorker(workspace, ctx.cwd, ctx.modelRegistry, text => ctx.ui.notify(text, 'error'), { builtins: () => loadedBuiltins(pi) });
+        worker ??= await serveWorker(workspacePath(workspace), ctx.cwd, ctx.modelRegistry, text => ctx.ui.notify(text, 'error'), { builtins: () => loadedBuiltins(pi) });
         return;
       }
       if (boundName && typeof flag === 'string' && flag !== boundName) throw new Error(`Session belongs to ${boundName}; cannot resume it as ${flag}.`);
@@ -471,6 +476,10 @@ export default function optchat(pi: ExtensionAPI) {
   pi.on('session_before_switch', (event, ctx) => blockSwitch(event.reason === 'new' ? '/new' : '/resume', ctx));
   pi.on('session_before_fork', (event, ctx) => blockSwitch(event.position === 'at' ? '/clone' : '/fork', ctx));
   pi.on('input', async (event, ctx) => {
+    if (worker) {
+      ctx.ui.notify('This OptChat worker cannot accept direct prompts. Open a worker window instead.', 'error');
+      return { action: 'handled' };
+    }
     if (joined) {
       try {
         if (event.images?.length) throw new Error('Joining a running profile accepts text only; provide a file path for the agent to read.');
@@ -519,7 +528,7 @@ export default function optchat(pi: ExtensionAPI) {
     // Pi's own prompt sections (AGENTS.md files, skills, cwd) stay; the profile's instructions go last.
     syncSearch(a.config);
     event.systemPromptOptions.customPrompt = allowSearch(`${MASTER}\n\n${modelsHint(a.config.subagent)}\n\n${VIEW_DOC}${a.config.previousExchange ? CONTINUITY : ''}${a.config.memorySearch ? SEARCH_DOC : ''}`, a.config.memorySearch);
-    event.systemPromptOptions.sections.instructions = `${readInstructions(a.dir)}\n\n${IMPORT_GUIDANCE}`;
+    event.systemPromptOptions.sections.instructions = [readInstructions(a.dir), IMPORT_GUIDANCE, machinesHint(a.children.remote?.machines)].filter(Boolean).join('\n\n');
     refreshContextFiles(event.systemPromptOptions);
   });
   const DUPLICATE_REPORT = '(duplicate report, already delivered)';

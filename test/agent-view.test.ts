@@ -1,4 +1,4 @@
-import { test } from 'node:test';
+import { test, type TestContext } from 'node:test';
 import assert from 'node:assert/strict';
 import { mkdtempSync } from 'node:fs';
 import { tmpdir } from 'node:os';
@@ -213,4 +213,62 @@ test('main-chat images are hidden under the agent view and come back after', asy
   overlay.hide();
   assert.match(await frame(), /IMAGE_BYTES/);
   tui.stop();
+});
+
+async function projectedView(t: TestContext, connected = false) {
+  const dir = mkdtempSync(join(tmpdir(), 'optchat-agent-view-'));
+  const memory = new Memory(dir, async input => input.source.slice(0, 100), () => {});
+  const runtime = await ModelRuntime.create({ authPath: join(dir, 'auth.json'), modelsPath: null, refreshOnCreate: false });
+  const children = new Children(memory, new ModelRegistry(runtime), () => ({ provider: 'test', model: 'test', thinking: 'high' }), () => '', async () => {}, () => {}, dir);
+  const run = children.project('lab', { connected, id: 'deadbeef', task: 'Build', cwd: dir, model: 'test', thinking: 'high',
+    parentSession: 'parent', depth: 1, started: Date.now(), state: 'running', guidance: [] });
+  const view = new AgentView({ id: run.id, children, tui: new TuiMainScreen(new OffscreenTerminal()), rows: () => 24,
+    redraw: () => {}, done: () => {}, color: (_tone, text) => text });
+  t.after(async () => { view.dispose(); await children.close(); await memory.close(); removeDir(dir); });
+  const type = (keys: string) => { for (const key of keys) view.handleInput(key); };
+  return { children, run, type, text: () => plain(view.render(100)) };
+}
+
+test('a projected agent takes guidance and stop requests without a local Pi session', async t => {
+  const { children, run, type, text } = await projectedView(t);
+  const tell = t.mock.method(children, 'tell', async () => 'Sent'), stop = t.mock.method(children, 'stop', async () => {});
+  assert.match(text(), /lab · running/);
+  assert.doesNotMatch(text(), /Ended|Ctrl\+C interrupt|edit queued/);
+  type('x\r');
+  assert.deepEqual(tell.mock.calls[0].arguments, [run.id, 'x', 'user']);
+  type('\x18');
+  assert.match(text(), /Press Ctrl\+X again/);
+  type('\x18');
+  assert.deepEqual(stop.mock.calls[0].arguments, [run.id]);
+  children.project('lab', { ...run, state: 'completed', ended: Date.now() });
+  assert.match(text(), /Finished/);
+  assert.doesNotMatch(text(), /Ctrl\+X stop/);
+});
+
+test('a projected connected window takes input only in the original window', async t => {
+  const { children, type, text } = await projectedView(t, true);
+  const tell = t.mock.method(children, 'tell'), stop = t.mock.method(children, 'stop');
+  type('wrong window\r');
+  assert.equal(tell.mock.callCount(), 0);
+  assert.match(text(), /Read-only.*original window/);
+  assert.doesNotMatch(text(), /Ctrl\+X stop|Stopping/);
+  type('\x18\x18');
+  assert.match(text(), /Complete or close/);
+  assert.equal(stop.mock.callCount(), 0);
+});
+
+test('failed guidance restores the submitted text only if no newer draft exists', async t => {
+  const { children, type, text } = await projectedView(t);
+  let pending = Promise.withResolvers<string>();
+  t.mock.method(children, 'tell', () => pending.promise);
+  type('FIRST\rSECOND');
+  pending.reject(new Error('offline'));
+  await until(() => text().includes('Not sent: offline'));
+  assert.match(text(), /SECOND/);
+  assert.doesNotMatch(text(), /FIRST/);
+  pending = Promise.withResolvers<string>();
+  type('\x1bFIRST\r');
+  pending.reject(new Error('still offline'));
+  await until(() => text().includes('Not sent: still offline'));
+  assert.match(text(), /FIRST/);
 });

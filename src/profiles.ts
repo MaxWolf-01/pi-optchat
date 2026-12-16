@@ -145,11 +145,13 @@ function existingSocket(path: string): { stat: Stats; removable: true } | { remo
 /** Removes a dead socket left by a previous owner. */
 export function removeStaleSocket(path: string) { if (existingSocket(path)?.removable) unlinkSync(path); }
 
-/** Asks the current owner who holds the socket; nothing answering means the entry is stale, and a socket or pipe that is gone (ENOENT) means nobody holds it. */
-function readOwner(path: string) {
+type Probe = 'owner' | 'liveness';
+/** Only lock.sock sends an owner description. For other sockets a successful connection proves liveness. */
+function readOwner(path: string, probe: Probe = 'owner') {
   return new Promise<string | undefined>((resolve, reject) => {
     const socket = createConnection(path); let message = '';
     socket.setTimeout(1500, () => { socket.destroy(); reject(new Error('Profile lock did not respond; refusing to steal it.')); });
+    if (probe === 'liveness') socket.once('connect', () => { socket.destroy(); resolve('another Pi instance'); });
     socket.on('data', data => { message += data.toString(); });
     socket.on('end', () => resolve(message || 'another Pi instance'));
     socket.on('error', e => { if ('code' in e && (e.code === 'ECONNREFUSED' || e.code === 'ENOENT')) resolve(undefined); else reject(e); });
@@ -180,7 +182,7 @@ export async function lockProfile(dir: string, description: string) {
 }
 
 /** Bind exclusively before opening state. Only replace a socket if connecting confirms it is stale. */
-export async function bindSocket(server: Server, socketPath: string) {
+export async function bindSocket(server: Server, socketPath: string, probe: Probe = 'owner') {
   checkSocketPath(socketPath);
   const listen = () => new Promise<void>((resolve, reject) => {
     const failed = (error: Error) => { server.off('listening', ready); reject(error); };
@@ -192,7 +194,7 @@ export async function bindSocket(server: Server, socketPath: string) {
     if (!(error instanceof Error) || !('code' in error) || error.code !== 'EADDRINUSE') throw error;
     const before = existingSocket(socketPath);
     if (!before) throw new Error('Profile lock changed; try again.');
-    const owner = await readOwner(socketPath);
+    const owner = await readOwner(socketPath, probe);
     if (owner !== undefined) throw new ProfileBusyError(owner);
     // Nothing answered, so the entry is stale. POSIX leaves a file behind that can be removed; a Windows pipe disappears with its owner, so rebinding is the whole cleanup.
     if (before.removable) {

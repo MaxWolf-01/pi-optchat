@@ -9,6 +9,8 @@ import type { WindowTitleOptions } from './window-client.ts';
  * model, and the ids it knows from training drift, so the models tool is the only source for a named one. */
 export const modelsHint = ({ provider, model, thinking }: ModelChoice) =>
   `Subagents run ${provider}/${model} at thinking ${thinking}: leave a task's model and thinking unset for that. Set either one only when the user asks for it. A named model takes its id from models(), never from memory: your training may not know the newest ones, and a family without a version ("Opus", "GPT") means the newest one.`;
+export const machinesHint = (names?: string[]) => names?.length
+  ? `Configured machines for spawn (machine): ${JSON.stringify(names.toSorted())}. Use only when the user asks.` : '';
 export const MASTER = `You are OptChat, an AI agent that works for one user in a single chat that
 never ends. Each turn starts with the view below, followed by the user's new
 message.

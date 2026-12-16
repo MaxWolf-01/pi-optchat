@@ -518,6 +518,7 @@ test('Claude memories import each topic file once as a dated note, and an edited
   writeFileSync(join(alpha, 'session', 'session-memory', 'summary.md'), 'SESSION SUMMARY\n');
   const deploys = join(alpha, 'memory', 'feedback_deploys.md');
   writeFileSync(deploys, '---\nname: Deploys\ndescription: "Never deploy on \\"Fridays\\""\ntype: feedback\nmodified: 2026-03-04T05:06:07.000Z\n---\nWait until Monday.\n');
+  utimesSync(deploys, new Date(date), new Date(date)); // older than the frontmatter
   const pr = join(beta, 'memory', 'project_pr.md');
   writeFileSync(pr, '---\nname: PR status\ndescription: Tracking PR\nmetadata:\n  type: project\n---\nPR #7023 is open.\n');
   utimesSync(pr, new Date(date), new Date(date));
@@ -538,6 +539,11 @@ test('Claude memories import each topic file once as a dated note, and an edited
     writeFileSync(pr, readFileSync(pr, 'utf8').replace('is open', 'is merged'));
     const { added } = deduplicate(existing, await read());
     assert.equal(added.length, 1); assert.match(added[0].text, /PR #7023 is merged/); assert.ok(added[0].date > date, 'edited note is dated by the read, not the scan');
+    const later = new Date('2026-11-23T10:00:00.000Z');
+    writeFileSync(deploys, readFileSync(deploys, 'utf8') + 'Change approved on November 23.');
+    utimesSync(deploys, later, later);
+    assert.equal((await read())[0].date, later.toISOString(), 'edits after scanning take precedence over stale frontmatter');
+    assert.equal((await scanClaudeMemories(root)).conversations.find(c => c.file === deploys)?.date, later.toISOString());
   } finally { removeDir(root); }
 });
 

@@ -1,6 +1,6 @@
 import type { Api, AssistantMessage, Message, Model, Models, SimpleStreamOptions } from '@earendil-works/pi-ai';
-import { COMPACT, compaction, IMPORT_GUIDANCE, tooLong } from './prompts.ts';
-import { bytes, cut, NODE, Refused, type Compressor } from './memory.ts';
+import { COMPACT, compaction, IMPORT_GUIDANCE, summaryLimit, tooLong } from './prompts.ts';
+import { bytes, cut, NODE, Refused, withoutImportHeads, type Compressor } from './memory.ts';
 import { cachePayload, splitView } from './cache.ts';
 import { ref } from './images.ts';
 
@@ -90,6 +90,7 @@ export function createCompressor({ model: resolve, retryable, onUsage = () => {}
     let messages: Message[] = [task()];
     const view = splitView(input.context);
     const prefix = model.api === 'anthropic-messages' && view.length > 1 ? `${model.provider}/${model.id}/${thinking ?? 'off'}\n${view.slice(0, -1).join('')}` : undefined;
+    const reserved = Math.max(0, input.reservedBytes ?? 0), limit = summaryLimit(reserved);
     const tries: string[] = [];
     const ask = async () => {
       const warmed = prefix ? await gate(prefix, signal) : () => {};
@@ -123,17 +124,21 @@ export function createCompressor({ model: resolve, retryable, onUsage = () => {}
       // A reply cut off at the token limit, or one that calls a tool, is no summary: ask again.
       if (reply.stopReason === 'length' || reply.content.some(c => c.type === 'toolCall')) continue;
       // The compactions' view shows each line under its id+n| head, which a line can copy.
-      const line = reply.content.filter(c => c.type === 'text').map(c => c.text).join('').trim().replace(/^\d+\+\d+\|\s*/, '');
+      const text = reply.content.filter(c => c.type === 'text').map(c => c.text).join('').trim().replace(/^\d+\+\d+\|\s*/, '');
+      const line = reserved ? withoutImportHeads(text) : text;
       // Nor is one with no text at all, such as a reply that spends all its output thinking: ask again. 5 such replies are a refusal.
       if (!line) continue;
       tries.push(line);
       // A merge of two short lines can come back nearly as big as both, so a line must also shrink what it replaces; a line that
       // says what images show may be longer than the names it replaces.
-      if (bytes(line) <= accepted() && (images.length > 0 || bytes(line) < bytes(input.source))) break;
+      const size = bytes(line) + reserved;
+      if (size <= accepted() && (images.length > 0 || size < bytes(input.source))) break;
       messages.push(reply);
-      messages.push({ role: 'user', content: tooLong(bytes(line), cut(line)), timestamp: Date.now() });
+      messages.push({ role: 'user', content: tooLong(bytes(line), cut(line, limit), limit), timestamp: Date.now() });
     }
     if (!tries.length) throw new Refused('Compactor returned no whole line in 5 tries.');
-    return tries.reduce((a, b) => bytes(a) <= bytes(b) ? a : b);
+    const shortest = tries.reduce((a, b) => bytes(a) <= bytes(b) ? a : b);
+    const room = Math.max(limit, accepted() - reserved);
+    return reserved && bytes(shortest) > room ? cut(shortest, room) : shortest;
   };
 }

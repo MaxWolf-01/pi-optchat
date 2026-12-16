@@ -282,7 +282,7 @@ export async function scanClaudeMemories(root = join(homedir(), '.claude/project
         const [info, content] = await Promise.all([stat(file), readFile(file, { encoding: 'utf8', signal })]);
         const { fields } = frontmatter(content);
         conversations.push({ source: 'claude-memory', id: `${dir}/${name}`, file, project, size: info.size,
-          title: fields.get('name') ?? basename(name, '.md'), date: timestamp(fields.get('modified'), info.mtime.toISOString()) });
+          title: fields.get('name') ?? basename(name, '.md'), date: memoryDate(fields, info.mtime) });
       } catch (error) {
         signal?.throwIfAborted();
         if (!missingSource(error)) throw error;
@@ -329,6 +329,11 @@ function unquote(value: string): string {
   if (/^'.*'$/.test(value)) return value.slice(1, -1).replaceAll("''", "'");
   return value;
 }
+// Claude can edit the note without bumping metadata.modified. Both dates are UTC ISO strings.
+function memoryDate(fields: Map<string, string>, mtime: Date) {
+  const file = mtime.toISOString(), modified = timestamp(fields.get('modified'), file);
+  return modified > file ? modified : file;
+}
 async function readClaudeMemory(c: Conversation, signal?: AbortSignal): Promise<{ entries: ImportedEntry[]; warnings: string[] }> {
   let content: string, modified: Date;
   try { [content, { mtime: modified }] = await Promise.all([readFile(c.file, { encoding: 'utf8', signal }), stat(c.file)]); } catch (error) {
@@ -343,7 +348,7 @@ async function readClaudeMemory(c: Conversation, signal?: AbortSignal): Promise<
   // The whole file is the identity, so an edited memory arrives as a newer note and an unchanged one is skipped.
   const hash = digest(content);
   // Date the note from this read, not the earlier scan, in case Claude edited the file meanwhile.
-  const date = timestamp(fields.get('modified'), modified.toISOString());
+  const date = memoryDate(fields, modified);
   return { warnings: [], entries: [{ kind: 'note', date,
     origin: { source: c.source, conversation: c.id, message: hash.slice(0, 16), title: name, project: c.project },
     text: `[Claude Code memory · project ${c.project}${type ? ` · type ${one(type)}` : ''} · ${name}]\n${description ? one(description) + '\n\n' : ''}${body.trim()}`,

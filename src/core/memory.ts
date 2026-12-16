@@ -18,9 +18,20 @@ export interface Origin { source: string; conversation: string; message: string;
 export interface Entry { i: number; kind: Kind; text: string; date: string; receipt?: string; origin?: Origin }
 /** A message as memory keeps it in RAM: its text stays in the store, and `Memory.text(i)` reads it. */
 export type Message = Omit<Entry, 'text'>;
+const importDay = (date: string) => /^\d{4}-\d{2}-\d{2}/.exec(date)?.[0];
+const importTag = (days?: string) => days ? `[IMP ${days}]` : '[IMP]';
 /** A message's head as the model reads it, in its leaf, zoom and search: its kind, after `[IMP <day>]` for imported history (#201).
  * The day costs 11 bytes, and in the A/B it kept dates in the summaries and saved most date() calls. */
-export const head = ({ kind, origin, date }: Pick<Message, 'kind' | 'origin' | 'date'>) => origin ? `[IMP ${date.slice(0, 10)}] ${kind}` : kind;
+export const head = ({ kind, origin, date }: Pick<Message, 'kind' | 'origin' | 'date'>) => {
+  if (!origin) return kind;
+  const assistant = kind === 'talk' ? ` (${origin.source})` : '';
+  return `${importTag(importDay(date))} ${kind}${assistant}`;
+};
+// Models often copy the child lines' import heads, even inside a merge. Only the log dates the summary.
+// In prose, undated tags such as “fixed [IMP] dates” can be the subject of the message.
+export const withoutImportHeads = (line: string) => line
+  .replace(/^(?:\[(?:IMP(?: [^\]\n]*)?|\+ live)\]\s*)+/gm, '')
+  .replace(/\[IMP \d[^\]\n]*\]\s*(?:\[\+ live\]\s*)?/g, '').trim();
 export interface Part { l: number; i: number }
 /** A summary node as stores save it. `size` is its line's bytes in a view. */
 export interface Summary extends Part { text: string; size: number }
@@ -29,8 +40,8 @@ export type Node = Omit<Summary, 'text'>;
 /** `part` is the node to build: a message's leaf, or the merge of its two halves. `call` is the tool call a tool result's leaf
  * answers, raw, since its own line is often not built yet (#153). `images` are the kept images a leaf's `source` names, with
  * those names, in order (none for a merge): a message with any is compressed even when short, since its line is all that merges
- * will ever know of them. */
-export interface Compression { context: string; source: string; part: Part; historical?: boolean; call?: { i: number; text: string }; images: { name: string; image: ImageContent }[] }
+ * will ever know of them. `reservedBytes` is the space memory needs for the import header it adds to a summary. */
+export interface Compression { context: string; source: string; part: Part; historical?: boolean; reservedBytes?: number; call?: { i: number; text: string }; images: { name: string; image: ImageContent }[] }
 export type Compressor = (input: Compression, signal: AbortSignal) => Promise<string>;
 /** A compressor throws this when the model itself gives no line for an input (a refusal, 5 cut-off or empty replies):
  * asked again it fails alike, so the node keeps the start of its source instead of being retried forever (#193). */
@@ -45,8 +56,8 @@ const encoder = new TextEncoder(), decoder = new TextDecoder('utf-8', { ignoreBO
 export const bytes = (s: string) => encoder.encode(s).length;
 const UNBUILT_BYTES = bytes(UNBUILT);
 export const flat = (s: string) => s.replace(/[\r\n]+/g, ' ');
-/** The first NODE bytes, without a split character at the end. */
-export const cut = (s: string) => decoder.decode(encoder.encode(s).subarray(0, NODE)).replace(/\uFFFD+$/, '');
+/** The first `limit` bytes, without a split character at the end. */
+export const cut = (s: string, limit = NODE) => decoder.decode(encoder.encode(s).subarray(0, limit)).replace(/\uFFFD+$/, '');
 const lineBytes = (s: string) => bytes(flat(s));
 const notice = (omitted: number) => `\n[${omitted} characters omitted; head and tail retained]\n`;
 const VIEW_OPEN = '<chat>\n';
@@ -366,6 +377,22 @@ export class Memory {
   }
   /** Nothing is being built, nothing more can start, and something failed: only a retry can make progress. */
   private get stalled() { return this.busy.size === 0 && !this.scheduled && this.retryAt.size > 0; }
+  // Conversation order need not be date order. Only imported messages contribute to the range.
+  private importHeader(part: Part) {
+    let first = '', last = '', imported = false, live = false;
+    for (let i = start(part), stop = end(part); i < stop; i++) {
+      const entry = this.root[i];
+      if (!entry.origin) { live = true; continue; }
+      imported = true;
+      const day = importDay(entry.date);
+      if (!day) continue;
+      if (!first || day < first) first = day;
+      if (day > last) last = day;
+    }
+    if (!imported) return '';
+    const range = first === last ? first : `${first}..${last}`;
+    return `${importTag(range)} ${live ? '[+ live] ' : ''}`;
+  }
   private async build(part: Part) {
     const source = part.l === 0 ? `${head(this.root[part.i])}: ${this.text(part.i)}`
       : [0, 1].map(offset => this.line({ l: part.l - 1, i: 2 * part.i + offset })).join('\n');
@@ -377,15 +404,23 @@ export class Memory {
     // Only the images whose names the compactor gets: a huge message's cut middle sends neither.
     const images = part.l === 0 && !this.copiesMemory(part.i) ? await namedImages(this.store, input) : [];
     const short = bytes(source) <= NODE;
+    // Verbatim leaves and short joins already have the individual messages' heads.
+    const summarize = !short || images.length > 0;
+    const header = summarize ? this.importHeader(part) : '';
     let text = source;
-    if (!short || images.length) try {
-      text = (await this.compress({ context: this.compactionView(part), source: input, part, images,
-        historical: this.root.slice(start(part), end(part)).some(entry => !!entry.origin),
-        ...(call !== undefined ? { call: { i: call, text: cap(`tool: ${this.text(call)}`, 4000) } } : {}) }, this.controller.signal)).trim();
-      if (!text) throw new Refused('Compactor returned an empty summary.');
+    if (summarize) try {
+      text = await this.compress({ context: this.compactionView(part), source: input, part, images,
+        historical: !!header, reservedBytes: bytes(header),
+        ...(call !== undefined ? { call: { i: call, text: cap(`tool: ${this.text(call)}`, 4000) } } : {}) }, this.controller.signal);
+      // A short flattened join or a leaf with unseen images can come back verbatim, individual heads intact.
+      if (text !== input) {
+        text = text.trim();
+        if (header) text = header + withoutImportHeads(text);
+      }
+      if (!text || text === header) throw new Refused('Compactor returned an empty summary.');
     } catch (error) {
       if (!(error instanceof Refused) || this.stopped) throw error;
-      text = short ? source : cut(`${CLIPPED} ${flat(mergeSource)}`);
+      text = short ? source : cut(`${header}${CLIPPED} ${flat(header ? withoutImportHeads(mergeSource) : mergeSource)}`);
       this.warn(`Compactor ${start(part)}+${2 ** part.l}: ${error.message} (kept its start instead)`);
     }
     if (this.stopped) return;

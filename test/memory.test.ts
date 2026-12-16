@@ -1024,3 +1024,72 @@ test('placeView puts the view at its anchored request, else at the newest one, a
   assert.ok(text(kept.messages[1]).includes('VIEW') && !text(kept.messages[2]).includes('VIEW'));
   assert.equal(placeView([user('three', 3)], 'VIEW', 2).anchor, 3, 'an anchor compacted away moves to the newest request');
 });
+
+test('import summaries date the imported messages, not the surrounding chat or the model’s guesses', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'optchat-test-'));
+  const origin = { source: 'claude', conversation: 'c', message: 'm', title: 'Old chat' };
+  const body = 'é'.repeat(225); // each long answer forces the next merge to compact
+  const calls: Compression[] = [];
+  const memory = new Memory(dir, async input => {
+    calls.push(input);
+    return `[IMP 2025-01-01] answer [IMP 2024-02-02] ${body}`;
+  });
+  try {
+    memory.append('user', 'Q'.repeat(600), '2026-11-23T08:00:00Z', undefined, origin);
+    memory.append('talk', 'A'.repeat(600), '2026-12-01T08:00:00Z', undefined, origin);
+    memory.append('talk', 'Earlier', '2026-10-02T08:00:00Z', undefined, { ...origin, source: 'codex' });
+    memory.append('user', 'Current question', '2027-01-01T09:30:00Z');
+    await memory.settle(AbortSignal.timeout(5000), 'tree');
+    const answer = calls.find(c => !c.part.l && c.part.i === 1)!;
+    assert.match(answer.source, /^\[IMP 2026-12-01\] talk \(claude\): A/);
+    assert.equal(memory.summary({ l: 0, i: 1 }), `[IMP 2026-12-01] answer ${body}`);
+    assert.equal(memory.summary({ l: 1, i: 0 }), `[IMP 2026-11-23..2026-12-01] answer ${body}`);
+    assert.equal(memory.summary({ l: 1, i: 1 }), '[IMP 2026-10-02] talk (codex): Earlier\nuser: Current question');
+    const header = '[IMP 2026-10-02..2026-12-01] [+ live] ';
+    assert.equal(calls.find(c => c.part.l === 2)?.reservedBytes, bytes(header));
+    assert.equal(memory.summary({ l: 2, i: 0 }), `${header}answer ${body}`);
+  } finally { await memory.close(); removeDir(dir); }
+});
+
+test('a verbatim join that fits after flattening CRLF keeps each imported date and its trailing space', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'optchat-test-'));
+  const origin = { source: 'claude', conversation: 'c', message: 'm', title: 'Old chat' };
+  const memory = new Memory(dir, async input => input.source);
+  try {
+    memory.append('user', 'a\r\n'.repeat(80), '2026-01-01', undefined, origin);
+    memory.append('user', 'b\r\n'.repeat(80), '2026-01-02', undefined, origin);
+    await memory.settle(AbortSignal.timeout(5000), 'tree');
+    assert.equal(memory.summary({ l: 1, i: 0 }), `[IMP 2026-01-01] user: ${'a '.repeat(80)}\n[IMP 2026-01-02] user: ${'b '.repeat(80)}`);
+  } finally { await memory.close(); removeDir(dir); }
+});
+
+test('a header-only reply falls back to the start of both imported lines under one correct header', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'optchat-test-'));
+  const origin = { source: 'claude', conversation: 'c', message: 'm', title: 'Old chat' };
+  const memory = new Memory(dir, async () => '[IMP 2025-01-01]', () => {});
+  try {
+    memory.append('user', 'a'.repeat(260), 'undated', undefined, origin);
+    memory.append('user', 'b'.repeat(260), '2026-01-02', undefined, origin);
+    await memory.settle(AbortSignal.timeout(5000), 'tree');
+    const expected = `[IMP 2026-01-02] (not summarized: zoom it) user: ${'a'.repeat(260)} user: ${'b'.repeat(260)}`;
+    assert.equal(memory.summary({ l: 1, i: 0 }), expected.slice(0, NODE));
+  } finally { await memory.close(); removeDir(dir); }
+});
+
+test('an undated import stays historical in a mixed merge, without erasing literal tags in prose', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'optchat-test-'));
+  const origin = { source: 'claude', conversation: 'c', message: 'm', title: 'Old chat' };
+  const prose = 'fixed [IMP] dates, [IMP <day>] docs and [+ live] tag';
+  const calls: Compression[] = [];
+  const memory = new Memory(dir, async input => {
+    calls.push(input);
+    return `[IMP 2025-01-01] [+ live] ${prose} [IMP 2024-01-01] [+ live] yesterday`;
+  });
+  try {
+    memory.append('user', 'a'.repeat(260), '', undefined, origin);
+    memory.append('user', 'b'.repeat(260), '2026-01-02');
+    await memory.settle(AbortSignal.timeout(5000), 'tree');
+    assert.equal(calls[0].historical, true);
+    assert.equal(memory.summary({ l: 1, i: 0 }), `[IMP] [+ live] ${prose} yesterday`);
+  } finally { await memory.close(); removeDir(dir); }
+});

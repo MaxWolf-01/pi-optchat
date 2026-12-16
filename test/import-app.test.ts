@@ -280,14 +280,14 @@ test('estimate counts the compactor calls Memory makes: short pairs join for fre
 test('estimate counts the provider calls of multiline messages, whose lines merges send flattened', async () => {
   const dir = temp('oc-import-crlf-');
   let provided = 0;
-  // The real compactor on a stub provider that answers with a NODE-byte line: it calls the provider only for a merge whose flattened
+  // The real compactor on a stub that answers with a NODE-byte line including the import head: it calls the provider only for a merge whose flattened
   // source passes NODE bytes, though Memory hands it any whose raw source does.
   const compress = createCoreCompressor({ retryable: () => false, model: () => ({
     model: { id: 'compactor', name: 'compactor', api: 'openai-completions', provider: 'host', baseUrl: 'https://invalid.local', reasoning: false,
       input: ['text'], cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 }, contextWindow: 200000, maxTokens: 1000 },
     stream: model => {
       provided++;
-      const stream = createAssistantMessageEventStream(), message: AssistantMessage = { role: 'assistant', content: [{ type: 'text', text: 'x'.repeat(NODE) }],
+      const stream = createAssistantMessageEventStream(), message: AssistantMessage = { role: 'assistant', content: [{ type: 'text', text: '[IMP 2026-03-01] '.padEnd(NODE, 'x') }],
         api: model.api, provider: model.provider, model: model.id, timestamp: Date.now(), stopReason: 'stop', usage: emptyUsage() };
       stream.push({ type: 'done', reason: 'stop', message }); stream.end();
       return stream;

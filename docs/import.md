@@ -34,7 +34,7 @@ The preview shows rough source tokens (each message counted up to the 100,000 ch
 
 ## What gets imported
 
-User messages and final assistant replies, word for word, with their original dates, as in Victor's recipe. Each newly imported conversation gets one note ahead of its new messages, naming its source, title, project and days; a conversation with nothing new gets none, and a memory file is already a note. The model sees an imported message as `[IMP 2026-04-08] user: …`, rendered from its origin and date rather than stored in its text, so old requests are not treated as new instructions and the text keeps its whole 512-byte line.
+User messages and final assistant replies, word for word, with their original dates, as in Victor's recipe. Each newly imported conversation gets one note ahead of its new messages, naming its source, title, project and days; a conversation with nothing new gets none, and a memory file is already a note. The model sees an imported message as `[IMP 2026-04-08] user: …` or `[IMP 2026-04-08] talk (claude): …`, rendered from its origin and date rather than stored in its text. Short messages keep their own labels. When a summary is written, OptChat adds the day or range (e.g. `[IMP 2026-04-08..2026-04-11]`) from the imported messages it covers, within the summary budget. `[+ live]` means that summary also includes messages from this chat; those dates don't enter the range.
 
 Older imports stored a `[Historical …]` header line in each message's text. Loading a profile drops it, so zoom, search and new summaries see the `[IMP <day>]` form; summaries already built keep their wording. The next import of any kind writes those messages into the new memory without their header, a quiet one-off migration. A paused import started before upgrading won't resume (its staged messages still have the header): discard it and start it again.
 
@@ -56,7 +56,7 @@ Also:
 
 ## Claude Code memories
 
-The auto-memory topic files in `~/.claude/projects/*/memory/` (not `MEMORY.md`, which only indexes them), picked by project. Each file becomes one dated note in the memory tree, not part of the prompt. An edited file comes in again as a newer note.
+The auto-memory topic files in `~/.claude/projects/*/memory/` (not `MEMORY.md`, which only indexes them), picked by project. Each file becomes one dated note in the memory tree, not part of the prompt. An edited file comes in again as a newer note. Its date is the later of `modified` in the frontmatter and the file’s modification time.
 
 ## Duplicates
 

@@ -10,7 +10,7 @@ import { checkPatch, loadConfig, lockProfile, patchConfigFile, ProfileBusyError,
  * and `handoff` ends it with the handoff it wrote. A window that drops its connection without one ended without /complete.
  * Its `spawn`, `tell` and `models` are its agent's tools, run here; its subagents' reports come back as `message` events. */
 const ACTIONS = ['list-agents', 'attach', 'start', 'say', 'tell-main', 'answer', 'interrupt', 'stop', 'resume', 'withdraw', 'complete', 'register', 'handoff', 'configure', 'resume-cut-off', 'spawn', 'spawn-machine', 'zoom', 'tell', 'models', 'completing',
-  'import-start', 'import-start-model', 'import-pause', 'import-resume', 'import-resume-model', 'import-discard'] as const;
+  'generate-title', 'import-start', 'import-start-model', 'import-pause', 'import-resume', 'import-resume-model', 'import-discard'] as const;
 export type Action = typeof ACTIONS[number];
 const isAction = (value: unknown): value is Action => ACTIONS.some(action => action === value);
 /** An app's import requests: pi-optchat/files' startImport (with its selection) and controlImport. */
@@ -171,6 +171,15 @@ export async function attachAgent(profileDirectory: string, id: string, event: (
   };
 }
 export type AttachedAgent = Awaited<ReturnType<typeof attachAgent>>;
+
+export interface WindowTitleOptions { mode: 'initial' | 'regenerate'; previousTitle?: string }
+/** Ask the profile owner to name a connected conversation from its saved transcript. Returns the saved title, or
+ * undefined if there is no usable evidence or title. A failed request leaves the existing title alone. */
+export async function generateWindowTitle(profileDirectory: string, id: string, options: WindowTitleOptions) {
+  const connection = await connectWindow(profileDirectory, () => {}, () => {});
+  try { return await connection.request('generate-title', JSON.stringify({ ...options, id })); }
+  finally { connection.close(); }
+}
 
 /**
  * Resumes the subagents the profile's last Pi close or crash cut off, in the Pi that owns it now, and tells its main agent once,

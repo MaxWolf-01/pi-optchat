@@ -2,7 +2,7 @@ import { execFile } from 'node:child_process';
 import { existsSync, readFileSync, writeSync } from 'node:fs';
 import { join } from 'node:path';
 import { hostname } from 'node:os';
-import { getSupportedThinkingLevels } from '@earendil-works/pi-ai';
+import { getSupportedThinkingLevels, type AssistantMessage } from '@earendil-works/pi-ai';
 import type { AgentMessage } from '@earendil-works/pi-agent-core';
 import { parseArgs, parseSessionEntries, type ExtensionAPI, type ExtensionContext, type ExtensionCommandContext, type CustomEntry, type FileEntry, type SessionStartEvent } from '@earendil-works/pi-coding-agent';
 import { Type } from 'typebox';
@@ -36,6 +36,7 @@ import { UsageLedger } from './usage.ts';
 import { agentLabel, oneLine, showInspector, type InspectorPage } from './inspector.ts';
 import { showAgentView } from './agent-view.ts';
 import { inspectorShortcut, mountNavigation } from './navigation.ts';
+import { createWindowTitler } from './window-title.ts';
 import { joinHeadless, serveWindows } from './window-bridge.ts';
 import { listAttachableAgents, type ImportAction } from './window-client.ts';
 import { openConnectedWindow, registerConnectedRenderer } from './connected-window.ts';
@@ -284,26 +285,29 @@ export default function optchat(pi: ExtensionAPI) {
       const config = loadConfig(dir);
       const sessionId = ctx.sessionManager.getSessionId();
       const usage = new UsageLedger(dir);
+      const account = (message: AssistantMessage) => usage.compression(message, 'compactor', sessionId);
       usage.backfill(ctx.sessionManager.getEntries(), sessionId);
       const reports = new PendingReports(dir);
-      const memory = await Memory.open(memoryDirectory(dir), createCompressor(ctx.modelRegistry, () => config.compactor, { onUsage: message => {
-        usage.compression(message, 'compactor', sessionId);
-      }, limits: dir, accepted: () => config.summaryAcceptBytes }), { warn: warning => ctx.ui.notify(warning, 'error'), jobs: config.jobs });
+      const memory = await Memory.open(memoryDirectory(dir), createCompressor(ctx.modelRegistry, () => config.compactor, {
+        onUsage: account, limits: dir, accepted: () => config.summaryAcceptBytes,
+      }), { warn: warning => ctx.ui.notify(warning, 'error'), jobs: config.jobs });
       openingMemory = memory;
       const inbox = new Inbox(dir);
       const recovered = pendingImport(dir) ? 0 : inbox.recover(memory);
       if (recovered) ctx.ui.notify(`Recovered ${recovered} unanswered inputs into ${name}'s memory. Ask to continue them when ready.`, 'info');
       const children = new Children(memory, ctx.modelRegistry, () => config.subagent, () => `${readInstructions(dir)}\n\n${IMPORT_GUIDANCE}`,
         deliverReport, text => ctx.ui.notify(text, 'error'), dir, { parentSession: sessionId, usage, limits: dir, builtins: () => loadedBuiltins(pi), settings: () => config, hold: (batch, texts) => reports.hold(batch, texts),
-          summarizeHandoff: createHandoffSummarizer(ctx.modelRegistry, () => config.compactor, message => usage.compression(message, 'compactor', sessionId), undefined, dir) });
+          summarizeHandoff: createHandoffSummarizer(ctx.modelRegistry, () => config.compactor, account, undefined, dir) });
       reports.recover(memory);
       rememberProfile(name);
       active = { name, session: sessionId, dir, config, memory, inbox, reports, children, usage, unlock }; fault = undefined; idle = () => ctx.isIdle();
       await restoreMain(ctx, active);
       if (ctx.mode === 'tui') unmountNavigation = mountNavigation(ctx, children, memory, shortcut, page => { void inspect(ctx, page); });
       // A one-shot run (`pi -p`, JSON) exits after its own prompt, which would end every conversation connected to it.
-      if (ctx.mode !== 'print' && ctx.mode !== 'json') closeWindows = await serveWindows(dir, children, () => !stopping && !importing && !pendingImport(dir), deliverReport, patch => configure(ctx, patch), (action, text) => {
-        const reply = importFromApp(ctx, action, text); replying.add(reply); return reply;
+      if (ctx.mode !== 'print' && ctx.mode !== 'json') closeWindows = await serveWindows(dir, children, () => !stopping && !importing && !pendingImport(dir), deliverReport, {
+        configure: patch => configure(ctx, patch),
+        generateTitle: createWindowTitler(children, ctx.modelRegistry, () => config.compactor, account, dir),
+        importer: (action, text) => { const reply = importFromApp(ctx, action, text); replying.add(reply); return reply; },
       });
       if (ctx.mode === 'tui' || ctx.mode === 'rpc') closeHome = await serveHome(dir, children, () => !stopping && !importing && !pendingImport(dir), text => ctx.ui.notify(text, 'error'));
       untitle = children.subscribe(() => { showTitle(ctx); status(ctx); }); showTitle(ctx);

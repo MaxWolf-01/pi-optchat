@@ -10,6 +10,7 @@ import { record } from './core/cache.ts';
 import { checkPatch, checkSocketPath, isWindows, profileSocket, removeStaleSocket, type ConfigPatch } from './profiles.ts';
 import { runTranscript, textContent } from './transcript.ts';
 import { isActiveRun, isRemoteWindow, type RunInfo } from './runs.ts';
+import type { createWindowTitler } from './window-title.ts';
 import { HANDOFF_REQUEST } from './prompts.ts';
 import { connectWindow, isAssistant, isImportAction, wire, type Action, type ImportAction, type AttachableAgent, type LiveState, type WindowMessage } from './window-client.ts';
 import type { AssistantMessage, UserMessage } from '@earendil-works/pi-ai';
@@ -44,7 +45,11 @@ const fits = (value: unknown) => { try { return JSON.stringify(value).length < 1
 
 /** Call only while holding the profile lock. The owner hosts every child session. */
 export async function serveWindows(directory: string, children: Children, available: () => boolean,
-  report: (text: string) => Promise<void>, configure?: (patch: ConfigPatch) => void, importer?: (action: ImportAction, selection: string) => Promise<void>) {
+  report: (text: string) => Promise<void>, { configure, importer, generateTitle }: {
+    configure?: (patch: ConfigPatch) => void;
+    importer?: (action: ImportAction, selection: string) => Promise<void>;
+    generateTitle?: ReturnType<typeof createWindowTitler>;
+  } = {}) {
   const path = profileSocket(directory, 'windows'); checkSocketPath(path);
   removeStaleSocket(path); // A previous owner can no longer hold the profile lock.
   const ready = () => { if (!available()) throw new Error('Profile is importing or shutting down; try again when it is ready'); };
@@ -92,6 +97,14 @@ export async function serveWindows(directory: string, children: Children, availa
             try { patch = JSON.parse(frame.text ?? ''); } catch { patch = undefined; }
             checkPatch(patch);
             configure(patch);
+          } else if (frame.action === 'generate-title') {
+            if (child || !generateTitle) throw new Error('This connection cannot generate titles');
+            ready();
+            const request: unknown = JSON.parse(frame.text ?? '{}');
+            if (!record(request) || typeof request.id !== 'string' || (request.mode !== 'initial' && request.mode !== 'regenerate')
+              || (request.previousTitle !== undefined && typeof request.previousTitle !== 'string')) throw new Error('Invalid window title request');
+            const text = await generateTitle(request.id, { mode: request.mode, previousTitle: request.previousTitle }, controller.signal);
+            send({ kind: 'reply', id: frame.id, text }); return;
           } else if (frame.action === 'resume-cut-off') {
             // An RPC host's go-ahead for what interactive Pi does at every start (see index.ts).
             ready();

@@ -16,7 +16,7 @@ export { historyRoots, scanChatGPT, scanClaudeMemories, scanLocal, type Conversa
 export { previewImport, type ImportEstimate, type ImportPreview, type ImportSelection } from './import/plan.ts';
 export { readImport, type ImportMode, type ImportStatus } from './import/job.ts';
 export { controlImport, startImport } from './import/app.ts';
-export { attachAgent, resumeCutOff, updateConfig, type AttachedAgent, type LiveState, type LiveTool, type WindowEvent, type WindowMessage } from './window-client.ts';
+export { attachAgent, generateWindowTitle, resumeCutOff, updateConfig, type WindowTitleOptions, type AttachedAgent, type LiveState, type LiveTool, type WindowEvent, type WindowMessage } from './window-client.ts';
 /** What Pi itself uses to hold a profile and serve its agents, for an app's stand-in for Pi in its tests: the profile's lock (taken
  * with the description `profileOwner` reads back), the socket path, which is a named pipe on Windows, and the socket's framing. */
 export { describeOwner, lockProfile, profileSocket, removeStaleSocket } from './profiles.ts';

@@ -96,6 +96,7 @@
     "dist",
     "docs/*.md",
     "README.md",
+    "THIRD_PARTY_NOTICES.md",
     "LICENSE",
     "THIRD_PARTY_NOTICES.md"
   ]

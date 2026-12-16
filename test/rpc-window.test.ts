@@ -13,7 +13,7 @@ import { ROLE_STATUS, type Role } from '../src/rpc-window.ts';
 import { fixtureProvider, type Sent } from './fixtures/rpc-provider.ts';
 import { connectWindow, wire, type WindowEvent } from '../src/window-client.ts';
 import { removeDir } from './support.ts';
-import { readRuns } from '../src/run-record.ts';
+import { generateWindowTitle, readRun, readRuns, readUsage } from '../src/files.ts';
 import { HANDOFF_REQUEST } from '../src/prompts.ts';
 
 // Short paths: the profile's sockets have a ~103-byte limit on macOS.
@@ -159,6 +159,39 @@ test('an RPC session on a busy profile joins as a connected window: its own agen
     const turn = owner.sent.find(s => !s.last.startsWith('Compaction:') && s.messages.some(m => m.includes(`[${next.id}] User started`)))!;
     assert.match(turn.last, /Connected conversation interrupted/, 'and the model reads the handoff last');
   } finally { await window.close(); await owner.close(); }
+});
+
+test('title requests run beside a live window, then read only its own conversation across /complete', async () => {
+  const name = profile(), dir = profilePath(name), held = Promise.withResolvers<string>();
+  const owner = await rpc(name, undefined, 'rpc', true, request => request.startsWith('USER:') ? held.promise : undefined);
+  const window = await rpc(name);
+  try {
+    await window.ask('Fix the login redirect');
+    const first = window.role(); assert.ok(first?.role === 'window');
+    const title = generateWindowTitle(dir, first.id, { mode: 'initial' });
+    await until(() => owner.sent.some(s => s.last === 'USER:\nFix the login redirect'));
+    await assert.rejects(generateWindowTitle(dir, first.id, { mode: 'regenerate' }), /Already generating/);
+    await window.ask('Only on Safari');
+    await window.ask('/complete');
+    held.resolve('“[Safari login redirect.]”');
+    assert.equal(await title, 'Safari login redirect');
+    const saved = readRun(dir, first.id);
+    assert.equal(saved.title, 'Safari login redirect');
+    assert.equal(saved.state, 'completed');
+    assert.ok(saved.handoff?.delivered);
+    assert.ok(readUsage(dir).entries.some(entry => entry.role === 'compactor'));
+
+    await window.ask('Optimize the search index');
+    const next = window.role(); assert.ok(next?.role === 'window' && next.id !== first.id);
+    await generateWindowTitle(dir, next.id, { mode: 'regenerate', previousTitle: 'My manual name' });
+    const requests = () => owner.sent.filter(s => s.last.startsWith('USER:'));
+    assert.match(requests()[1].system, /My manual name/);
+    assert.equal(requests()[1].last, 'USER:\nOptimize the search index\n\nASSISTANT:\nReply: Optimize the search index');
+    await generateWindowTitle(dir, first.id, { mode: 'regenerate' });
+    assert.match(requests()[2].system, /Safari login redirect/);
+    assert.match(requests()[2].last, /Only on Safari/);
+    assert.doesNotMatch(requests()[2].last, /search index/);
+  } finally { held.resolve(''); await window.close(); await owner.close(); }
 });
 
 test('a terminal window\'s first message, like an RPC window\'s, reaches the main agent on its next turn without one of its own', async () => {

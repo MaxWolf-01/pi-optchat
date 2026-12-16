@@ -12,7 +12,7 @@ export type FinishReason = typeof finishReasons[number];
 export const isFinishReason = (value: unknown): value is FinishReason => finishReasons.some(reason => reason === value);
 export interface RunInfo {
   id: string; task: string; cwd: string; model: string; thinking: string;
-  /** The spawning agent's short label for the task, shown instead of it where there is room for one line. */
+  /** The spawning agent's short label for the task, or a generated title for a connected conversation. */
   title?: string;
   parentSession: string; sessionFile?: string; started: number; ended?: number;
   parentId?: string; depth: number;

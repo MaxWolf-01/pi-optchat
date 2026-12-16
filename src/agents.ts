@@ -34,6 +34,7 @@ import { HANDOFF_TIMEOUT, handoffText, withUndelivered, type HandoffEvidence } f
 import { DEFAULT_SETTINGS, type Settings } from './settings.ts';
 import { THINKING } from './profiles.ts';
 import { oneLine } from './inspector.ts';
+import type { WindowTitleOptions } from './window-client.ts';
 
 export interface LiveRun {
   session: AgentSession; info: RunInfo; updated: number; streaming?: AgentMessage;
@@ -265,6 +266,18 @@ export class Children {
   subscribe(listener: () => void) { this.listeners.add(listener); return () => { this.listeners.delete(listener); }; }
   private changed() { for (const listener of this.listeners) listener(); }
   private save(info: RunInfo) { this.history.save(info); this.changed(); }
+  /** Registration and handoff may replace the record while the model is answering. Never save a stale copy. */
+  saveWindowTitle(run: RunInfo, title: string, mode: WindowTitleOptions['mode']) {
+    const current = this.history.records.get(run.id);
+    if (!current?.connected || current.started !== run.started) return;
+    if (mode === 'initial' && current.title) return current.title;
+    const previous = current.title;
+    current.title = title;
+    try { this.history.save(current); }
+    catch (error) { current.title = previous; throw error; }
+    this.changed();
+    return title;
+  }
   private observe(live: LiveRun, event: AgentSessionEvent) {
     try {
       live.updated = Date.now();

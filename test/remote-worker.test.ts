@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
+import { once } from 'node:events';
 import { existsSync, mkdtempSync, readFileSync, utimesSync, writeFileSync } from 'node:fs';
 import { createConnection } from 'node:net';
 import { homedir, tmpdir } from 'node:os';
@@ -44,7 +45,7 @@ async function setup(t: TestContext, maxAgents = 4, groupReports = false, worksp
   const openHome = (parentSession = 'main') => new Children(memory, registry, () => ({ provider: 'fixture', model: 'fixture', thinking: 'off' }), () => '',
     async (text, options) => { reports.record(text, memory, options); }, warn, dir, { usage: new UsageLedger(dir), parentSession, settings: () => ({ maxAgents, subagentLevels: 3, groupReports, compactor: { provider: 'fixture', model: 'fixture', thinking: 'off' } }) });
   let home = openHome(), close = await serveHome(dir, home, () => true, warn, 500);
-  const open = () => serveWorker(workspace, workspace, registry, warn, { noticeMs: maxAgents === 1 ? 60 : undefined });
+  const open = (shutdown?: () => void) => serveWorker(workspace, workspace, registry, warn, { noticeMs: maxAgents === 1 ? 60 : undefined, shutdown, idleMs: 200 });
   let worker = await open();
   const catalog = createConnection(profileSocket(dir, 'remote')), connects: string[] = [];
   const idle: string[] = [], busy: string[] = [];
@@ -82,7 +83,7 @@ async function setup(t: TestContext, maxAgents = 4, groupReports = false, worksp
       memory = new Memory(memoryDirectory(dir), async () => 'summary');
       home = openHome(session); close = await serveHome(dir, home, () => true, warn, 500);
     },
-    async restart() { await worker.close(); worker = await open(); } };
+    async restart(shutdown?: () => void) { await worker.close(); worker = await open(shutdown); } };
 }
 
 test('the catalog is lazy on first use, then reconnects known workers on Home restart', async t => {
@@ -421,6 +422,60 @@ test('a grouped window report still belongs to the window after deleting its fir
   await until(() => window.messages.length || f.reports.length);
   assert.equal(f.reports.length, 0);
   assert.match(window.messages[0], /Deleted by the user.*finished hold second/s);
+});
+
+test('an idle worker stays up for Home and even an empty window, but not for a socket probe', async t => {
+  const f = await setup(t), shutdown = t.mock.fn();
+  await f.restart(shutdown);
+  const disconnect = f.bridge();
+  await until(() => f.idle.length);
+  await delay(300);
+  assert.equal(shutdown.mock.callCount(), 0);
+  disconnect();
+  const window = await connectWindow(f.workspace, () => {}, () => {});
+  await window.request('list-agents');
+  await delay(300);
+  assert.equal(shutdown.mock.callCount(), 0);
+  const probe = createConnection(profileSocket(f.workspace, 'remote'));
+  await once(probe, 'connect');
+  window.close();
+  try { await until(() => shutdown.mock.callCount() === 1); }
+  finally { probe.destroy(); }
+});
+
+test('a disconnected worker finishes offline before exiting and replays its durable report on restart', async t => {
+  const f = await setup(t), shutdown = t.mock.fn();
+  await f.restart(shutdown);
+  const disconnect = f.bridge();
+  await f.start('hold overnight');
+  await until(() => f.release.has('hold overnight'));
+  disconnect();
+  await delay(300);
+  assert.equal(shutdown.mock.callCount(), 0);
+  f.release.get('hold overnight')!();
+  await until(() => shutdown.mock.callCount() === 1);
+  assert.equal(f.reports.length, 0);
+  await f.restart(); f.bridge();
+  await until(() => f.idle.length && f.reports.ready.length);
+  assert.match(f.reports.ready[0].text, /finished hold overnight/);
+  assert.equal(f.calls.length, 1);
+});
+
+test('a disconnected worker drains accepted operations even without a running child', async t => {
+  const f = await setup(t), shutdown = t.mock.fn(), release = Promise.withResolvers<void>();
+  await f.restart(shutdown);
+  const pending = t.mock.method(f.children, 'interrupt', async () => { await release.promise; return 'paused' as const; });
+  const socket = createConnection(profileSocket(f.workspace, 'remote'));
+  send(socket, { kind: 'hello', version: REMOTE_PROTOCOL });
+  send(socket, { kind: 'request', opId: 'slow', operation: { action: 'interrupt', id: 'test' } });
+  try {
+    await until(() => pending.mock.callCount());
+    socket.destroy();
+    await delay(300);
+    assert.equal(shutdown.mock.callCount(), 0);
+  } finally { release.resolve(); }
+  await until(() => shutdown.mock.callCount() === 1);
+  assert.equal(JSON.parse(readFileSync(join(f.workspace, 'operations', 'slow.json'), 'utf8')).text, 'paused');
 });
 
 test('the worker socket stays bound but refuses new work until child shutdown finishes', async t => {

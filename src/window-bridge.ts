@@ -43,8 +43,8 @@ const fits = (value: unknown) => { try { return JSON.stringify(value).length < 1
 
 /** Call only while holding the profile lock. The owner hosts every child session. */
 export async function serveWindows(directory: string, children: Children, available: () => boolean,
-  report: (text: string) => Promise<void>, { configure, importer, generateTitle, worker = false }: {
-    worker?: boolean;
+  report: (text: string) => Promise<void>, { configure, importer, generateTitle, worker }: {
+    worker?: { keepAlive(): () => void };
     configure?: (patch: ConfigPatch) => void;
     importer?: (action: ImportAction, selection: string) => Promise<void>;
     generateTitle?: ReturnType<typeof createWindowTitler>;
@@ -73,7 +73,12 @@ export async function serveWindows(directory: string, children: Children, availa
     };
     const controller = new AbortController();
     let queue = Promise.resolve();
-    const track = (promise: Promise<void>) => { work.add(promise); void promise.finally(() => work.delete(promise)).catch(() => {}); };
+    const track = (promise: Promise<void>) => {
+      // Includes the connection itself (even an empty window), its cleanup and any work that outlives it.
+      const release = worker?.keepAlive();
+      work.add(promise);
+      void promise.finally(() => { work.delete(promise); release?.(); }).catch(() => {});
+    };
     // Esc, Alt+Up and stop reply once the abort has started, not when it ends, so a tool that ignores it can't hold up this window.
     // A refusal is thrown before the abort starts, so it is already settled and wins the race.
     const started = <T>(action: Promise<T>) => { track(action.then(() => {})); return Promise.race([action, undefined]); };

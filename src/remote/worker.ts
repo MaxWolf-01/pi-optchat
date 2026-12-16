@@ -1,6 +1,6 @@
 import { existsSync, readdirSync, readFileSync, rmSync, statSync } from 'node:fs';
-import type { Socket } from 'node:net';
 import { homedir } from 'node:os';
+import type { Socket } from 'node:net';
 import { join } from 'node:path';
 import type { AssistantMessage } from '@earendil-works/pi-ai';
 import type { ModelRegistry } from '@earendil-works/pi-coding-agent';
@@ -62,7 +62,7 @@ async function execute(dir: string, { opId, operation }: Request, perform: (op: 
 
 export const OFFLINE = 'The main agent may be offline. Continue independently where possible. Your updates and final report will be delivered on reconnect; do not wait for a prompt reply.';
 
-type WorkerOptions = { builtins?: () => Iterable<string>; noticeMs?: number };
+type WorkerOptions = { builtins?: () => Iterable<string>; noticeMs?: number; shutdown?: () => void; idleMs?: number };
 
 /** A worker owns only its workspace. Its Pi RPC process and children outlive any number of app connections. */
 export async function serveWorker(dir: string, cwd: string, registry: ModelRegistry, warn: (text: string) => void,
@@ -74,13 +74,13 @@ export async function serveWorker(dir: string, cwd: string, registry: ModelRegis
   try {
     const service = openWorker(dir, cwd, registry, warn, options);
     worker = service;
-    const windows = await serveWindows(dir, service.children, () => true, service.report, { worker: true, generateTitle: service.generateTitle });
+    const windows = await serveWindows(dir, service.children, service.available, service.report, { worker: service, generateTitle: service.generateTitle });
     return { children: service.children, close: () => close(() => service.close(windows)) };
   } catch (error) { await close(worker?.close); throw error; }
 }
 
 function openWorker(dir: string, cwd: string, registry: ModelRegistry, warn: (text: string) => void,
-  { builtins, noticeMs = 180_000 }: WorkerOptions) {
+  { builtins, noticeMs = 180_000, shutdown, idleMs = 120_000 }: WorkerOptions) {
   pruneReceipts(dir, warn);
   let link: Socket | undefined, timer: NodeJS.Timeout | undefined, closing = false;
   const publish = (frame: ToHome) => { if (link) send(link, frame); };
@@ -108,9 +108,30 @@ function openWorker(dir: string, cwd: string, registry: ModelRegistry, warn: (te
   children.recoverWorkerReports();
   children.history.onSave = run => { if (link) send(link, { kind: 'run', run: projection(run) }); };
   children.history.onRemove = id => publish({ kind: 'deleted', id });
+  // Unlike link idleness, process idleness ignores durable events: a fresh worker replays them on reconnect.
+  // Sockets and pending commands (including startup recovery) can own work before a child is running.
+  let holds = 0, exit: NodeJS.Timeout | undefined;
+  function checkExit() {
+    if (!shutdown || closing) return;
+    if (holds || children.active) {
+      if (exit) { clearTimeout(exit); exit = undefined; }
+      return;
+    }
+    exit ??= setTimeout(() => {
+      exit = undefined;
+      if (holds || children.active || closing) return;
+      closing = true;
+      shutdown();
+    }, idleMs).unref();
+  }
+  function keepAlive() {
+    holds++; checkExit();
+    return () => { holds--; checkExit(); };
+  }
   const idle = () => !children.active && outbox.empty;
   let lastIdle = idle();
   function activity() {
+    checkExit();
     const current = idle();
     if (current !== lastIdle) { lastIdle = current; publish({ kind: 'idle', idle: current }); }
   }
@@ -156,15 +177,19 @@ function openWorker(dir: string, cwd: string, registry: ModelRegistry, warn: (te
   }
   // Ownership transfers synchronously. The compactor may take minutes; don't queue commands behind it.
   void children.recoverHandoffs().catch(error => warn(`Could not recover worker handoffs: ${String(error)}`));
-  let queue = children.resumeCutOff().then(disconnected).catch(error => warn(`Could not resume remote agents: ${String(error)}`));
+  let queue = children.resumeCutOff().then(disconnected)
+    .catch(error => warn(`Could not resume remote agents: ${String(error)}`)).finally(keepAlive());
   function accept(socket: Socket) {
     let directory = cwd;
-    socket.on('close', () => { if (socket === link) { link = undefined; disconnected(); } });
     receive<ToWorker>(socket, async frame => {
+      if (closing) { socket.destroy(); return; }
       if (frame.kind === 'hello') {
         if (frame.version !== REMOTE_PROTOCOL) throw new Error(`Unsupported worker protocol version ${frame.version}.`);
         if (frame.context) seed(frame.context);
         directory = frame.cwd === undefined ? cwd : taskDirectory(homedir(), frame.cwd);
+        // Liveness probes and failed handshakes are not a Home connection.
+        socket.once('close', keepAlive());
+        socket.once('close', () => { if (socket === link) { link = undefined; disconnected(); } });
         link?.destroy(); link = socket; clearTimeout(timer); timer = undefined;
         syncing = true;
         try {
@@ -196,15 +221,15 @@ function openWorker(dir: string, cwd: string, registry: ModelRegistry, warn: (te
       };
       const fail = (error: unknown) => { warn(String(error)); socket.destroy(); };
       if (frame.operation.action === 'zoom') void run().catch(fail);
-      else queue = queue.then(run).catch(fail);
+      else queue = queue.then(run).catch(fail).finally(keepAlive());
     }, warn);
   }
   const prune = setInterval(() => pruneReceipts(dir, warn), DAY).unref();
   return {
-    children, accept, report: async (text: string) => outbox.record({ text }),
+    children, accept, keepAlive, available: () => !closing, report: async (text: string) => outbox.record({ text }),
     generateTitle: createWindowTitler(children, registry, compactor, account, dir),
     async close(windows?: () => Promise<void>) {
-      closing = true; clearInterval(prune); clearTimeout(timer); children.deferHandoffs();
+      closing = true; clearInterval(prune); clearTimeout(timer); clearTimeout(exit); children.deferHandoffs();
       await windows?.(); await queue; await children.close();
     },
   };

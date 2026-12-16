@@ -387,7 +387,9 @@ export default function optchat(pi: ExtensionAPI) {
       if (savedWorker) throw new Error('This session belongs to a worker workspace. Reopen it with --optchat-worker-window.');
       if (workspace !== undefined) {
         if (ctx.mode !== 'rpc' || typeof workspace !== 'string' || !workspace.trim() || flag !== undefined) throw new Error('--optchat-worker needs an RPC workspace, not a profile.');
-        worker ??= await serveWorker(workspacePath(workspace), ctx.cwd, ctx.modelRegistry, text => ctx.ui.notify(text, 'error'), { builtins: () => loadedBuiltins(pi) });
+        worker ??= await serveWorker(workspacePath(workspace), ctx.cwd, ctx.modelRegistry, text => ctx.ui.notify(text, 'error'), {
+          builtins: () => loadedBuiltins(pi), shutdown: ctx.shutdown,
+        });
         return;
       }
       if (boundName && typeof flag === 'string' && flag !== boundName) throw new Error(`Session belongs to ${boundName}; cannot resume it as ${flag}.`);

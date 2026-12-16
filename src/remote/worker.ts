@@ -1,9 +1,15 @@
 import { existsSync, readFileSync } from 'node:fs';
 import type { Socket } from 'node:net';
 import { join } from 'node:path';
+import type { AssistantMessage } from '@earendil-works/pi-ai';
 import type { ModelRegistry } from '@earendil-works/pi-coding-agent';
 import { Children } from '../agents.ts';
 import { runPage } from '../core/tools.ts';
+import { UsageLedger } from '../usage.ts';
+import { createWindowTitler } from '../window-title.ts';
+import { createHandoffSummarizer } from '../handoff.ts';
+import { serveWindows } from '../window-bridge.ts';
+import { checkWorkspace, readContext } from './workspace.ts';
 import { MemoryReplica } from '../memory-replica.ts';
 import { defaults } from '../profiles.ts';
 import { atomicWrite } from '../store.ts';
@@ -35,13 +41,16 @@ type WorkerOptions = { builtins?: () => Iterable<string>; noticeMs?: number };
 /** A worker owns only its workspace. Its Pi RPC process and children outlive any number of app connections. */
 export async function serveWorker(dir: string, cwd: string, registry: ModelRegistry, warn: (text: string) => void,
   options: WorkerOptions = {}) {
-  if (existsSync(join(dir, 'config.json'))) throw new Error('A worker needs its own workspace, not a profile.');
+  checkWorkspace(dir);
   // Exclusive bind before recovery: a second startup must not mark the first worker’s runs cut off.
   let worker: ReturnType<typeof openWorker> | undefined;
   const close = await listen(dir, socket => worker ? worker.accept(socket) : socket.destroy());
-  try { worker = openWorker(dir, cwd, registry, warn, options); }
-  catch (error) { await close(); throw error; }
-  return { children: worker.children, close: () => close(worker.close) };
+  try {
+    const service = openWorker(dir, cwd, registry, warn, options);
+    worker = service;
+    const windows = await serveWindows(dir, service.children, () => true, service.report, { worker: true, generateTitle: service.generateTitle });
+    return { children: service.children, close: () => close(() => service.close(windows)) };
+  } catch (error) { await close(worker?.close); throw error; }
 }
 
 function openWorker(dir: string, cwd: string, registry: ModelRegistry, warn: (text: string) => void,
@@ -51,12 +60,19 @@ function openWorker(dir: string, cwd: string, registry: ModelRegistry, warn: (te
   // Changes to runs still flow during a snapshot. Wait to replay the journal until Home sees ready.
   let syncing = false;
   const outbox = new Outbox(dir, event => { if (!syncing) publish({ kind: 'event', event }); });
-  const file = join(dir, 'context.json');
-  let context: Context | undefined = existsSync(file) ? JSON.parse(readFileSync(file, 'utf8')) : undefined;
+  let context = readContext(dir);
   const memory = new MemoryReplica(join(dir, 'replica'), context?.view ?? '', (kind, text) => outbox.record({ text, quiet: true, user: kind === 'user' }));
+  function seed(next: Context) {
+    atomicWrite(join(dir, 'context.json'), JSON.stringify(next));
+    context = next; memory.seed = next.view;
+  }
+  const compactor = () => context?.settings.compactor ?? defaults.compactor;
+  const usage = new UsageLedger(dir);
+  const account = (message: AssistantMessage) => usage.compression(message, 'compactor', context?.session ?? '');
   const parent = (id: string) => children.history.records.get(id)?.homeWindow;
   const children: Children = new Children(memory, registry, () => context?.choice ?? defaults.subagent, () => context?.instructions ?? '',
-    async (text, options) => outbox.record({ text, ...options }), warn, dir, {
+    async (text, { count, quiet } = {}) => outbox.record({ text, count, quiet }), warn, dir, {
+      summarizeHandoff: createHandoffSummarizer(registry, compactor, account, undefined, dir),
       get parentSession() { return context?.session; },
       builtins, settings: () => context?.settings ?? defaults,
       hold: (key, texts) => outbox.hold(key, texts.length ? { parent: parent(key), text: texts.join('\n\n'), count: texts.length } : undefined),
@@ -75,14 +91,11 @@ function openWorker(dir: string, cwd: string, registry: ModelRegistry, warn: (te
   function disconnected() {
     if (closing || link || !children.active || timer) return;
     timer = setTimeout(() => {
-      for (const run of children.working) if (!run.parentId && run.state !== 'stopping') void children.tell(run.id, OFFLINE).catch(error => warn(String(error)));
+      for (const run of children.working) if (!run.connected && !run.parentId && run.state !== 'stopping') void children.tell(run.id, OFFLINE).catch(error => warn(String(error)));
     }, noticeMs).unref();
   }
   async function perform(op: Operation) {
-    if (op.action === 'spawn' || op.action === 'tell') {
-      atomicWrite(file, JSON.stringify(op.context));
-      context = op.context; memory.seed = context.view;
-    }
+    if (op.action === 'spawn' || op.action === 'tell') seed(op.context);
     switch (op.action) {
       case 'spawn': {
         if (!op.ids.length || op.ids.length !== op.tasks.length || new Set(op.ids).size !== op.ids.length ||
@@ -104,12 +117,15 @@ function openWorker(dir: string, cwd: string, registry: ModelRegistry, warn: (te
       }
     }
   }
+  // Ownership transfers synchronously. The compactor may take minutes; don't queue commands behind it.
+  void children.recoverHandoffs().catch(error => warn(`Could not recover worker handoffs: ${String(error)}`));
   let queue = children.resumeCutOff().then(disconnected).catch(error => warn(`Could not resume remote agents: ${String(error)}`));
   function accept(socket: Socket) {
     socket.on('close', () => { if (socket === link) { link = undefined; disconnected(); } });
     receive<ToWorker>(socket, async frame => {
       if (frame.kind === 'hello') {
         if (frame.version !== 1) throw new Error(`Unsupported worker protocol version ${frame.version}.`);
+        if (frame.context) seed(frame.context);
         link?.destroy(); link = socket; clearTimeout(timer); timer = undefined;
         syncing = true;
         for (const run of children.history.records.values()) {
@@ -143,5 +159,12 @@ function openWorker(dir: string, cwd: string, registry: ModelRegistry, warn: (te
       else queue = queue.then(run).catch(fail);
     }, warn);
   }
-  return { children, accept, async close() { closing = true; clearTimeout(timer); await queue; await children.close(); } };
+  return {
+    children, accept, report: async (text: string) => outbox.record({ text }),
+    generateTitle: createWindowTitler(children, registry, compactor, account, dir),
+    async close(windows?: () => Promise<void>) {
+      closing = true; clearTimeout(timer); children.deferHandoffs();
+      await windows?.(); await queue; await children.close();
+    },
+  };
 }

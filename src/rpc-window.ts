@@ -1,13 +1,16 @@
 import { randomUUID } from 'node:crypto';
 import { existsSync } from 'node:fs';
+import { join } from 'node:path';
 import type { AgentMessage } from '@earendil-works/pi-agent-core';
 import type { Static } from 'typebox';
 import type { HOME_SPAWN } from './agents.ts';
 import type { PageRequest } from './core/tools.ts';
 import type { BeforeAgentStartEvent, ExtensionAPI, ExtensionCommandContext, ExtensionContext } from '@earendil-works/pi-coding-agent';
-import { readMemory, type Memory } from './memory.ts';
+import { MemoryReplica } from './memory-replica.ts';
+import { checkWorkspace, readContext } from './remote/workspace.ts';
+import { readMemory } from './memory.ts';
 import { fingerprint } from './store.ts';
-import { loadConfig, memoryDirectory, profilePath, readInstructions } from './profiles.ts';
+import { defaults, loadConfig, memoryDirectory, profilePath, readInstructions } from './profiles.ts';
 import { allowSearch, IMPORT_GUIDANCE, SEARCH_DOC, VIEW_DOC } from './core/prompts.ts';
 import { WINDOW, WINDOW_STEERABLE, windowHandoff } from './prompts.ts';
 import { placeView } from './core/messages.ts';
@@ -25,25 +28,53 @@ export type Role = { role: 'owner'; profile: string }
   | { role: 'window'; profile: string; id: string; connected: boolean; completed: boolean; after?: number };
 const RECONNECT_MS = 5000;
 
+/** Only memory tools wait for a worker's replica. The first turn can start on the view from Home. */
+async function windowMemory(dir: string, worker: boolean) {
+  if (worker) {
+    const replica = new MemoryReplica(join(dir, 'replica'), '', () => {});
+    return {
+      read: (signal?: AbortSignal) => replica.read(signal),
+      settings() {
+        const context = readContext(dir);
+        if (!context) throw new Error('Connect this worker to Home before opening a window. Its initial context is missing.');
+        replica.seed = context.view;
+        return { memorySearch: context.settings.memorySearch ?? defaults.memorySearch, instructions: context.instructions };
+      },
+      view: () => replica.view(),
+    };
+  }
+  let read = fingerprint(memoryDirectory(dir)), memory = await readMemory(memoryDirectory(dir));
+  return {
+    read: () => memory,
+    settings: () => ({ memorySearch: loadConfig(dir).memorySearch, instructions: `${readInstructions(dir)}\n\n${IMPORT_GUIDANCE}` }),
+    async view() {
+      // The owner may be mid-write. Keep the last good snapshot if a refresh fails.
+      try {
+        const directory = memoryDirectory(dir), now = fingerprint(directory);
+        if (now !== read) { memory = await readMemory(directory); read = now; }
+      } catch {}
+      return memory.render();
+    },
+  };
+}
+
 /**
  * A connected window whose agent runs here, in its own Pi process: an RPC host's second session on a profile another Pi owns.
  * Pi's own agent loop answers, so the host shows everything and its tools, approvals and MCP stay its own. Memory is read from disk
  * each run and never written; the profile's owner keeps this conversation's record and gets its handoff over the window socket.
  * With no owner to reach, the window queues itself in the profile directory for the next one (see `queueWindow`).
  */
-export async function openRemoteWindow(pi: ExtensionAPI, ctx: ExtensionContext, profile: string, { requireOwner = false } = {}) {
-  const dir = profilePath(profile), id = randomUUID().slice(0, 8);
+export async function openRemoteWindow(pi: ExtensionAPI, ctx: ExtensionContext, profile: string, { requireOwner = false, workspace }: { requireOwner?: boolean; workspace?: string } = {}) {
+  if (workspace) checkWorkspace(workspace);
+  const dir = workspace ?? profilePath(profile), id = randomUUID().slice(0, 8);
   // A session that goes on after /complete, now or resumed later, is a new conversation: what came before is not this window's.
   // Its branch only: a marker on a branch the user left behind ends nothing here.
   const ended = ctx.sessionManager.getBranch().findLast(entry => entry.type === 'custom' && entry.customType === COMPLETED_TYPE);
   const after = ended ? Date.parse(ended.timestamp) : undefined;
-  if (!existsSync(dir)) throw new Error(`Profile ${profile} does not exist.`);
-  /** `read`: the files' fingerprint when `memory` was read, taken before it, so a change meanwhile is read next time. */
-  let read = fingerprint(memoryDirectory(dir)), memory = await readMemory(memoryDirectory(dir));
-  const refresh = async () => {
-    const directory = memoryDirectory(dir), now = fingerprint(directory);
-    if (now !== read) { memory = await readMemory(directory); read = now; }
-  };
+  if (!existsSync(dir)) throw new Error(workspace ? `Worker workspace ${dir} does not exist.` : `Profile ${profile} does not exist.`);
+  const memory = await windowMemory(dir, !!workspace);
+  let config = memory.settings();
+  const owner = workspace ? 'worker' : 'main window';
   type Connection = Awaited<ReturnType<typeof connectWindow>>;
   let connection: Connection | undefined, registered = false, queued = false, completed = false, closed = false;
   /** What the owner takes from a registered window (see REMOTE_ACTIONS): an older one starts no agents for it. */
@@ -64,9 +95,9 @@ export async function openRemoteWindow(pi: ExtensionAPI, ctx: ExtensionContext, 
     // A restarted owner can't route messages to an existing window until it accepts registration.
     const connected = !!connection && (task === undefined || registered);
     if (ctx.mode === 'rpc') show(ROLE_STATUS, JSON.stringify({ role: 'window', profile, id, connected, completed, ...(after === undefined ? {} : { after }) } satisfies Role));
-    show('optchat', `OptChat: ${profile} · ${completed ? 'completed' : `connected window${connected ? '' : ' · main window not reachable'}`}`);
+    show('optchat', `OptChat: ${profile} · ${completed ? 'completed' : `connected window${connected ? '' : ` · ${owner} not reachable`}`}`);
   };
-  /** `required`: only when the window opens with --optchat-connect join; later it falls back to the queue like any window. */
+  /** Explicit joins need an owner on open; later they can queue a handoff like any window. */
   const connect = async (required = false) => {
     if (connection) return;
     let opened: Connection | undefined;
@@ -84,7 +115,10 @@ export async function openRemoteWindow(pi: ExtensionAPI, ctx: ExtensionContext, 
         connection = undefined; registered = false; publish();
       }, 2000);
       connection = opened;
-    } catch (error) { if (required) throw error; }
+    } catch (error) {
+      if (required && workspace) throw new Error(`Cannot reach the worker in ${dir}. Start it before opening a window.`, { cause: error });
+      if (required) throw error;
+    }
   };
   const self = (): RemoteWindow => {
     const model = ctx.model, session = ctx.sessionManager.getSessionFile();
@@ -108,7 +142,7 @@ export async function openRemoteWindow(pi: ExtensionAPI, ctx: ExtensionContext, 
           registered = true;
           notifiedCompleting = withCompleting;
           if (queued) { unqueueWindow(dir, id); queued = false; }
-        } catch (error) { if (!quiet) ctx.ui.notify(`OptChat could not register this window with the main one: ${error instanceof Error ? error.message : String(error)}`, 'warning'); }
+        } catch (error) { if (!quiet) ctx.ui.notify(`OptChat could not register this window with the ${owner}: ${error instanceof Error ? error.message : String(error)}`, 'warning'); }
       }
       if (!registered && !queued) { queueWindow(dir, self()); queued = true; }
     } finally { syncing = undefined; publish(); }
@@ -147,21 +181,22 @@ export async function openRemoteWindow(pi: ExtensionAPI, ctx: ExtensionContext, 
     pi.setActiveTools([...tools, 'tell_main', ...search ? ['search'] : []]);
   };
   try { await connect(requireOwner); } catch (error) { clearInterval(reconnect); throw error; }
-  syncTools(loadConfig(dir).memorySearch);
+  syncTools(config.memorySearch);
   publish();
 
   /** A spawn waits for memory to settle, which can take minutes; timing out would drop this window's connection. */
   const delegate = async (action: 'spawn' | 'spawn-machine' | 'tell' | 'models', text?: string) => {
     await register({ quiet: true });
-    if (!connection || !registered) throw new Error('No main window is reachable, so this window can\'t reach subagents now. Try again once the profile is open in Pi or the OptChat app.');
-    if (!owns.includes(action)) throw new Error(`The main window runs an older pi-optchat, which does not support ${action} for a connected window. Restart it after updating pi-optchat, then try again.`);
+    if (!connection || !registered) throw new Error(workspace ? 'Cannot reach the worker. Retry once it is running.'
+      : 'No main window is reachable, so this window can\'t reach subagents now. Try again once the profile is open in Pi or the OptChat app.');
+    if (!owns.includes(action)) throw new Error(`The ${owner} runs an older pi-optchat, which does not support ${action} for a connected window. Restart it after updating pi-optchat, then try again.`);
     return await connection.request(action, text, ctx.cwd, { timeout: 30 * 60_000 }) ?? '';
   };
 
   return {
-    id, profile, session: ctx.sessionManager.getSessionId(),
+    id, profile, workspace, session: ctx.sessionManager.getSessionId(),
     get completed() { return completed; },
-    memory: (): Memory => memory,
+    memory: memory.read,
     /** Read local chats even without an owner. A machine's transcript needs the owner's link. */
     async page(run: string, page: PageRequest, signal?: AbortSignal) {
       signal?.throwIfAborted();
@@ -187,18 +222,15 @@ export async function openRemoteWindow(pi: ExtensionAPI, ctx: ExtensionContext, 
       }
     },
     async beforeRun(event: BeforeAgentStartEvent) {
-      const config = loadConfig(dir);
       task ??= event.messageType === 'user' ? event.prompt : textContent(event.message.content);
       if (!handingOff) {
-        // Read again only when the files changed. Read while the owner may be writing: a record it hasn't finished can fail the
-        // read, and the last snapshot stays.
-        try { await refresh(); } catch {}
-        const fresh = memory.render();
+        config = memory.settings();
+        const fresh = await memory.view();
         if (fresh !== view || anchor === undefined) { view = fresh; anchoring = true; }
       }
       syncTools(config.memorySearch);
       event.systemPromptOptions.customPrompt = allowSearch(`${WINDOW}\n\n${VIEW_DOC}${config.memorySearch ? SEARCH_DOC : ''}`, config.memorySearch);
-      event.systemPromptOptions.sections.instructions = [readInstructions(dir), IMPORT_GUIDANCE, WINDOW_STEERABLE].join('\n\n');
+      event.systemPromptOptions.sections.instructions = [config.instructions, WINDOW_STEERABLE].join('\n\n');
       await register();
     },
     /** Pi's messages with the view put in front of the request it was read for. */
@@ -222,12 +254,13 @@ export async function openRemoteWindow(pi: ExtensionAPI, ctx: ExtensionContext, 
       if (!text.trim()) throw new Error('Message is empty');
       if (task === undefined) throw new Error('Send your first request first');
       await register();
-      if (!connection || !registered) throw new Error('No main window is reachable');
+      if (!connection || !registered) throw new Error(`No ${owner} is reachable`);
       // Frames run in order on the owner, so this can wait behind a spawn settling memory (see delegate).
       await connection.request('tell-main', text, undefined, { from, timeout: 30 * 60_000 });
     },
     /** Older owners accept bare tasks and may ignore extra fields on an object. Never send a machine spawn as either. */
     spawn(args: Static<typeof HOME_SPAWN>) {
+      if (workspace && args.machine !== undefined) throw new Error('Remote windows can only spawn on their own machine. Omit machine.');
       if (args.machine !== undefined) return delegate('spawn-machine', JSON.stringify(args));
       return delegate('spawn', JSON.stringify(args.adopt ? args : args.tasks));
     },
@@ -265,15 +298,16 @@ export async function openRemoteWindow(pi: ExtensionAPI, ctx: ExtensionContext, 
       const undelivered = snapshot.filter(item => item.startsWith(MAIN_GUIDANCE));
       const unread = snapshot.filter(item => !item.startsWith(MAIN_GUIDANCE));
       if (task !== undefined) try { text = await writeHandoff(command, undelivered, unread); }
-      catch (error) { command.ui.notify(`This window could not write its handoff, so the main window's compactor writes it: ${error instanceof Error ? error.message : String(error)}`, 'warning'); }
+      catch (error) { command.ui.notify(`This window could not write its handoff, so the ${owner}'s compactor writes it: ${error instanceof Error ? error.message : String(error)}`, 'warning'); }
       // Anything else that arrived on the wire while writeHandoff ran is added here so both the window's summary and the owner's fallback carry it.
       const all = [...missed, ...late];
       const finalUndelivered = all.filter(item => item.startsWith(MAIN_GUIDANCE));
       const finalUnread = all.filter(item => !item.startsWith(MAIN_GUIDANCE));
       await end('complete', { text, undelivered: finalUndelivered, unread: finalUnread });
-      pi.appendEntry(COMPLETED_TYPE, {});
+      pi.appendEntry(COMPLETED_TYPE, { window: id });
       completed = true; clearInterval(reconnect); publish();
       command.ui.notify(task === undefined ? 'Nothing to hand off: this conversation had no request.'
+        : workspace ? 'Completed. The handoff is saved on this machine for delivery to the main agent.'
         : queued ? 'Completed. No main window is open; the handoff waits in the profile for the next one.' : 'Completed. The main agent has the handoff.', 'info');
     },
     /** Pi is closing this session: the owner hands it off from the transcript once the connection drops. */

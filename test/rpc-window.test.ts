@@ -13,7 +13,7 @@ import { ROLE_STATUS, type Role } from '../src/rpc-window.ts';
 import { fixtureProvider, type Sent } from './fixtures/rpc-provider.ts';
 import { connectWindow, wire, type WindowEvent } from '../src/window-client.ts';
 import { removeDir } from './support.ts';
-import { generateWindowTitle, readRun, readRuns, readUsage } from '../src/files.ts';
+import { applyMemoryDelta, memoryDelta, memoryManifest, generateWindowTitle, readRun, readRuns, readUsage } from '../src/files.ts';
 import { HANDOFF_REQUEST } from '../src/prompts.ts';
 
 // Short paths: the profile's sockets have a ~103-byte limit on macOS.
@@ -41,7 +41,7 @@ const logged = (name: string) => readdirSync(join(profilePath(name), 'main')).fl
   .map(line => { const entry: unknown = JSON.parse(line); return entry && typeof entry === 'object' && 'text' in entry ? String(entry.text) : ''; });
 
 /** An RPC session on `profile`, as a host like T3 Code starts one per thread. */
-async function rpc(name: string, connect?: string, mode: 'rpc' | 'json' = 'rpc', flag = mode === 'rpc', hold?: Parameters<typeof fixtureProvider>[1], workspace?: string) {
+async function rpc(name: string, connect?: string, mode: 'rpc' | 'json' = 'rpc', flag = mode === 'rpc', hold?: Parameters<typeof fixtureProvider>[1], flags: { worker?: string; workerWindow?: string; sessionFile?: string } = {}) {
   const dir = mkdtempSync(join(root, 's-'));
   const sent: Sent[] = [], notes: string[] = [], errors: string[] = [], roles: Role[] = [];
   const runtime = await ModelRuntime.create({ authPath: join(dir, 'auth.json'), modelsPath: null, modelsStorePath: join(dir, 'models.json'), refreshOnCreate: false });
@@ -50,9 +50,10 @@ async function rpc(name: string, connect?: string, mode: 'rpc' | 'json' = 'rpc',
   const loader = new DefaultResourceLoader({ cwd: dir, agentDir: join(dir, 'agent'), settingsManager,
     noExtensions: true, noContextFiles: true, noSkills: true, noPromptTemplates: true, extensionFactories: [optchat] });
   await loader.reload();
-  const manager = SessionManager.create(dir, join(dir, 'sessions'));
+  const manager = flags.sessionFile ? SessionManager.open(flags.sessionFile) : SessionManager.create(dir, join(dir, 'sessions'));
   const { session } = await createAgentSession({ modelRuntime: runtime, model: runtime.getModel('fixture', 'fixture'), resourceLoader: loader, settingsManager, sessionManager: manager });
-  if (workspace) session.extensionRunner.setFlagValue('optchat-worker', workspace);
+  if (flags.workerWindow) session.extensionRunner.setFlagValue('optchat-worker-window', flags.workerWindow);
+  if (flags.worker) session.extensionRunner.setFlagValue('optchat-worker', flags.worker);
   if (flag) session.extensionRunner.setFlagValue('optchat-profile', name);
   if (connect) session.extensionRunner.setFlagValue('optchat-connect', connect);
   const uiContext: ExtensionUIContext = { ...session.extensionRunner.getUIContext(), notify: message => { notes.push(message); },
@@ -321,12 +322,16 @@ test('with no owner to reach, a window still answers from memory on disk and its
     assert.match(window.sent[0].messages.join('\n'), /lighthouse/);
     await window.ask('/complete');
     assert.match(window.notes.at(-1) ?? '', /waits in the profile/);
+    await window.ask('Later request in the same session');
+    await window.ask('/complete');
   } finally { await window.close(); await unlock(); }
   const owner = await rpc(name);
   try {
     await until(() => owner.sent.some(s => s.last.includes('completed by user')));
     assert.match(owner.sent.find(s => s.last.includes('completed by user'))!.last, /Handoff: the user asked about the colour/);
-    assert.deepEqual(readdirSync(join(profilePath(name), 'remote-windows')), [], 'the queue is drained');
+    await until(() => readdirSync(join(profilePath(name), 'remote-windows')).length === 0);
+    const first = readRuns(profilePath(name)).find(run => run.task === 'What is the hint?')!;
+    assert.doesNotMatch(readFileSync(first.sessionFile!, 'utf8'), /Later request/);
   } finally { await owner.close(); }
 });
 
@@ -490,7 +495,7 @@ test('an older owner only receives ordinary spawns, still as bare tasks', async 
 test('a connected window starts, zooms and receives a report from a dedicated RPC worker', async () => {
   const name = profile(), owner = await rpc(name), window = await rpc(name), workspace = join(root, 'worker');
   const held = Promise.withResolvers<string>();
-  const worker = await rpc('', undefined, 'rpc', false, request => request.endsWith('build') ? held.promise : undefined, workspace);
+  const worker = await rpc('', undefined, 'rpc', false, request => request.endsWith('build') ? held.promise : undefined, { worker: workspace });
   const home = createConnection(profileSocket(profilePath(name), 'remote'));
   const satellite = createConnection(profileSocket(workspace, 'remote'));
   try {
@@ -512,6 +517,119 @@ test('a connected window starts, zooms and receives a report from a dedicated RP
   } finally {
     held.resolve('remote result'); home.destroy(); satellite.destroy();
     await worker.close(); await window.close(); await owner.close();
+  }
+});
+
+test('a worker window starts on Home’s handshake, uses the replica and queues handoffs through a worker restart', async t => {
+  const name = profile(), dir = profilePath(name), workspace = join(root, 'worker-window'), replica = join(workspace, 'replica');
+  saveConfig(dir, { ...loadConfig(dir), memorySearch: true });
+  writeFileSync(join(dir, 'AGENTS.md'), 'Always check the colour.');
+  const owner = await rpc(name);
+  t.after(owner.close);
+  await owner.ask('The colour is teal.');
+  const start = () => rpc('', undefined, 'rpc', false, undefined, { worker: workspace });
+  const worker = await start();
+  t.after(worker.close);
+  const unseeded = await rpc(name, undefined, 'rpc', true, undefined, { workerWindow: workspace });
+  t.after(unseeded.close);
+  assert.match(unseeded.errors.join(' '), /connect.*Home/i);
+  assert.equal(unseeded.role(), undefined);
+  const home = createConnection(profileSocket(dir, 'remote')), satellite = createConnection(profileSocket(workspace, 'remote'));
+  t.after(() => { home.destroy(); satellite.destroy(); });
+  home.write('{"kind":"link","machine":"lab"}\n');
+  home.pipe(satellite).pipe(home);
+  await until(() => existsSync(join(workspace, 'context.json')));
+  const window = await rpc('display-only', undefined, 'rpc', true, undefined, { workerWindow: workspace });
+  t.after(window.close);
+  const first = window.role();
+  assert.ok(first?.role === 'window' && first.connected && first.profile === 'display-only');
+  await window.ask('First topic');
+  const title = await generateWindowTitle(workspace, first.id, { mode: 'initial' });
+  assert.ok(title);
+  await until(() => readRuns(dir).some(run => run.id === first.id && run.title === title));
+  assert.ok(readUsage(workspace).entries.some(entry => entry.role === 'compactor'));
+  assert.match(window.sent[0].system, /Always check the colour/);
+  assert.match(window.sent[0].messages.join(''), /The colour is teal/);
+  assert.ok(window.session.getActiveToolNames().includes('search'));
+  assert.match(await window.ask('CALL spawn {"tasks":[{"task":"wrong"}],"machine":"other"}') ?? '', /own machine/);
+  mkdirSync(replica);
+  writeFileSync(join(replica, 'sync.json'), '{"state":"offline"}');
+  assert.match(await window.ask('CALL zoom {"id":0}') ?? '', /Memory sync is offline/);
+  applyMemoryDelta(replica, memoryDelta(dir, memoryManifest(replica)));
+  assert.match(await window.ask('CALL zoom {"id":0}') ?? '', /The colour is teal/);
+  assert.match(await window.ask('CALL search {"text":"teal"}') ?? '', /The colour is teal/);
+  assert.match(await window.ask('CALL date {"id":0}') ?? '', /[0-9]{4}/);
+  home.destroy(); satellite.destroy();
+  await window.ask('/complete');
+  assert.ok(window.notes.some(note => note.includes('saved on this machine')));
+  await window.ask('Second topic');
+  assertBoundary(window);
+  const second = window.role();
+  assert.ok(second?.role === 'window' && second.connected);
+  assert.match(await window.ask(`CALL zoom {"id":"${first.id}"}`) ?? '', /First topic/);
+  await worker.close();
+  await until(() => { const role = window.role(); return role?.role === 'window' && !role.connected; });
+  await window.ask('/complete');
+  assert.ok(existsSync(join(workspace, 'remote-windows', `${second.id}.json`)));
+  await window.ask('Third topic');
+  await window.close();
+  const restarted = await start();
+  t.after(restarted.close);
+  await until(() => readRuns(workspace).filter(run => run.handoff?.delivered).length === 3);
+  const recovered = readRun(workspace, second.id);
+  assert.match(recovered.handoff!.text!, /Handoff: the user/);
+  assert.doesNotMatch(readFileSync(recovered.sessionFile!, 'utf8'), /Third topic/);
+  assert.match(readRuns(workspace).find(run => run.task === 'Third topic')!.handoff!.text!, /Summary:.*Third topic/s);
+  assert.deepEqual(readdirSync(join(workspace, 'remote-windows')), []);
+  assert.ok(!existsSync(profilePath('display-only')));
+  assert.deepEqual(window.errors, []);
+});
+
+test('a saved worker window belongs to its workspace, not the display name', async t => {
+  const name = profile(), config = loadConfig(profilePath(name));
+  const local = await rpc(name);
+  await local.ask('Only in my local profile');
+  const localFile = local.session.sessionManager.getSessionFile()!;
+  await local.close();
+  const a = join(root, 'machine-a'), b = join(root, 'machine-b');
+  const open = async (workerWindow?: string, sessionFile?: string, label = name) => {
+    const window = await rpc(label, undefined, 'rpc', true, undefined, { workerWindow, sessionFile });
+    t.after(window.close);
+    return window;
+  };
+  for (const worker of [a, b]) {
+    mkdirSync(worker);
+    writeFileSync(join(worker, 'context.json'), JSON.stringify({ view: '', instructions: '', settings: config, choice: config.subagent, session: 'main' }));
+    const service = await rpc('', undefined, 'rpc', false, undefined, { worker });
+    t.after(service.close);
+  }
+  const foreign = await open(a, localFile, 'another-profile');
+  assert.equal(foreign.role(), undefined);
+  assert.match(foreign.errors.join(' '), /session.*workspace/i);
+  const first = await open(a);
+  await first.ask('Only on machine A');
+  const file = first.session.sessionManager.getSessionFile()!;
+  await first.ask('/complete'); await first.close();
+  for (const target of [b, undefined]) {
+    const wrong = await open(target, file);
+    assert.match(wrong.errors.join(' '), /session.*workspace/i);
+    assert.equal(wrong.role(), undefined);
+    await wrong.ask('Must not open elsewhere');
+    assert.equal(wrong.sent.length, 0);
+  }
+  assert.equal(readRuns(b).length, 0);
+  assert.equal((await open(a, file, 'renamed')).role()?.role, 'window');
+});
+
+test('worker-window mode never falls back to opening a local profile', async t => {
+  const name = profile(), dir = profilePath(name);
+  for (const [mode, workspace, match] of [['rpc', undefined, /not a profile/], ['json', undefined, /RPC workspace/], ['rpc', dir, /cannot run with/]] as const) {
+    const window = await rpc(name, undefined, mode, true, undefined, { worker: workspace, workerWindow: dir });
+    t.after(window.close);
+    assert.match(window.errors.join(' '), match);
+    assert.equal(window.role(), undefined);
+    await window.ask('must not run');
+    assert.equal(window.sent.length, 0);
   }
 });
 

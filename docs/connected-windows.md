@@ -54,6 +54,8 @@ In RPC and SDK hosts that create sessions themselves (Pi Web), send `/optchat pr
 
 ### RPC hosts: the OptChat app and T3 Code
 
+For an RPC window on another machine, see [the worker launch and lifetime contract](remote-agents.md#connected-windows).
+
 Hosts that drive Pi over RPC start one `pi --mode rpc` process per thread or window. The first one to open a profile owns it. Every later one on the same profile becomes a **connected window**, with its agent in its own process:
 
 - Pi's own agent loop answers there, so the host shows everything as usual, and its tools, approvals and MCP stay its own.

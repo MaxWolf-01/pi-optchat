@@ -18,9 +18,7 @@ import type { AssistantMessage, UserMessage } from '@earendil-works/pi-ai';
 const errorText = (error: unknown) => error instanceof Error ? error.message : String(error);
 /** What a registered window may still ask: its agent and conversation are its own, its subagents run here. The reply to
  * `register` lists them, so a window knows what an older owner can't do. */
-const REMOTE_ACTIONS: readonly Action[] = ['handoff', 'tell-main', 'spawn', 'spawn-machine', 'tell', 'models', 'completing'];
-/** `zoom` runs on its own socket. `handoff-meta` advertises `undelivered`/`unread` fields on `handoff` frames. */
-const REMOTE_CAPABILITIES = [...REMOTE_ACTIONS, 'zoom', 'handoff-meta'].join(' ');
+const REMOTE_ACTIONS: readonly Action[] = ['handoff', 'tell-main', 'spawn', 'tell', 'models', 'completing'];
 const ZOOM = Type.Object({ id: Type.String({ pattern: '^[\\w-]+$' }), page: Type.Object({
   offset: Type.Optional(Type.Integer({ minimum: 0 })), limit: Type.Optional(Type.Integer({ minimum: 1, maximum: PAGE })),
 }) });
@@ -45,11 +43,15 @@ const fits = (value: unknown) => { try { return JSON.stringify(value).length < 1
 
 /** Call only while holding the profile lock. The owner hosts every child session. */
 export async function serveWindows(directory: string, children: Children, available: () => boolean,
-  report: (text: string) => Promise<void>, { configure, importer, generateTitle }: {
+  report: (text: string) => Promise<void>, { configure, importer, generateTitle, worker = false }: {
+    worker?: boolean;
     configure?: (patch: ConfigPatch) => void;
     importer?: (action: ImportAction, selection: string) => Promise<void>;
     generateTitle?: ReturnType<typeof createWindowTitler>;
   } = {}) {
+  const actions: readonly Action[] = worker ? REMOTE_ACTIONS : [...REMOTE_ACTIONS, 'spawn-machine'];
+  // `zoom` runs on its own socket; `handoff-meta` advertises undelivered/unread fields on handoff frames.
+  const capabilities = [...actions, 'zoom', 'handoff-meta'].join(' ');
   const path = profileSocket(directory, 'windows'); checkSocketPath(path);
   removeStaleSocket(path); // A previous owner can no longer hold the profile lock.
   const ready = () => { if (!available()) throw new Error('Profile is importing or shutting down; try again when it is ready'); };
@@ -143,7 +145,7 @@ export async function serveWindows(directory: string, children: Children, availa
             if (!window.completing) {
               disconnect = children.connectWindow(child, text => { send({ kind: 'event', name: 'message', text: shorten(text, ANSWER_LIMIT) }); return !socket.destroyed; }, { receives: !!window.receives });
             }
-            send({ kind: 'reply', id: frame.id, text: REMOTE_CAPABILITIES }); return;
+            send({ kind: 'reply', id: frame.id, text: capabilities }); return;
           } else if (frame.action === 'start') {
             if (child) throw new Error('This window already has a conversation');
             ready();
@@ -153,8 +155,8 @@ export async function serveWindows(directory: string, children: Children, availa
             send({ kind: 'event', name: 'started', text: child });
           } else {
             if (!child) throw new Error('Send your first request to start a conversation');
-            if (remote && !REMOTE_ACTIONS.includes(frame.action)) throw new Error('This window runs its own agent');
-            if (!remote && frame.action !== 'tell-main' && REMOTE_ACTIONS.includes(frame.action)) throw new Error(`Only a window running its own agent asks for ${frame.action}`);
+            if (remote && !actions.includes(frame.action)) throw new Error('This window runs its own agent');
+            if (!remote && frame.action !== 'tell-main' && actions.includes(frame.action)) throw new Error(`Only a window running its own agent asks for ${frame.action}`);
             if (frame.action === 'spawn' || frame.action === 'spawn-machine') {
               ready();
               let tasks: unknown;

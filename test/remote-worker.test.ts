@@ -14,8 +14,9 @@ import { PendingReports } from '../src/pending-reports.ts';
 import { serveHome } from '../src/remote/home.ts';
 import { receive, send, type CatalogEvent, type ToHome, type ToWorker } from '../src/remote/protocol.ts';
 import { OFFLINE, serveWorker } from '../src/remote/worker.ts';
+import { connectWindow } from '../src/window-client.ts';
 import { serveWindows } from '../src/window-bridge.ts';
-import { isSibling } from '../src/runs.ts';
+import { isSibling, queueWindow } from '../src/runs.ts';
 import { memoryTools } from '../src/tools.ts';
 import { emptyUsage, UsageLedger } from '../src/usage.ts';
 import { runTranscript, textContent } from '../src/transcript.ts';
@@ -30,20 +31,20 @@ async function setup(t: TestContext, maxAgents = 4, groupReports = false) {
   const runtime = await ModelRuntime.create({ authPath: join(dir, 'auth.json'), modelsPath: null, modelsStorePath: join(dir, 'models-cache.json'), refreshOnCreate: false });
   const calls: Sent[] = [], release = new Map<string, () => void>();
   runtime.registerProvider('fixture', fixtureProvider(calls, request => {
-    const task = request.split('Your task:\n').at(-1)!;
+    const task = request.startsWith('Ending:') && request.includes('hold summary') ? 'hold summary' : request.split('Your task:\n').at(-1)!;
     if (task.startsWith('hold')) return new Promise<string>(resolve => release.set(task, () => resolve(`finished ${task}`)));
   }));
   const registry = new ModelRegistry(runtime), warnings: string[] = [], warn = (text: string) => warnings.push(text);
   const memory = new Memory(dir, async () => 'summary'), reports = new PendingReports(dir);
   memory.append('user', 'first frozen view');
   const openHome = (parentSession = 'main') => new Children(memory, registry, () => ({ provider: 'fixture', model: 'fixture', thinking: 'off' }), () => '',
-    async (text, options) => { reports.record(text, memory, options); }, warn, dir, { usage: new UsageLedger(dir), parentSession, settings: () => ({ maxAgents, subagentLevels: 3, groupReports }) });
+    async (text, options) => { reports.record(text, memory, options); }, warn, dir, { usage: new UsageLedger(dir), parentSession, settings: () => ({ maxAgents, subagentLevels: 3, groupReports, compactor: { provider: 'fixture', model: 'fixture', thinking: 'off' } }) });
   let home = openHome(), close = await serveHome(dir, home, () => true, warn, 500);
   const open = () => serveWorker(workspace, workspace, registry, warn, { noticeMs: maxAgents === 1 ? 60 : undefined });
   let worker = await open();
   const catalog = createConnection(profileSocket(dir, 'remote')), connects: string[] = [];
-  const idle: string[] = [];
-  receive<CatalogEvent>(catalog, frame => { if (frame.kind === 'connect') connects.push(frame.machine); if (frame.kind === 'idle') idle.push(frame.machine); }, warn);
+  const idle: string[] = [], busy: string[] = [];
+  receive<CatalogEvent>(catalog, frame => { if (frame.kind === 'connect') connects.push(frame.machine); if (frame.kind === 'idle') idle.push(frame.machine); if (frame.kind === 'busy') busy.push(frame.machine); }, warn);
   send(catalog, { kind: 'machines', machines: ['lab'] });
   const bridge = (drop?: (frame: ToWorker | ToHome) => boolean) => {
     const a = createConnection(profileSocket(dir, 'remote')), b = createConnection(profileSocket(workspace, 'remote'));
@@ -71,7 +72,7 @@ async function setup(t: TestContext, maxAgents = 4, groupReports = false) {
     };
     return { messages, spawn };
   };
-  return { dir, workspace, get home() { return home; }, window, get children() { return worker.children; }, calls, release, bridge, start, connects, idle, memory, reports,
+  return { dir, workspace, get home() { return home; }, window, get children() { return worker.children; }, calls, release, bridge, start, connects, idle, busy, memory, reports,
     async restartHome(session?: string) {
       await close(); await home.close();
       home = openHome(session); close = await serveHome(dir, home, () => true, warn, 500);
@@ -110,6 +111,9 @@ test('offline parent notice, bounded tell retry, paged zoom, independent limits 
   const f = await setup(t, 1);
   const disconnect = f.bridge();
   const id = await f.start('hold remote');
+  const inbox: string[] = [], window = await connectWindow(f.workspace, event => inbox.push(event.text), () => {});
+  t.after(() => window.close());
+  await window.request('register', JSON.stringify({ id: 'chat', pid: process.pid, task: 'chat', cwd: f.workspace, model: 'fixture', thinking: 'off', receives: true }));
   await until(() => f.release.has('hold remote'));
   await assert.rejects(f.start('over'), /Profile limit/);
   assert.ok((await f.home.spawn([{ task: 'hold here' }], f.dir))[0]);
@@ -124,6 +128,8 @@ test('offline parent notice, bounded tell retry, paged zoom, independent limits 
   const tell = f.home.tell(id, 'delivered once');
   await delay(20); f.bridge(); await tell;
   assert.deepEqual(f.children.history.records.get(id)?.guidance.map(g => g.text), [OFFLINE, 'delivered once']);
+  assert.deepEqual(inbox, [], 'the offline notice is only for background agents');
+  await window.request('handoff', 'Done');
   await f.home.stop(id); await until(() => !f.home.remoteActive);
   assert.equal(f.home.history.records.get(id)?.state, 'stopped');
   await f.home.remove(id); assert.equal(f.home.history.records.has(id), false); assert.equal(f.children.history.records.has(id), false);
@@ -173,6 +179,26 @@ test('Home asks for a new link after spawn without another call and waits for th
   assert.equal(f.reports.length, 1);
   assert.match(f.reports.ready[0].text, /finished hold overnight/);
   assert.equal(f.home.history.records.get(id)?.state, 'completed');
+});
+
+test('a reconnect reports ready even when busy and a slow recovered handoff does not block new work', async t => {
+  const f = await setup(t);
+  const drop = f.bridge();
+  await until(() => f.idle.length);
+  drop();
+  queueWindow(f.workspace, { id: 'queued', pid: process.pid, cwd: f.workspace, reason: 'disconnected', task: 'hold summary', model: 'fixture', thinking: 'off' });
+  await f.restart();
+  await until(() => f.release.has('hold summary'));
+  try {
+    f.bridge();
+    await until(() => f.busy.length);
+    const started = f.start('new work');
+    await until(() => f.calls.some(sent => sent.last.endsWith('new work')));
+    await started;
+  } finally { f.release.get('hold summary')!(); }
+  await until(() => f.idle.length > 1);
+  assert.deepEqual(f.busy, ['lab']);
+  assert.ok(f.reports.ready.some(report => report.text.includes('finished hold summary')));
 });
 
 test('a slow live tell may exceed the reconnect deadline; zoom does not wait behind it', async t => {
@@ -385,20 +411,47 @@ test('deleting a parent also removes a finished descendant only Home still has',
   assert.equal(existsSync(copy), false); assert.equal(readRuns(f.dir).length, 0);
 });
 
-test('a reused RPC window keeps and transfers only the new conversation, including its usage', async t => {
+test('a worker window can finish offline, transfer its child to Main and sync just its own conversation and usage', async t => {
   const f = await setup(t), id = 'window02', session = join(f.workspace, 'reused.jsonl');
   const answer = (id: string, time: number) => ({ type: 'message', id, timestamp: new Date(time).toISOString(), message: {
     role: 'assistant', content: [{ type: 'text', text: id }], timestamp: time, model: 'fixture', provider: 'fixture', usage: { ...emptyUsage(), output: 27 } } });
   writeFileSync(session, [answer('previous', 10), answer('current', 30)].map(entry => JSON.stringify(entry)).join('\n'));
-  f.bridge();
-  await f.children.adopt({ id, pid: process.pid, task: 'request', cwd: f.workspace, session, after: 20, model: 'fixture', thinking: 'off' }, { announce: false });
-  await f.children.endRemote(id, 'complete', { text: 'Finished.' });
-  await until(() => f.home.history.records.get(id)?.sessionFile && f.reports.length);
+  const disconnect = f.bridge();
+  await until(() => f.idle.length);
+  const inbox: string[] = [], window = await connectWindow(f.workspace, event => inbox.push(event.text), () => {});
+  t.after(() => window.close());
+  const actions = await window.request('register', JSON.stringify({ id, pid: process.pid, task: 'request', cwd: f.workspace, session, after: 20, model: 'fixture', thinking: 'off', receives: true }));
+  assert.doesNotMatch(actions!, /spawn-machine/);
+  await assert.rejects(window.request('spawn-machine', JSON.stringify({ tasks: [{ task: 'wrong' }], machine: 'lab' }), f.workspace));
+  await until(() => f.idle.length > 1 && f.reports.length);
+  assert.ok(f.reports.ready[0].quiet);
+  const projected = readRuns(f.dir)[0];
+  assert.ok(projected.connected && projected.machine === 'lab' && !projected.window && !projected.sessionFile);
+  assert.deepEqual(f.home.ids, []); assert.equal(f.home.remoteActive, false);
+  await assert.rejects(f.home.remove(id), /connected window/);
+  assert.match(await f.home.tell(id, 'news'), /sent/);
+  await until(() => inbox.some(text => text.includes('news')));
+  assert.deepEqual(await f.home.page(id, {}), { page: 'talk|current\n[characters 0-12 of 12]' });
+  const child = (await window.request('spawn', JSON.stringify([{ task: 'hold survivor' }]), f.workspace))!.slice(9, 17);
+  await until(() => f.release.has('hold survivor') && f.home.history.records.get(child)?.parentId === id);
+  disconnect();
+  await window.request('tell-main', 'progress', undefined, { from: 'agent' });
+  await window.request('completing');
+  await window.request('handoff', 'Finished.');
+  assert.equal(f.children.live(child)?.info.inheritedFrom, id);
+  assert.equal(f.reports.length, 1);
+  const drop = f.bridge();
+  await until(() => f.home.history.records.get(id)?.sessionFile && f.reports.length === 3);
+  assert.match(f.reports.ready[1].text, /Connected agent message: progress/);
+  assert.equal(f.home.history.records.get(child)?.parentId, undefined);
+  await assert.rejects(f.home.tell(id, 'after'), /cannot be resumed/);
+  drop();
+  assert.deepEqual(await f.home.page(id, {}), f.home.transcript(id));
   assert.equal(runTranscript(f.home.transcript(id)!), 'talk|current');
   assert.doesNotMatch(readFileSync(f.home.history.records.get(id)!.sessionFile!, 'utf8'), /previous/);
   const ledger = new UsageLedger(f.dir);
   assert.deepEqual(ledger.entries.map(e => e.id), [`entry:current:${new Date(30).toISOString()}`]);
   assert.equal(ledger.entries[0].usage.output, 27);
-  assert.match(f.reports.ready[0].text, /zoom\("window02"\)/);
-  assert.ok(!f.reports.ready[0].text.includes(f.workspace));
+  assert.match(f.reports.ready[2].text, /zoom\("window02"\)/);
+  assert.ok(!f.reports.ready[2].text.includes(f.workspace));
 });

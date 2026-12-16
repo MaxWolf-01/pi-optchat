@@ -14,13 +14,12 @@ type Pending = { machine: string; request: Request; route: (socket?: Socket) => 
 /** Local app announcements outlive individual links. A reconnect reissues unanswered requests with the same opId. */
 export class RemoteHome {
   private readonly catalogs = new Map<Socket, string[]>();
-  private readonly links = new Map<string, { socket: Socket; pulls: TranscriptPulls }>();
+  private readonly links = new Map<string, { socket: Socket; pulls: TranscriptPulls; announcedIdle?: boolean }>();
   private readonly pending = new Map<string, Pending>();
   private closing = false;
   private readonly ready = new Set<Socket>();
   /** Remains true across an intentional idle disconnect. Unknown after Home restarts: reconnect to drain reports. */
   private readonly idle = new Set<string>();
-  private readonly announcedIdle = new Set<string>();
   // Main already has PendingReports receipts. For windows, remember the one event per machine
   // that might be replayed: no second event is sent until the worker has persisted our ACK.
   private delivered: Map<string, string>;
@@ -34,12 +33,13 @@ export class RemoteHome {
   }
   private update(machine: string, catalog?: Socket) {
     if (this.closing) return;
-    const socket = this.links.get(machine)?.socket, needed = this.needsLink(machine);
-    if (socket && !this.ready.has(socket)) return;
-    if (!socket && !needed) return;
-    if (!catalog && socket && this.announcedIdle.has(machine) === !needed) return;
-    const kind = !socket ? 'connect' : needed ? 'busy' : 'idle';
-    if (needed) this.announcedIdle.delete(machine); else this.announcedIdle.add(machine);
+    const link = this.links.get(machine), needed = this.needsLink(machine);
+    if (link && !this.ready.has(link.socket)) return;
+    if (!link && !needed) return;
+    // The first busy/idle event for each link tells the app the worker has received its context.
+    if (!catalog && link?.announcedIdle === !needed) return;
+    const kind = !link ? 'connect' : needed ? 'busy' : 'idle';
+    if (link) link.announcedIdle = !needed;
     for (const [client, names] of this.catalogs) if ((!catalog || client === catalog) && names.includes(machine)) send(client, { kind, machine });
   }
   private route(machine: string, socket?: Socket) {
@@ -53,7 +53,7 @@ export class RemoteHome {
       if (machine && this.links.get(machine)?.socket === socket) {
         if (this.links.get(machine)?.pulls.busy) this.idle.delete(machine);
         this.links.delete(machine);
-        this.announcedIdle.delete(machine); this.route(machine);
+        this.route(machine);
       }
     });
     receive<ToHome | Announcement>(socket, async frame => {
@@ -67,7 +67,9 @@ export class RemoteHome {
         this.links.get(machine)?.socket.destroy();
         this.links.set(machine, { socket, pulls: new TranscriptPulls(socket, this.children, warn) });
         this.idle.delete(machine);
-        send(socket, { kind: 'hello', version: 1 }); return;
+        try { send(socket, { kind: 'hello', version: 1, context: await this.children.remoteContext() }); }
+        catch (error) { throw new Error(`Cannot seed ${machine}: ${String(error)}`); } // receive closes the link and warns Home.
+        return;
       }
       if (!machine) throw new Error('No machine attached.');
       // During import, keep the pipe and backpressure the worker. Never ACK a report we haven't recorded.
@@ -94,7 +96,6 @@ export class RemoteHome {
         case 'idle': this.update(machine); break;
         case 'run': {
           if (!isRun(frame.run)) throw new Error('Invalid remote projection.');
-          if ((frame.run.window || frame.run.connected) && isActiveRun(frame.run)) break;
           const run = this.children.project(machine, frame.run);
           if (frame.run.sessionFile) pulls.observe(run);
           if (this.ready.has(socket)) { pulls.next(); this.update(machine); }

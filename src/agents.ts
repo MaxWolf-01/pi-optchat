@@ -1,6 +1,6 @@
 import { isDeepStrictEqual } from 'node:util';
 import { randomUUID } from 'node:crypto';
-import { copyFileSync, existsSync, readFileSync, statSync } from 'node:fs';
+import { existsSync, readFileSync, statSync } from 'node:fs';
 import { join, dirname, resolve } from 'node:path';
 import { homedir } from 'node:os';
 import { createAgentSession, DefaultResourceLoader, SessionManager, SettingsManager, getAgentDir, type AgentSession, type AgentSessionEvent, type ExtensionAPI, type InlineExtension, type InputSource, type ModelRegistry } from '@earendil-works/pi-coding-agent';
@@ -18,10 +18,10 @@ import { noteLimits, noteRefusal } from './limits.ts';
 import type { Memory } from './memory.ts';
 import { childMemory, type ChildMemory } from './memory-replica.ts';
 import type { ReportOptions } from './pending-reports.ts';
-import type { ModelChoice } from './profiles.ts';
+import type { ModelChoice, ProfileConfig } from './profiles.ts';
 import { cachePayload } from './core/cache.ts';
 import { childInput, splitChildTask } from './core/messages.ts';
-import { alive, markForRestart, runMessages, placement, requireLocal, CUT_OFF, reportHead, RunHistory, isActiveRun, isRunning, isSibling, transition, savedSession, undelivered, sentText, queuedWindows, unqueueWindow, type Guidance, type RemoteHandoff, type RemoteWindow, type RunInfo, type RunState, type FinishReason } from './runs.ts';
+import { alive, markForRestart, runMessages, windowEntries, placement, requireLocal, CUT_OFF, reportHead, RunHistory, isActiveRun, isRunning, isSibling, transition, savedSession, undelivered, sentText, queuedWindows, unqueueWindow, type Guidance, type RemoteHandoff, type RemoteWindow, type RunInfo, type RunState, type FinishReason } from './runs.ts';
 import { Adoption } from './adoption.ts';
 import { ReportBatch, type ChildReport, type HoldReports } from './report-batch.ts';
 import { atomicWrite } from './store.ts';
@@ -32,7 +32,7 @@ import { result, type PageRequest } from './core/tools.ts';
 import type { RemoteHome } from './remote/home.ts';
 import type { Event as RemoteEvent, Root } from './remote/protocol.ts';
 import { HANDOFF_TIMEOUT, handoffText, withUndelivered, type HandoffEvidence } from './handoff.ts';
-import { DEFAULT_SETTINGS, type Settings } from './settings.ts';
+import { DEFAULT_SETTINGS } from './settings.ts';
 import { THINKING } from './profiles.ts';
 import { oneLine } from './inspector.ts';
 import type { WindowTitleOptions } from './window-client.ts';
@@ -76,7 +76,7 @@ interface Options { parentSession?: string; usage?: UsageLedger; createSession?:
   /** Worker roots report even during shutdown. Their parent isn't a local run. */
   rootReport?: (id: string, text: string, count?: number, batch?: string) => void;
   /** Read on every spawn, so a changed profile setting applies to the next one. Missing settings take their defaults. */
-  settings?: () => Partial<Settings>;
+  settings?: () => Partial<ProfileConfig>;
   /** The compactor's handoff, when the window can't write its own. */
   summarizeHandoff?: (run: RunInfo, messages: AgentMessage[], descendants?: HandoffEvidence[], signal?: AbortSignal) => Promise<string>;
   /** How long a window may take to write its handoff before the compactor writes it; 5 minutes by default. */
@@ -200,7 +200,7 @@ export class Children {
       } catch (error) { warn(`Could not backfill child usage for ${run.id}: ${String(error)}`); }
     }
   }
-  private get settings(): Settings { return { ...DEFAULT_SETTINGS, ...this.options.settings?.() }; }
+  private get settings() { return { ...DEFAULT_SETTINGS, ...this.options.settings?.() }; }
   private full(extra: number) { return this.running.size + this.launching + extra > this.settings.maxAgents; }
   /** A model named `provider/id`, as runs record it. */
   /** The models a task may name, one `provider/id` per line: every model Pi is logged in to, the profile's subagent choice marked. */
@@ -212,7 +212,7 @@ export class Children {
     return names.map(name => name === fallback ? `${name}  (subagent default, thinking ${profile.thinking})` : name).join('\n');
   }
   private find(name: string) { const slash = name.indexOf('/'); return slash > 0 ? this.registry.find(name.slice(0, slash), name.slice(slash + 1)) : undefined; }
-  private get projected() { return [...this.history.records.values()].filter(run => run.machine && isActiveRun(run)); }
+  private get projected() { return [...this.history.records.values()].filter(run => run.machine && !run.connected && isActiveRun(run)); }
   get ids() { return [...this.running.keys(), ...this.projected.map(run => run.id)]; }
   get remoteActive() { return !!this.remote?.busy || this.projected.length > 0; }
   get active() { return this.completions.size > 0 || this.launching > 0 || this.settling > 0; }
@@ -288,6 +288,7 @@ export class Children {
     if (parent) return this.toWindow(parent, text, count, id);
     await this.report(text, { id, count, quiet });
   }
+  async remoteContext() { return this.context(await this.memory.view()); }
   private context(view: string) {
     return { view, settings: this.settings, choice: this.choice(), instructions: this.instructions(), session: this.options.parentSession ?? '' };
   }
@@ -850,7 +851,7 @@ export class Children {
     if (run?.machine && this.remote) {
       if (caller && caller !== run.parentId) throw new Error('You can only guide your own children.');
       if (!isActiveRun(run) && caller !== run.parentId) throw new Error(`Only its parent can resume ${id}.`);
-      return this.remote.call(run.machine, { action: 'tell', id, message, source, context: this.context(await this.memory.view()) });
+      return this.remote.call(run.machine, { action: 'tell', id, message, source, context: await this.remoteContext() });
     }
     if (run) requireLocal(run);
     if (!live && run && placement(run) === 'window') {
@@ -1172,16 +1173,10 @@ export class Children {
     const from = run.window?.session;
     if (run.sessionFile || !from || !existsSync(from)) return;
     const copy = join(this.profileDirectory, 'runs', `${run.id}.jsonl`);
-    const after = run.window?.after;
     try {
-      if (after === undefined) copyFileSync(from, copy);
-      else {
-        // A Pi session can span several /complete conversations. Keep only this one's entries, including usage.
-        const entries = sdk.parseSessionEntries(readFileSync(from, 'utf8')).filter(entry => entry.type === 'session'
-          || (entry.type === 'message' ? entry.message.timestamp : Date.parse(entry.timestamp)) >= after);
-        if (!entries.length) return;
-        atomicWrite(copy, entries.map(entry => JSON.stringify(entry)).join('\n') + '\n');
-      }
+      const own = windowEntries(from, run.id, run.window?.after);
+      if (!own.length) return;
+      atomicWrite(copy, own.map(entry => JSON.stringify(entry)).join('\n') + '\n');
       run.sessionFile = copy; this.save(run);
     } catch (error) { this.warn(`Could not copy the transcript of window ${run.id}: ${String(error)}`); return; }
     // Its turns, the handoff's too, count as this profile's, as a subagent's do.
@@ -1252,6 +1247,7 @@ export class Children {
   async remove(id: string) {
     const record = this.history.records.get(id);
     if (!record) throw new Error(`No subagent ${id}.`);
+    if (record.machine && record.connected && isActiveRun(record)) throw new Error(`${id} is a connected window. Complete or close it before deleting it.`);
     if (record.machine && this.remote) {
       // 'deleted' frames can break the tree before the reply, or go missing entirely on reconnect.
       const descendants = new Set(this.history.descendants(id).map(child => child.id));

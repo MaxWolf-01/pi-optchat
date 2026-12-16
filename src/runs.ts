@@ -88,6 +88,22 @@ export const isHandingOff = (run: RunInfo) => !isActiveRun(run) && !!run.handoff
 export const CUT_OFF = 'Pi closed before this agent finished. Its partial transcript is retained.';
 const windowOf = (details: unknown) => typeof details === 'object' && details !== null && 'window' in details && typeof details.window === 'string' ? details.window : undefined;
 
+/** A queued handoff can arrive after its file was reused. A completion on another branch is not our end.
+ * Older windows tagged only the handoff request, not the completion marker itself. */
+export function windowEntries(file: string, id: string, after?: number) {
+  const own = [];
+  let handoff: string | undefined;
+  for (const entry of parseSessionEntries(readFileSync(file, 'utf8'))) {
+    if (entry.type === 'custom_message' && entry.customType === HANDOFF_TYPE) handoff = windowOf(entry.details);
+    if (entry.type === 'custom' && entry.customType === COMPLETED_TYPE) {
+      if ((windowOf(entry.data) ?? handoff) === id) break;
+      handoff = undefined;
+    }
+    if (entry.type === 'session' || after === undefined || (entry.type === 'message' ? entry.message.timestamp : Date.parse(entry.timestamp)) >= after) own.push(entry);
+  }
+  return own;
+}
+
 /**
  * Messages saved in a session file. Drops `optchat-report` entries drained into a remote window's closing `/complete`
  * handoff turn: Pi's steering queue can drain one or more unread messages after `HANDOFF_TYPE` when `/complete` aborts

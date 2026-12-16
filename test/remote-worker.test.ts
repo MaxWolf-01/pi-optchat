@@ -3,8 +3,8 @@ import { spawnSync } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
 import { existsSync, mkdtempSync, readFileSync, utimesSync, writeFileSync } from 'node:fs';
 import { createConnection } from 'node:net';
-import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { homedir, tmpdir } from 'node:os';
+import { basename, join } from 'node:path';
 import { test, type TestContext } from 'node:test';
 import { setTimeout as delay } from 'node:timers/promises';
 import { random, seed as traceSeed, soak } from './fixtures/reliability.ts';
@@ -50,11 +50,11 @@ async function setup(t: TestContext, maxAgents = 4, groupReports = false, worksp
   const idle: string[] = [], busy: string[] = [];
   receive<CatalogEvent>(catalog, frame => { if (frame.kind === 'connect') connects.push(frame.machine); if (frame.kind === 'idle') idle.push(frame.machine); if (frame.kind === 'busy') busy.push(frame.machine); }, warn);
   send(catalog, { kind: 'machines', machines: ['lab'] });
-  const bridge = (drop?: (frame: ToWorker | ToHome) => boolean) => {
+  const bridge = (drop?: (frame: ToWorker | ToHome) => boolean, cwd?: string) => {
     const a = createConnection(profileSocket(dir, 'remote')), b = createConnection(profileSocket(workspace, 'remote'));
     const disconnect = () => { a.destroy(); b.destroy(); };
     for (const pipe of [a, b]) pipe.on('close', disconnect).on('error', disconnect);
-    send(a, { kind: 'link', machine: 'lab' });
+    send(a, { kind: 'link', machine: 'lab', cwd });
     receive<ToWorker>(a, frame => { if (drop?.(frame)) disconnect(); else send(b, frame); }, warn);
     receive<ToHome>(b, frame => { if (drop?.(frame)) disconnect(); else send(a, frame); }, warn);
     return disconnect;
@@ -105,6 +105,23 @@ test('the catalog is lazy on first use, then reconnects known workers on Home re
   send(catalog, { kind: 'machines', machines: ['unused', 'lab', 'receipts-only'] });
   await until(() => events.includes('receipts-only'));
   assert.deepEqual(events, ['lab', 'receipts-only']);
+});
+
+test('relinking updates the default folder for new spawns only, without restarting the worker', async t => {
+  const f = await setup(t);
+  f.bridge();
+  const original = await f.start('hold original');
+  await until(() => f.busy.length);
+  const project = mkdtempSync(join(homedir(), 'project-'));
+  const name = basename(project);
+  for (const [cwd, expected] of [[name, project], [`~/${name}`, project], ['~', homedir()]] as const) {
+    const before = f.busy.length;
+    f.bridge(undefined, cwd);
+    await until(() => f.busy.length > before);
+    const id = await f.start(`inspect ${cwd}`);
+    assert.equal(f.children.history.records.get(id)?.cwd, expected);
+  }
+  assert.equal(f.children.history.records.get(original)?.cwd, f.workspace);
 });
 
 test('a warm remote resume sees the rebuilt view and zoom IDs together, then keeps the new prefix', async t => {

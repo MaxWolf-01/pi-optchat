@@ -88,7 +88,7 @@ export class RemoteHome {
         machine = frame.machine;
         this.links.get(machine)?.socket.destroy();
         this.links.set(machine, { socket, pulls: new TranscriptPulls(socket, this.children, warn) });
-        try { send(socket, { kind: 'hello', version: REMOTE_PROTOCOL, context: await this.children.remoteContext() }); }
+        try { send(socket, { kind: 'hello', version: REMOTE_PROTOCOL, cwd: frame.cwd, context: await this.children.remoteContext() }); }
         catch (error) { throw new Error(`Cannot seed ${machine}: ${String(error)}`); } // receive closes the link and warns Home.
         return;
       }

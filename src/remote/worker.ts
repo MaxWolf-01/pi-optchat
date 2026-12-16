@@ -1,10 +1,11 @@
 import { existsSync, readdirSync, readFileSync, rmSync, statSync } from 'node:fs';
 import type { Socket } from 'node:net';
+import { homedir } from 'node:os';
 import { join } from 'node:path';
 import type { AssistantMessage } from '@earendil-works/pi-ai';
 import type { ModelRegistry } from '@earendil-works/pi-coding-agent';
 import type { RunInfo } from '../run-record.ts';
-import { Children } from '../agents.ts';
+import { Children, taskDirectory } from '../agents.ts';
 import { runPage } from '../core/tools.ts';
 import { UsageLedger } from '../usage.ts';
 import { createWindowTitler } from '../window-title.ts';
@@ -121,7 +122,7 @@ function openWorker(dir: string, cwd: string, registry: ModelRegistry, warn: (te
       for (const run of children.working) if (!run.connected && !run.parentId && run.state !== 'stopping') void children.tell(run.id, OFFLINE).catch(error => warn(String(error)));
     }, noticeMs).unref();
   }
-  async function perform(op: Operation) {
+  async function perform(op: Operation, directory: string) {
     if ('context' in op) seed(op.context);
     switch (op.action) {
       case 'spawn': {
@@ -132,7 +133,7 @@ function openWorker(dir: string, cwd: string, registry: ModelRegistry, warn: (te
           while (run?.parentId) run = children.history.records.get(run.parentId);
           if (run?.homeWindow !== op.parent) throw new Error('You can only adopt your own descendants.');
         }
-        return children.start(op.tasks, cwd, undefined, undefined, op.adopt, op);
+        return children.start(op.tasks, directory, undefined, undefined, op.adopt, op);
       }
       case 'tell': return children.tell(op.id, op.message, op.source);
       case 'interrupt': return children.interrupt(op.id, 'started');
@@ -157,11 +158,13 @@ function openWorker(dir: string, cwd: string, registry: ModelRegistry, warn: (te
   void children.recoverHandoffs().catch(error => warn(`Could not recover worker handoffs: ${String(error)}`));
   let queue = children.resumeCutOff().then(disconnected).catch(error => warn(`Could not resume remote agents: ${String(error)}`));
   function accept(socket: Socket) {
+    let directory = cwd;
     socket.on('close', () => { if (socket === link) { link = undefined; disconnected(); } });
     receive<ToWorker>(socket, async frame => {
       if (frame.kind === 'hello') {
         if (frame.version !== REMOTE_PROTOCOL) throw new Error(`Unsupported worker protocol version ${frame.version}.`);
         if (frame.context) seed(frame.context);
+        directory = frame.cwd === undefined ? cwd : taskDirectory(homedir(), frame.cwd);
         link?.destroy(); link = socket; clearTimeout(timer); timer = undefined;
         syncing = true;
         try {
@@ -188,7 +191,7 @@ function openWorker(dir: string, cwd: string, registry: ModelRegistry, warn: (te
       }
       if (frame.kind !== 'request') throw new Error('Unknown worker request.');
       const run = async () => {
-        const reply = await execute(dir, frame, perform);
+        const reply = await execute(dir, frame, op => perform(op, directory));
         send(socket, reply); activity(); disconnected();
       };
       const fail = (error: unknown) => { warn(String(error)); socket.destroy(); };

@@ -28,9 +28,9 @@ import { Adoption, type WindowDestination } from './adoption.ts';
 import { ReportBatch, type ChildReport, type HoldReports } from './report-batch.ts';
 import { atomicWrite } from './store.ts';
 import { UsageLedger } from './usage.ts';
-import { fullChat, refreshFraction, runLabel, textContent } from './transcript.ts';
+import { fullChat, refreshFraction, runLabel, runTranscript, textContent } from './transcript.ts';
 import { Type, type Static } from 'typebox';
-import { result, type PageRequest } from './core/tools.ts';
+import { result, runPage, type PageRequest } from './core/tools.ts';
 import type { RemoteHome } from './remote/home.ts';
 import type { Event as RemoteEvent, ResolvedRoot } from './remote/protocol.ts';
 import { HANDOFF_TIMEOUT, handoffText, withUndelivered, type HandoffEvidence } from './handoff.ts';
@@ -272,7 +272,12 @@ export class Children {
   }
   page(id: string, page: PageRequest, signal?: AbortSignal, reader?: string) {
     const run = this.history.records.get(id);
-    if (!run?.machine || run.sessionFile && existsSync(run.sessionFile)) return this.transcript(id, reader);
+    if (!run) return;
+    if (!run.machine || run.sessionFile && existsSync(run.sessionFile)) {
+      const messages = this.transcript(id, reader);
+      if (!messages) return;
+      return { page: runPage(runTranscript(messages, run), page.offset, page.limit) };
+    }
     if (!this.history.canRead(reader, id)) return;
     if (!this.remote) throw new Error(`${run.machine} is offline.`);
     return this.remote.call(run.machine, { action: 'zoom', id, page }, signal).then(page => ({ page }));
@@ -399,12 +404,16 @@ export class Children {
   private async launch(tasks: Task[], cwd: string, signal: AbortSignal | undefined, parentId: string | undefined, connected = false, adoption?: Adoption, root?: ResolvedRoot) {
     for (const directory of tasks.map(t => taskDirectory(cwd, t.cwd))) if (!existsSync(directory) || !statSync(directory).isDirectory()) throw new Error(`No such directory: ${directory}`);
     const profile = this.choice();
-    const runs = tasks.map(task => {
+    const runs = [];
+    for (const task of tasks) {
       const name = task.model ?? `${profile.provider}/${profile.model}`, model = this.find(name);
-      // Like Pi's own setModel: a named model needs auth, so a guess at a provider the user isn't logged in to fails here, not in the child.
-      if (!model || task.model && !this.registry.hasConfiguredAuth(model)) throw new Error(`Subagent model unavailable: ${name}. Models you can use: ${this.registry.getAvailable().map(m => `${m.provider}/${m.id}`).join(', ') || 'none'}.`);
-      return { ...task, model, thinking: task.thinking ?? profile.thinking };
-    });
+      // Home's default may not be signed in here. Like Pi, allow async discovery beyond the registry snapshot.
+      if (!model || !this.registry.hasConfiguredAuth(model) && !await this.registry.getProviderAuth(model.provider)) {
+        const available = this.registry.getAvailable().map(m => `${m.provider}/${m.id}`).join(', ');
+        throw new Error(`Subagent model unavailable: ${name}. Models you can use: ${available || 'none'}.`);
+      }
+      runs.push({ ...task, model, thinking: task.thinking ?? profile.thinking });
+    }
     if (this.closing) throw new Error('Profile is closing.');
     this.settling++;
     let view: string;

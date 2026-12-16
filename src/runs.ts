@@ -189,6 +189,8 @@ export class RunHistory {
     atomicWrite(join(this.directory, run.machine ? 'remote' : '.', `${run.id}.optchat.json`), JSON.stringify(run));
   }
   save(run: RunInfo) {
+    // Pi reserves the filename at launch for crash recovery but writes nothing until the first turn.
+    if (!isActiveRun(run) && run.sessionFile && !existsSync(run.sessionFile)) delete run.sessionFile;
     this.persist(run);
     this.records.set(run.id, run); this.onSave?.(run);
   }

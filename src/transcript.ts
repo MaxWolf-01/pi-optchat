@@ -7,6 +7,7 @@ import { AT_WORK } from './core/prompts.ts';
 import { record } from './core/cache.ts';
 import { DEFAULT_SETTINGS } from './settings.ts';
 import { REPORT_RECEIPT } from './pending-reports.ts';
+import { isActiveRun, type RunInfo } from './run-record.ts';
 import { imageRef } from './images.ts';
 
 export const RUN_BOUNDARY = 'optchat.run';
@@ -102,7 +103,10 @@ export const withoutFullChat = (text: string) => text.replace(/\n\nFull chat: zo
 /** Tool calls and results in a run transcript keep their head and tail, so a page holds many steps. */
 const STEP = 1_000;
 /** A subagent's chat for zoom, as `kind|text` lines: its task without the memory view, replies, tool calls and results, and what it was told. */
-export function runTranscript(messages: readonly AgentMessage[]) {
+export function runTranscript(messages: readonly AgentMessage[], run?: RunInfo) {
+  if (!messages.length && run && !isActiveRun(run)) {
+    return `No conversation was recorded. Run status: ${run.state}.${run.report ? `\nReport: ${run.report}` : ''}`;
+  }
   const task = messages.find(message => message.role === 'user');
   return messages.flatMap(message => {
     if (message.role === 'user') {

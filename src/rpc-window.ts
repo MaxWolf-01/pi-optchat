@@ -16,7 +16,7 @@ import { placeView } from './core/messages.ts';
 import { connectWindow, isStringList } from './window-client.ts';
 import { HANDOFF_TIMEOUT, handoffText } from './handoff.ts';
 import { queueWindow, readRun, runMessages, unqueueWindow, type FinishReason, type RemoteHandoff, type RemoteWindow } from './runs.ts';
-import { COMPLETED_TYPE, HANDOFF_TYPE, MAIN_GUIDANCE, REPORT_TYPE, textContent } from './transcript.ts';
+import { COMPLETED_TYPE, HANDOFF_TYPE, MAIN_GUIDANCE, REPORT_TYPE, runTranscript, textContent } from './transcript.ts';
 
 /**
  * What this Pi is to its profile, for RPC hosts: `setStatus` with this key carries it as JSON (see `Role`).
@@ -200,7 +200,7 @@ export async function openRemoteWindow(pi: ExtensionAPI, ctx: ExtensionContext, 
       if (!/^[\w-]+$/.test(run)) return undefined;
       try {
         const info = readRun(dir, run);
-        if (!info.machine) return runMessages(info);
+        if (!info.machine) return runTranscript(runMessages(info), info);
       } catch { return undefined; }
       await register({ quiet: true });
       if (!connection || !registered) throw new Error('No main window is reachable for remote zoom');

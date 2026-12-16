@@ -1,6 +1,7 @@
 import { createReadStream } from 'node:fs';
 import type { Socket } from 'node:net';
 import type { Children } from '../agents.ts';
+import { record } from '../core/cache.ts';
 import { isActiveRun, type RunInfo } from '../run-record.ts';
 import { drain, send, type Transcript } from './protocol.ts';
 
@@ -15,7 +16,10 @@ export async function streamTranscript(socket: Socket, id: string, current: () =
         if (send(socket, { kind: 'transcript', id, data: chunk.toString('base64') }) === false) await drain(socket);
       }
     } catch (error) {
-      send(socket, { kind: 'transcript', id, error: String(error) }); return;
+      // The file can disappear between projection and open. Never publish a partial read as a success.
+      if (!record(error) || error.code !== 'ENOENT' || error.syscall !== 'open') {
+        send(socket, { kind: 'transcript', id, error: String(error) }); return;
+      }
     }
   }
   send(socket, { kind: 'transcript', id });

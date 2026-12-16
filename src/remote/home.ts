@@ -157,6 +157,7 @@ export class RemoteHome {
           if (!isRun(frame.run)) throw new Error('Invalid remote projection.');
           const run = this.children.project(machine, frame.run);
           if (frame.run.sessionFile) pulls.observe(run);
+          else pulls.drop(run.id);
           if (this.ready.has(socket)) { pulls.next(); this.update(machine); }
           break;
         }

@@ -4,11 +4,10 @@ import { Type } from 'typebox';
 import { Value } from 'typebox/value';
 import { HOME_SPAWN, INTERRUPTED, type Children } from './agents.ts';
 import { PAGE } from './core/memory.ts';
-import { runPage } from './core/tools.ts';
 import type { AgentMessage } from '@earendil-works/pi-agent-core';
 import { record } from './core/cache.ts';
 import { checkPatch, checkSocketPath, isWindows, profileSocket, removeStaleSocket, type ConfigPatch } from './profiles.ts';
-import { runTranscript, textContent } from './transcript.ts';
+import { textContent } from './transcript.ts';
 import { isActiveRun, isRemoteWindow, type RunInfo } from './runs.ts';
 import type { createWindowTitler } from './window-title.ts';
 import { HANDOFF_REQUEST } from './prompts.ts';
@@ -98,8 +97,7 @@ export async function serveWindows(directory: string, children: Children, availa
             const args: unknown = JSON.parse(frame.text ?? 'null');
             if (!Value.Check(ZOOM, args)) throw new Error('An agent ID and page are required');
             const transcript = await children.page(args.id, args.page, controller.signal);
-            const text = Array.isArray(transcript) ? runPage(runTranscript(transcript), args.page.offset, args.page.limit) : transcript?.page;
-            send({ kind: 'reply', id: frame.id, text }); return;
+            send({ kind: 'reply', id: frame.id, text: transcript?.page }); return;
           } else if (frame.action === 'configure') {
             // Another app's settings change (pi-optchat/files' updateConfig), checked again here and applied as the settings page does.
             if (!configure) throw new Error('This Pi takes no settings changes');

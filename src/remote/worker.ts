@@ -6,7 +6,6 @@ import type { AssistantMessage } from '@earendil-works/pi-ai';
 import type { ModelRegistry } from '@earendil-works/pi-coding-agent';
 import { isActiveRun, type RunInfo } from '../run-record.ts';
 import { Children, taskDirectory } from '../agents.ts';
-import { runPage } from '../core/tools.ts';
 import { UsageLedger } from '../usage.ts';
 import { createWindowTitler } from '../window-title.ts';
 import { createHandoffSummarizer } from '../handoff.ts';
@@ -15,7 +14,6 @@ import { checkWorkspace } from './workspace.ts';
 import { MemoryReplica } from '../memory-replica.ts';
 import { defaults } from '../profiles.ts';
 import { atomicWrite } from '../store.ts';
-import { runTranscript } from '../transcript.ts';
 import { streamTranscript } from './transcripts.ts';
 import { reportReceipt } from '../pending-reports.ts';
 import { Outbox } from './outbox.ts';
@@ -38,6 +36,8 @@ function pruneReceipts(dir: string, warn: (message: string) => void) {
  * report or handoff must not prevent the snapshot reaching ready (and the outbox replay after it). */
 function projection(run: RunInfo): RunInfo {
   const projected = { ...run, pendingReport: undefined, guidance: run.guidance.filter(g => g.state !== 'delivered') };
+  // Running paths are reservations; old terminal records may also name files Pi never wrote.
+  if (projected.sessionFile && (isActiveRun(run) || !existsSync(projected.sessionFile))) delete projected.sessionFile;
   if (Buffer.byteLength(JSON.stringify(projected)) < 3_900_000) return projected;
   const notice = `Too large to preview. See the transcript with zoom("${run.id}").`;
   return { ...projected, task: `${run.task.slice(0, 500)}… ${notice}`, guidance: [], report: run.report && notice,
@@ -186,9 +186,9 @@ function openWorker(dir: string, cwd: string, registry: ModelRegistry, warn: (te
       }
       case 'delete': if (children.history.records.has(op.id)) await children.remove(op.id); return 'Deleted.';
       case 'zoom': {
-        const messages = children.transcript(op.id);
-        if (!messages) throw new Error(`No run ${op.id}.`);
-        return runPage(runTranscript(messages), op.page.offset, op.page.limit);
+        const transcript = await children.page(op.id, op.page);
+        if (!transcript) throw new Error(`No run ${op.id}.`);
+        return transcript.page;
       }
       default: throw new Error('Unknown worker operation.');
     }
@@ -226,7 +226,7 @@ function openWorker(dir: string, cwd: string, registry: ModelRegistry, warn: (te
               const known = frame.known?.[id];
               if (known) {
                 const [digest, hasSession] = known.split(':');
-                if (digest === runDigest(projected) && (!current.sessionFile || hasSession === '1')) continue;
+                if (digest === runDigest(projected) && (!projected.sessionFile || hasSession === '1')) continue;
               }
             }
             if (send(socket, { kind: 'run', run: projected }) === false) await drain(socket);

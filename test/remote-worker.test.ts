@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
 import { once } from 'node:events';
-import { existsSync, mkdtempSync, readFileSync, statSync, utimesSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdtempSync, readFileSync, rmSync, statSync, utimesSync, writeFileSync } from 'node:fs';
 import { createConnection } from 'node:net';
 import { homedir, tmpdir } from 'node:os';
 import { basename, join } from 'node:path';
@@ -10,7 +10,7 @@ import { test, type TestContext } from 'node:test';
 import { setTimeout as delay } from 'node:timers/promises';
 import { random, seed as traceSeed, soak } from './fixtures/reliability.ts';
 import { fixtureProvider, type Sent } from './fixtures/rpc-provider.ts';
-import { ModelRegistry, ModelRuntime } from '@earendil-works/pi-coding-agent';
+import { AgentSession, ModelRegistry, ModelRuntime } from '@earendil-works/pi-coding-agent';
 import { Children } from '../src/agents.ts';
 import { REMOTE_PROTOCOL, applyMemoryDelta, attachAgent, memoryDelta, memoryDirectory, memoryManifest, profileSocket, readRuns } from '../src/files.ts';
 import { Memory } from '../src/memory.ts';
@@ -36,13 +36,15 @@ async function setup(t: TestContext, maxAgents = 4, groupReports = false, worksp
   const calls: Sent[] = [], release = new Map<string, () => void>();
   runtime.registerProvider('fixture', fixtureProvider(calls, request => {
     const task = request.startsWith('Ending:') && request.includes('hold summary') ? 'hold summary' : request.split('Your task:\n').at(-1)!;
+    if (task === 'fail after turn starts') return Promise.reject(new Error('fixture provider failed'));
     if (task.startsWith('hold')) return new Promise<string>(resolve => release.set(task, () => resolve(`finished ${task}`)));
   }));
   const registry = new ModelRegistry(runtime), warnings: string[] = [], warn = (text: string) => warnings.push(text);
   let memory = new Memory(dir, async () => 'summary');
   const reports = new PendingReports(dir);
   memory.append('user', 'first frozen view');
-  const openHome = (parentSession = 'main') => new Children(memory, registry, () => ({ provider: 'fixture', model: 'fixture', thinking: 'off' }), () => '',
+  const choice = { provider: 'fixture', model: 'fixture', thinking: 'off' as const };
+  const openHome = (parentSession = 'main') => new Children(memory, registry, () => choice, () => '',
     async (text, options) => { reports.record(text, memory, options); }, warn, dir, { usage: new UsageLedger(dir), parentSession, settings: () => ({ maxAgents, subagentLevels: 3, groupReports, compactor: { provider: 'fixture', model: 'fixture', thinking: 'off' } }) });
   let home = openHome(), close = await serveHome(dir, home, () => true, warn, 500);
   const open = (shutdown?: () => void) => serveWorker(workspace, workspace, registry, warn, { noticeMs: maxAgents === 1 ? 60 : undefined, shutdown, idleMs: 200 });
@@ -77,7 +79,7 @@ async function setup(t: TestContext, maxAgents = 4, groupReports = false, worksp
     };
     return { messages, spawn };
   };
-  return { dir, workspace, get home() { return home; }, window, get children() { return worker.children; }, calls, release, bridge, start, connects, idle, busy, uses, get memory() { return memory; }, reports,
+  return { dir, workspace, registry, choice, get home() { return home; }, window, get children() { return worker.children; }, calls, release, bridge, start, connects, idle, busy, uses, get memory() { return memory; }, reports,
     async restartHome(session?: string) {
       await close(); await home.close(); await memory.close();
       memory = new Memory(memoryDirectory(dir), async () => 'summary');
@@ -568,6 +570,68 @@ test('repeated failed handshakes share a single offline tell deadline', async t 
   assert.ok(ms >= 450 && ms < 950, `tell timed out after ${ms}ms`);
 });
 
+test('workers check the profile default against their own credentials, including async discovery', async t => {
+  const f = await setup(t); f.bridge();
+  f.registry.registerProvider('locked', { ...fixtureProvider(), apiKey: undefined });
+  f.choice.provider = 'locked';
+  await assert.rejects(f.start('no login'), /Subagent model unavailable: locked\/fixture\. Models you can use: .*fixture\/fixture/);
+  assert.equal(f.children.history.records.size, 0);
+  assert.equal(f.reports.length, 0);
+  // Simulate a stale snapshot. The fixture's configured key still resolves on demand.
+  t.mock.method(f.registry, 'hasConfiguredAuth', () => false);
+  f.choice.provider = 'fixture';
+  const id = await f.start('discovered');
+  await until(() => f.home.history.records.get(id)?.state === 'completed');
+});
+
+test('a failure before the first turn zooms as metadata and never schedules a transcript pull, even on reconnect', async t => {
+  const f = await setup(t), pulls: string[] = [];
+  const observe = (frame: ToWorker | ToHome) => { if (frame.kind === 'pull') pulls.push(frame.id); return false; };
+  const disconnect = f.bridge(observe);
+  t.mock.method(AgentSession.prototype, 'prompt', async () => { throw new Error('failed before turn one'); });
+  const id = await f.start('no transcript');
+  await until(() => f.reports.length && !f.children.active);
+  const [run] = readRuns(f.workspace);
+  assert.equal(run.state, 'failed'); assert.equal(run.sessionFile, undefined);
+  const local = await f.children.page(id, {});
+  assert.match(local!.page, /No conversation was recorded.*failed.*Report: .*failed before turn one/s);
+  assert.deepEqual(await f.home.page(id, {}), local);
+  disconnect();
+  // Old workers saved the reserved filename on failed runs. Home already knows this result but has no copy.
+  writeFileSync(join(f.workspace, 'runs', `${id}.optchat.json`), JSON.stringify({ ...run, sessionFile: 'never-created.jsonl' }));
+  await f.restart();
+  const sent: string[] = [];
+  f.bridge(frame => { if (frame.kind === 'run') sent.push(frame.run.id); return observe(frame); });
+  assert.deepEqual(await f.home.page(id, {}), local);
+  assert.deepEqual(sent, []); assert.deepEqual(pulls, []);
+});
+
+test('a transcript that disappears between projection and pull ends without a warning or a phantom copy', async t => {
+  const f = await setup(t), pulls: string[] = [];
+  let finished = false;
+  f.bridge(frame => {
+    if (frame.kind === 'pull') {
+      pulls.push(frame.id);
+      rmSync(f.children.history.records.get(frame.id)!.sessionFile!);
+    }
+    if (frame.kind === 'transcript' && !frame.data) finished = true;
+    return false;
+  });
+  const id = await f.start('removed after projection');
+  await until(() => finished && !f.home.remoteActive);
+  assert.deepEqual(pulls, [id]);
+  assert.equal(f.home.history.records.get(id)?.sessionFile, undefined);
+});
+
+test('a provider failure after turn one starts keeps the real transcript for offline zoom', async t => {
+  const f = await setup(t), disconnect = f.bridge();
+  const id = await f.start('fail after turn starts');
+  await until(() => f.home.history.records.get(id)?.sessionFile);
+  disconnect();
+  assert.equal(f.home.history.records.get(id)?.state, 'failed');
+  assert.match((await f.home.page(id, {}))!.page, /user\|.*fail after turn starts.*echo\|Agent error: fixture provider failed/s);
+});
+
 test('finished runs zoom offline across Home restarts; resume refreshes the copy and charges each turn once', async t => {
   const f = await setup(t); f.bridge();
   const id = await f.start('first task'), copy = join(f.dir, 'runs', 'remote', `${id}.jsonl`);
@@ -671,7 +735,7 @@ test('a worker window can finish offline, transfer its child to Main and sync ju
   assert.equal(f.home.history.records.get(child)?.parentId, undefined);
   await assert.rejects(f.home.tell(id, 'after'), /cannot be resumed/);
   drop();
-  assert.deepEqual(await f.home.page(id, {}), f.home.transcript(id));
+  assert.deepEqual(await f.home.page(id, {}), { page: 'talk|current\n[characters 0-12 of 12]' });
   assert.equal(runTranscript(f.home.transcript(id)!), 'talk|current');
   assert.doesNotMatch(readFileSync(f.home.history.records.get(id)!.sessionFile!, 'utf8'), /previous/);
   const ledger = new UsageLedger(f.dir);

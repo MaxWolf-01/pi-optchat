@@ -278,6 +278,7 @@ Restart Pi after source changes. Use `OPTCHAT_HOME` to test against a throwaway 
 ```sh
 npm run check      # type check
 npm test           # offline tests, no paid model calls
+npm run test:fuzz  # longer offline restart/link/replica tests; replay with SEED=<printed number> npm run test:fuzz
 npm run test:live  # paid Anthropic calls on synthetic data in a disposable profile
 ```
 

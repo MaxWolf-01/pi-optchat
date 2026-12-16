@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict';
+import { spawnSync } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
 import { existsSync, mkdtempSync, readFileSync, utimesSync, writeFileSync } from 'node:fs';
 import { createConnection } from 'node:net';
@@ -6,6 +7,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test, type TestContext } from 'node:test';
 import { setTimeout as delay } from 'node:timers/promises';
+import { random, seed as traceSeed, soak } from './fixtures/reliability.ts';
 import { fixtureProvider, type Sent } from './fixtures/rpc-provider.ts';
 import { ModelRegistry, ModelRuntime } from '@earendil-works/pi-coding-agent';
 import { Children } from '../src/agents.ts';
@@ -27,8 +29,8 @@ async function until(check: () => unknown) {
   while (!check()) { if (Date.now() > deadline) throw new Error(`Timed out waiting for ${check}`); await delay(10); }
 }
 
-async function setup(t: TestContext, maxAgents = 4, groupReports = false) {
-  const dir = mkdtempSync(join(tmpdir(), 'home-')), workspace = mkdtempSync(join(tmpdir(), 'worker-'));
+async function setup(t: TestContext, maxAgents = 4, groupReports = false, workspace = mkdtempSync(join(tmpdir(), 'worker-'))) {
+  const dir = mkdtempSync(join(tmpdir(), 'home-'));
   const runtime = await ModelRuntime.create({ authPath: join(dir, 'auth.json'), modelsPath: null, modelsStorePath: join(dir, 'models-cache.json'), refreshOnCreate: false });
   const calls: Sent[] = [], release = new Map<string, () => void>();
   runtime.registerProvider('fixture', fixtureProvider(calls, request => {
@@ -666,4 +668,62 @@ test('tell and resume persist contact intent before sending', async t => {
   await until(() => f.release.has('hold user resume'));
   assert.deepEqual(seenAtSend.resume, ['lab']);
   disconnect();
+});
+
+for (const cut of ['before', 'after', 'handoff', ...(soak ? ['grouped', 'held'] : [])]) test(`reliability: one report after a worker crash (${cut})`, async t => {
+  const workspace = mkdtempSync(join(tmpdir(), 'worker-'));
+  const result = spawnSync(process.execPath, ['--import', 'tsx', 'test/fixtures/crash-worker.ts', workspace, cut], { encoding: 'utf8', timeout: 30_000 });
+  assert.ifError(result.error);
+  if (process.platform === 'win32') assert.equal(result.status, 86, result.stderr);
+  else assert.equal(result.signal, 'SIGKILL', result.stderr);
+  const finished = readRuns(workspace).filter(run => run.state === 'completed');
+  assert.equal(finished.length, cut === 'grouped' ? 2 : 1);
+  // /complete lost its reply. The surviving RPC window queues the same ending for the next worker.
+  if (cut === 'handoff') queueWindow(workspace, {
+    id: 'window', pid: process.pid, task: 'window', cwd: workspace, model: 'fixture', thinking: 'off',
+    reason: 'complete', text: 'finished task', undelivered: ['missed steer'],
+  });
+  const f = await setup(t, 4, false, workspace);
+  f.bridge();
+  await until(() => f.idle.length);
+  const results = f.reports.ready.filter(r => r.text.includes('finished task'));
+  assert.equal(results.length, 1);
+  assert.equal(results[0].text.match(/finished task/g)?.length, finished.length);
+  for (const run of finished) assert.ok(results[0].text.includes(`[${run.id}]`));
+  if (cut === 'handoff') {
+    assert.equal(results[0].text, finished[0].handoff?.text);
+    assert.deepEqual(readRuns(workspace)[0].guidance.map(g => g.text), ['missed steer']);
+  }
+  if (cut !== 'held') assert.deepEqual(f.calls, [], 'the completed task must not run again');
+});
+
+test(`reliability: repeated lost events and ACKs (SEED=${traceSeed})`, async t => {
+  const pick = random(), f = await setup(t), window = await f.window();
+  const main: string[] = [], chat: string[] = [];
+  for (let i = 0; i < (soak ? 60 : 3); i++) {
+    const task = `hold result ${i}`, parent = pick(2) ? chat : main;
+    const cuts = Array.from({ length: 1 + pick(4) }, () => pick(2) ? 'event' : 'ack');
+    let dropped = false;
+    const reconnect = () => f.bridge(frame => {
+      if (frame.kind !== cuts[0]) return false;
+      cuts.shift(); dropped = true; return true;
+    });
+    reconnect();
+    let disconnect;
+    if (parent === chat) await window.spawn([task]); else await f.start(task);
+    await until(() => f.release.has(task));
+    f.release.get(task)!();
+    do {
+      await until(() => dropped && !f.children.active);
+      if (pick(2)) await f.restart();
+      dropped = false; disconnect = reconnect();
+    } while (cuts.length);
+    await until(() => JSON.parse(readFileSync(join(f.workspace, 'outbox.json'), 'utf8')).ackedSeq === i + 1);
+    disconnect();
+    parent.push(task);
+    const results = (messages: string[]) => messages.map(text => text.match(/finished (hold result \d+)/)?.[1]);
+    assert.deepEqual(results(window.messages), chat);
+    assert.deepEqual(results(new PendingReports(f.dir).ready.map(report => report.text)), main);
+  }
+  assert.equal(f.calls.length, main.length + chat.length);
 });

@@ -5,6 +5,7 @@ import { appendFileSync, existsSync, mkdtempSync, readFileSync, readdirSync, rmS
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { ModelRegistry, ModelRuntime } from '@earendil-works/pi-coding-agent';
+import { random, seed as traceSeed, soak } from './fixtures/reliability.ts';
 import { Children } from '../src/agents.ts';
 import { runPage, searchTool } from '../src/core/tools.ts';
 import { applyMemoryDelta, commitMemoryPlan, markMemorySync, memoryDelta, memoryDirectory, memoryGeneration, memoryManifest,
@@ -275,4 +276,42 @@ test('chunk transfers reject private paths, out-of-order bytes and a mutable fil
   stageMemoryChunk(replica, '.', file.name, 0, readMemoryChunk(home, '.', file, 0));
   assert.throws(() => commitMemoryPlan(replica, plan), /changed/);
   assert.equal(existsSync(join(replica, 'AGENTS.md')), false);
+});
+
+test(`reliability: resume a growing replica across torn UTF-8 records and lost chunks (SEED=${traceSeed})`, async () => {
+  const pick = random(), name = 'main/2026-12-14.jsonl';
+  for (let i = 0; i < (soak ? 128 : 4); i++) {
+    const home = temp(), replica = temp(), log = join(home, name), copy = join(replica, name);
+    const text = '🍋"}\\\n'.repeat(1 + pick(75_000));
+    const row = (i: number) => Buffer.from(JSON.stringify({ i, date: '2026-12-14', kind: 'user', text }));
+    const first = row(0), next = row(1), partial = next.subarray(0, pick(next.length));
+    atomicWrite(log, Buffer.concat([first, Buffer.of(10), partial]));
+    const plan = () => memoryPlan(home, memoryManifest(replica));
+    const initial = plan(), file = initial.files[0];
+    assert.equal(file.size, first.length + 1, `torn row at byte ${partial.length}`);
+    const bytes = readMemoryChunk(home, '.', file, 0);
+    stageMemoryChunk(replica, '.', name, 0, bytes.subarray(0, 1 + pick(bytes.length)));
+    assert.ok(!existsSync(copy));
+    // While the link is down, the owner finishes its append, possibly without the final LF.
+    appendFileSync(log, next.subarray(partial.length));
+    if (pick(2)) appendFileSync(log, '\n');
+    for (let retry = 0; ; retry++) {
+      const resumed = plan(), tail = resumed.files[0];
+      assert.equal(tail.size, readFileSync(log).length);
+      let offset = tail.offset;
+      while (offset < tail.size) {
+        const chunk = readMemoryChunk(home, '.', tail, offset);
+        stageMemoryChunk(replica, '.', name, offset, chunk);
+        offset += chunk.length;
+        if (retry < 2 && pick(2)) break;
+      }
+      if (offset < tail.size) { assert.ok(!existsSync(copy)); continue; }
+      commitMemoryPlan(replica, resumed); break;
+    }
+    assert.deepEqual(readFileSync(copy), readFileSync(log));
+    const reader = await new MemoryReplica(replica, seed, () => {}, 0).read();
+    assert.equal(reader.root.length, 2);
+    assert.ok(reader.text(1) === text);
+    assert.deepEqual(plan().files, []);
+  }
 });

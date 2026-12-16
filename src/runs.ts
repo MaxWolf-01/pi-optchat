@@ -185,9 +185,17 @@ export class RunHistory {
   }
   onSave?: (run: RunInfo) => void;
   onRemove?: (id: string) => void;
-  save(run: RunInfo) {
+  private persist(run: RunInfo) {
     atomicWrite(join(this.directory, run.machine ? 'remote' : '.', `${run.id}.optchat.json`), JSON.stringify(run));
+  }
+  save(run: RunInfo) {
+    this.persist(run);
     this.records.set(run.id, run); this.onSave?.(run);
+  }
+  /** The outbox now owns the result. Clearing this worker-only marker needs no second projection to Home. */
+  clearPendingReport(run: RunInfo) {
+    delete run.pendingReport;
+    this.persist(run);
   }
   /** The transcript goes first: left behind, it would come back at the next start as a historical child. */
   remove(id: string) {

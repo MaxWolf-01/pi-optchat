@@ -18,7 +18,7 @@ import { noteLimits, noteRefusal } from './limits.ts';
 import type { Memory } from './memory.ts';
 import { memoryGeneration } from './replica-sync.ts';
 import { childMemory, type ChildMemory } from './memory-replica.ts';
-import type { ReportOptions } from './pending-reports.ts';
+import type { Report, ReportOptions } from './pending-reports.ts';
 import type { ModelChoice, ProfileConfig } from './profiles.ts';
 import { cachePayload } from './core/cache.ts';
 import { childInput, splitChildTask } from './core/messages.ts';
@@ -75,7 +75,7 @@ interface Options { parentSession?: string; usage?: UsageLedger; createSession?:
   /** Journals the reports a main-agent spawn has so far while its other children still run (none: the batch was delivered), so a crash cannot lose them. */
   hold?: HoldReports;
   /** Worker roots report even during shutdown. Their parent isn't a local run. */
-  rootReport?: (id: string, text: string, count?: number, batch?: string) => void;
+  rootReport?: (runId: string, report: Report, batch?: string) => void;
   /** Read on every spawn, so a changed profile setting applies to the next one. Missing settings take their defaults. */
   settings?: () => Partial<ProfileConfig>;
   /** The compactor's handoff, when the window can't write its own. */
@@ -183,6 +183,8 @@ const survivesWindow = (run: RunInfo) => run.cutOff || run.pausedOnClose || run.
 
 const originNote = (run?: RunInfo) => run?.inheritedFrom && !run.parentId
   ? `\n\n(Started by connected window ${run.inheritedFrom}, which has ended. This agent now reports to you.)` : '';
+
+const finalAnswer = (run: RunInfo, deleted = false) => `${reportHead(run)} ${run.report}${deleted ? '' : `\n\n${fullChat(run.id)}`}`;
 
 export class Children {
   private readonly running = new Map<string, LiveRun>();
@@ -629,7 +631,7 @@ export class Children {
   private async toParent(parentId: string | undefined, text: string, id?: string) {
     if (!parentId) {
       if (id) text += originNote(this.history.records.get(id));
-      if (id && this.options.rootReport) this.options.rootReport(id, text);
+      if (id && this.options.rootReport) this.options.rootReport(id, { text });
       else await this.report(text);
       return true;
     }
@@ -820,10 +822,10 @@ export class Children {
     if (info.connected) return; // It handed off above.
     // Said plainly, so the parent does not take the user's choice for a failure and delegate the task again.
     if (this.deleting.has(info.id)) info.report = 'Deleted by the user while it was working. The user dropped this task on purpose: do not redo it or delegate it again unless they ask.';
+    if (!info.parentId && this.options.rootReport) info.pendingReport = randomUUID();
     // A metadata failure must not suppress delivery of the actual result.
     try { this.save(info); } catch (error) { this.warn(`Could not save run metadata: ${String(error)}`); }
-    // A deleted run's transcript is gone.
-    await this.deliver(live, `${reportHead(info)} ${info.report}${this.deleting.has(info.id) ? '' : `\n\n${fullChat(info.id)}`}`);
+    await this.deliver(live, finalAnswer(info, this.deleting.has(info.id)));
   }
   /** Final answers wait for a new turn, even when the parent is busy. Only mid-run messages steer it. */
   private queueReports(parentId: string, reports: ChildReport[]) {
@@ -843,8 +845,10 @@ export class Children {
     const { id, parentId } = live.info, batch = live.batch;
     live.batch = undefined; // A pause spends the slot just like a final answer.
     const report = { id, text: answer + originNote(live.info) };
-    const reports = batch ? batch.collect(report, parentId ? undefined : this.options.hold) : [report];
-    if (reports) await this.dispatch(parentId, reports, batch);
+    const eventId = live.info.pendingReport;
+    const reports = batch ? batch.collect(report, parentId ? undefined : this.options.hold, eventId) : [report];
+    if (reports) await this.dispatch(parentId, reports, batch, eventId);
+    if (eventId) this.history.clearPendingReport(live.info);
   }
   private detach(child: RunInfo, owner?: string, nextBatch?: ReportBatch) {
     const live = this.running.get(child.id);
@@ -858,10 +862,10 @@ export class Children {
       .finally(() => { this.completions.delete(work); this.changed(); });
     this.completions.add(work);
   }
-  private async dispatch(parentId: string | undefined, reports: ChildReport[], batch?: ReportBatch) {
+  private async dispatch(parentId: string | undefined, reports: ChildReport[], batch?: ReportBatch, eventId?: string) {
     if (parentId && !this.history.records.get(parentId)?.window) return this.queueReports(parentId, reports);
     const text = reports.map(r => r.text).join('\n\n'), count = batch ? reports.length : undefined;
-    if (!parentId && this.options.rootReport) this.options.rootReport(reports[0].id, text, count, batch?.key);
+    if (!parentId && this.options.rootReport) this.options.rootReport(reports[0].id, { text, count, id: eventId }, batch?.key);
     else if (this.closing) this.memory.log('work', text);
     else try { await (parentId ? this.toWindow(parentId, text, count) : this.report(text, { count })); }
     catch (error) {
@@ -1115,23 +1119,32 @@ export class Children {
     this.completions.add(work);
     try { await work; } finally { this.completions.delete(work); this.changed(); }
   }
+  recoverWorkerReports() {
+    // The outbox has already released partial batches. A finish not yet in it reports independently.
+    if (this.options.rootReport) for (const run of this.history.records.values()) {
+      if (!run.pendingReport) continue;
+      this.options.rootReport(run.id, { text: finalAnswer(run) + originNote(run), id: run.pendingReport });
+      this.history.clearPendingReport(run);
+    }
+  }
   async recoverHandoffs() {
     // Windows that found no owner queued themselves; one still running without a reason is left for later.
     // Register and transfer synchronously, before startup's concurrent resumeCutOff() scans for roots.
     const pending: { id: string; run: RunInfo; written: RemoteHandoff }[] = [];
     for (const window of queuedWindows(this.profileDirectory)) {
       if (!window.reason && alive(window.pid)) continue;
-      const { reason = 'disconnected', text, undelivered: missed, unread, ...rest } = window, known = this.history.records.get(window.id);
+      const { reason = 'disconnected' } = window, known = this.history.records.get(window.id);
       if (known && placement(known) === 'machine') continue;
       try {
         if (!known || known.window && !known.handoff?.delivered) {
-          // Its own ending wins over the `owner-stopped` one a restart gave a record whose window was gone by then.
-          if (known && !isActiveRun(known)) delete known.handoff;
-          else this.registerWindow(rest);
+          if (!known || isActiveRun(known)) this.registerWindow(window);
           const run = this.history.records.get(window.id);
-          if (run?.window && !run.handoff) {
-            this.prepareRemoteEnd(run, reason, { text, undelivered: missed, unread });
-            pending.push({ id: window.id, run, written: { text, undelivered: missed, unread } });
+          if (run?.window) {
+            // A lost /complete reply queues the same ending. Keep its saved text and guidance (and
+            // thus its receipt), but let the window's own ending replace a restart's `owner-stopped`.
+            if (run.handoff?.reason === reason) this.inheritChildren(run.id);
+            else this.prepareRemoteEnd(run, reason, window);
+            pending.push({ id: window.id, run, written: window });
           } else unqueueWindow(this.profileDirectory, window.id);
         } else unqueueWindow(this.profileDirectory, window.id);
       } catch (error) { this.warn(`Could not take the handoff of window ${window.id}: ${String(error)}`); }

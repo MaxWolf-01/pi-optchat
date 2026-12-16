@@ -29,6 +29,7 @@
     "build": "tsc -p tsconfig.build.json",
     "prepack": "npm run build",
     "test": "tsx --import ./test/support.ts --test test/*.test.ts",
+    "test:fuzz": "tsx --import ./test/support.ts --test --test-name-pattern=reliability test/remote-core.test.ts test/remote-worker.test.ts",
     "test:live": "tsx test/live.ts"
   },
   "devDependencies": {

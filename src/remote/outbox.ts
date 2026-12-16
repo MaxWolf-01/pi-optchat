@@ -4,7 +4,7 @@ import { join } from 'node:path';
 import { atomicWrite } from '../store.ts';
 import type { Event } from './protocol.ts';
 
-type Message = Pick<Event, 'text' | 'parent' | 'count' | 'quiet' | 'user'>;
+type Message = Pick<Event, 'text' | 'parent' | 'count' | 'quiet' | 'user'> & { id?: string };
 type Journal = { ackedSeq: number; events: Event[]; held: Record<string, Message> };
 
 // A single unacknowledgeable report would block every later one on reconnect. Bound the encoded
@@ -46,12 +46,14 @@ export class Outbox {
   }
   record(message: Message, batch?: string) {
     const { ackedSeq, events } = this.journal, held = { ...this.journal.held };
+    // Recovery may find both the run's delivery intent and the resulting event (including a released hold).
+    if (message.id && events.some(event => event.id === message.id)) return;
     // The window belongs to the group even if its first member has already been deleted.
     if (batch) {
       message = { ...message, parent: held[batch]?.parent ?? message.parent };
       delete held[batch];
     }
-    this.save({ ackedSeq, held, events: [...events, { ...message, seq: ackedSeq + events.length + 1, id: randomUUID() }] });
+    this.save({ ackedSeq, held, events: [...events, { ...message, seq: ackedSeq + events.length + 1, id: message.id ?? randomUUID() }] });
     if (!events.length) this.replay();
   }
   ack(seq: number) {

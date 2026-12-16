@@ -16,6 +16,7 @@ import { defaults } from '../profiles.ts';
 import { atomicWrite } from '../store.ts';
 import { runTranscript } from '../transcript.ts';
 import { streamTranscript } from './transcripts.ts';
+import { reportReceipt } from '../pending-reports.ts';
 import { Outbox } from './outbox.ts';
 import { REMOTE_PROTOCOL, drain, listen, receive, send, type Context, type Operation, type Reply, type Request, type ToHome, type ToWorker } from './protocol.ts';
 
@@ -35,10 +36,10 @@ function pruneReceipts(dir: string, warn: (message: string) => void) {
 /** Home needs pending guidance, not the history already in the transcript. A single oversized task,
  * report or handoff must not prevent the snapshot reaching ready (and the outbox replay after it). */
 function projection(run: RunInfo): RunInfo {
-  const projected = { ...run, guidance: run.guidance.filter(g => g.state !== 'delivered') };
+  const projected = { ...run, pendingReport: undefined, guidance: run.guidance.filter(g => g.state !== 'delivered') };
   if (Buffer.byteLength(JSON.stringify(projected)) < 3_900_000) return projected;
   const notice = `Too large to preview. See the transcript with zoom("${run.id}").`;
-  return { ...run, task: `${run.task.slice(0, 500)}… ${notice}`, guidance: [], report: run.report && notice,
+  return { ...projected, task: `${run.task.slice(0, 500)}… ${notice}`, guidance: [], report: run.report && notice,
     handoff: run.handoff && { reason: run.handoff.reason, delivered: run.handoff.delivered, text: notice } };
 }
 
@@ -96,13 +97,14 @@ function openWorker(dir: string, cwd: string, registry: ModelRegistry, warn: (te
   const account = (message: AssistantMessage) => usage.compression(message, 'compactor', context?.session ?? '');
   const parent = (id: string) => children.history.records.get(id)?.homeWindow;
   const children: Children = new Children(memory, registry, () => context?.choice ?? defaults.subagent, () => context?.instructions ?? '',
-    async (text, { count, quiet } = {}) => outbox.record({ text, count, quiet }), warn, dir, {
+    async (text, { count, quiet, once } = {}) => outbox.record({ text, count, quiet, id: once ? reportReceipt({ text }) : undefined }), warn, dir, {
       summarizeHandoff: createHandoffSummarizer(registry, compactor, account, undefined, dir),
       get parentSession() { return context?.session; },
       builtins, settings: () => context?.settings ?? defaults,
-      hold: (key, texts) => outbox.hold(key, texts.length ? { parent: parent(key), text: texts.join('\n\n'), count: texts.length } : undefined),
-      rootReport: (id, text, count, batch) => outbox.record({ parent: parent(id), text, count }, batch),
+      hold: (key, texts, id) => outbox.hold(key, texts.length ? { id, parent: parent(key), text: texts.join('\n\n'), count: texts.length } : undefined),
+      rootReport: (id, report, batch) => outbox.record({ ...report, parent: parent(id) }, batch),
     });
+  children.recoverWorkerReports();
   children.history.onSave = run => { if (link) send(link, { kind: 'run', run: projection(run) }); };
   children.history.onRemove = id => publish({ kind: 'deleted', id });
   const idle = () => !children.active && outbox.empty;

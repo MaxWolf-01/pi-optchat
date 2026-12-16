@@ -16,6 +16,7 @@ import { childView } from './child-view.ts';
 import { expandSkills } from './skills.ts';
 import { noteLimits, noteRefusal } from './limits.ts';
 import type { Memory } from './memory.ts';
+import { memoryGeneration } from './replica-sync.ts';
 import { childMemory, type ChildMemory } from './memory-replica.ts';
 import type { ReportOptions } from './pending-reports.ts';
 import type { ModelChoice, ProfileConfig } from './profiles.ts';
@@ -189,7 +190,7 @@ export class Children {
     private readonly choice: () => ModelChoice, private readonly instructions: () => string,
     private readonly report: (text: string, options?: ReportOptions) => Promise<void>, private readonly warn: (text: string) => void,
     private readonly profileDirectory: string, private readonly options: Options = {}) {
-    this.memory = childMemory(memory);
+    this.memory = childMemory(memory, profileDirectory);
     this.history = new RunHistory(profileDirectory);
     for (const warning of this.history.warnings) warn(warning);
     for (const run of this.history.records.values()) {
@@ -260,7 +261,7 @@ export class Children {
     if (existing?.inheritedFrom) projection.inheritedFrom = existing.inheritedFrom;
     if (homeWindow) {
       const owner = this.history.records.get(homeWindow);
-      const ended = owner?.window && (owner.handoff || this.completingWindows.has(homeWindow));
+      const ended = owner?.connected && (owner.handoff || this.completingWindows.has(homeWindow));
       if (projection.inheritedFrom === homeWindow || ended && survivesWindow(source)) {
         delete projection.parentId;
         projection.inheritedFrom = homeWindow;
@@ -290,7 +291,7 @@ export class Children {
   }
   async remoteContext() { return this.context(await this.memory.view()); }
   private context(view: string) {
-    return { view, settings: this.settings, choice: this.choice(), instructions: this.instructions(), session: this.options.parentSession ?? '' };
+    return { view, generation: memoryGeneration(this.profileDirectory), settings: this.settings, choice: this.choice(), instructions: this.instructions(), session: this.options.parentSession ?? '' };
   }
   /** Runs at work now: running, waiting for children, or stopping; not paused. */
   get working() { return [...this.running.values()].map(live => live.info).concat(this.projected).filter(isRunning); }
@@ -467,7 +468,7 @@ export class Children {
       extensionFactories: [...builtinExtensions(this.options.builtins?.() ?? []), pi => {
         const provider = this.registry.getRegisteredProviderConfig(o.model.provider);
         if (provider) pi.registerProvider(o.model.provider, provider);
-        if (!connected) childView(pi, o.sessionManager, previous => this.memory.view(previous), this.options.now);
+        if (!connected) childView(pi, o.sessionManager, this.memory, this.options.now);
         // Same multi-skill and mid-message `/skill:` expansion as the main session (for steered/resumed messages and connected windows).
         // Skip `source: 'extension'` (requeued steers, interrupt continuations, child reports, handoffs), which are already prepared.
         // On the first prompt, expand skills only in this child's task, not the memory view or sibling labels.
@@ -487,7 +488,9 @@ export class Children {
         // Read every run, so edits reach a live child's next run (after a pause, or a connected window's next message); Pi sends only the changed sections.
         pi.on('before_agent_start', event => {
           event.systemPromptOptions.customPrompt = allowSearch(`${SUBAGENT}\n\n${VIEW_DOC}${memorySearch ? SEARCH_DOC : ''}`, memorySearch);
-          event.systemPromptOptions.sections.instructions = [this.instructions(), delegates ? delegation(maxAgents, this.choice()) : NO_DELEGATION, STEERABLE, connected ? CONNECTED : NOT_CONNECTED].filter(Boolean).join('\n\n');
+          const machines = connected && delegates ? this.remote?.machines : undefined;
+          const hint = machines?.length ? `Remote machines for spawn({ machine }): ${machines.join(', ')}.` : '';
+          event.systemPromptOptions.sections.instructions = [this.instructions(), hint, delegates ? delegation(maxAgents, this.choice()) : NO_DELEGATION, STEERABLE, connected ? CONNECTED : NOT_CONNECTED].filter(Boolean).join('\n\n');
           refreshContextFiles(event.systemPromptOptions);
         });
         pi.on('before_provider_request', async (event, ctx) => {
@@ -575,11 +578,13 @@ export class Children {
     this.completingWindows.add(id);
     this.inheritChildren(id);
   }
-  /** RPC windows and Main are both level zero. Keep the live records, subtrees and batch slots intact. */
+  /** Terminal windows stop their local subtree at handoff. Their remote children, like all RPC window
+   * children, outlive that session and transfer to Main. */
   private inheritChildren(id: string) {
-    if (!this.history.records.get(id)?.window) return;
+    const owner = this.history.records.get(id);
+    if (!owner?.connected) return;
     for (const child of this.history.records.values()) {
-      if (child.parentId !== id || !survivesWindow(child)) continue;
+      if (child.parentId !== id || !survivesWindow(child) || !owner.window && !child.machine) continue;
       delete child.parentId;
       child.inheritedFrom = id;
       this.save(child);
@@ -767,6 +772,7 @@ export class Children {
       try {
         if (info.connected) {
           info.handoff ??= { reason: 'failed' };
+          this.inheritChildren(info.id);
           // Pi's queue must be empty before the handoff turn, or it would take a cancelled message as new input. Guidance in it is
           // already marked undelivered; the rest (a child's message) joins the reports the window never read.
           await live.requeueing;
@@ -889,7 +895,14 @@ export class Children {
    * The user's Ctrl+C, never destructive: aborts the current step. With guidance queued, the run continues at once with it;
    * with none, it pauses until the next message (from the user or a tell). Only stop() ends a run.
    */
-  async interrupt(id: string): Promise<'continued' | 'paused'> {
+  async interrupt(id: string, reply: 'started' | 'settled' = 'settled'): Promise<'continued' | 'paused'> {
+    const run = this.history.records.get(id);
+    if (run?.machine && this.remote) {
+      const result = await this.remote.call(run.machine, { action: 'interrupt', id });
+      if (result !== 'continued' && result !== 'paused') throw new Error(`Unexpected interrupt result from ${run.machine}.`);
+      return result;
+    }
+    if (run) requireLocal(run);
     const live = this.running.get(id);
     if (live?.info.state === 'paused') return 'paused';
     if (!live || !['running', 'waiting'].includes(live.info.state)) throw new Error(`No running subagent ${id}.`);
@@ -903,7 +916,9 @@ export class Children {
     live.pendingReports.push(...live.session.clearQueue().steering.filter(text => !texts.has(text)));
     live.interruption = guidance;
     live.wake?.();
-    await live.session.abort();
+    const abort = live.session.abort();
+    if (reply === 'started') void this.track(abort).catch(error => this.warn(`Could not finish interrupting ${id}: ${String(error)}`));
+    else await abort;
     return guidance.length ? 'continued' : 'paused';
   }
   /** Takes the user's newest undelivered message back off the queue, to edit it; undefined when there is none left to take. */
@@ -946,8 +961,12 @@ export class Children {
     if (this.deleting.has(id)) throw new Error(`${id} is being deleted by the user.`);
     const run = this.history.records.get(id), text = message.trim();
     if (!run) throw new Error(`No subagent ${id}.`);
-    requireLocal(run);
     if (!text) throw new Error('Message is empty.');
+    if (run.machine && this.remote && from === 'user') {
+      if (run.parentId) throw new Error(`Only ${id}'s parent ${run.parentId} can resume it.`);
+      return this.remote.call(run.machine, { action: 'resume', id, message, context: await this.remoteContext() });
+    }
+    requireLocal(run);
     if (run.connected) throw new Error(`${id} was a connected conversation with the user. It has ended and its handoff was delivered, so it cannot be resumed. Spawn a new subagent instead.`);
     if (!['completed', 'failed', 'stopped', 'interrupted'].includes(run.state) || this.resuming.has(id)) throw new Error(`${id} is still finishing. Its report will arrive on its own.`);
     if (run.parentId !== caller) {
@@ -1101,7 +1120,7 @@ export class Children {
     // A window in its own process that is still active is still running there.
     const eligible = [...this.history.records.values()].filter(run => run.connected && !this.running.has(run.id) && !run.handoff?.delivered && placement(run) === 'here' && !pendingIds.has(run.id));
     for (const run of eligible) {
-      if (run.window) this.inheritChildren(run.id);
+      this.inheritChildren(run.id);
       run.handoff ??= { reason: 'owner-stopped' };
       transition(run, run.handoff.reason === 'complete' ? 'completed' : 'interrupted'); this.save(run);
     }
@@ -1236,8 +1255,10 @@ export class Children {
     collect(live);
     const stopping = descendants.filter(run => transition(run.info, 'stopping'));
     for (const run of stopping) {
-      if (run.info.connected) run.info.handoff ??= { reason: 'owner-stopped' };
-      else run.stoppedBy ??= run === live ? cause : 'parent';
+      if (run.info.connected) {
+        run.info.handoff ??= { reason: 'owner-stopped' };
+        this.inheritChildren(run.info.id);
+      } else run.stoppedBy ??= run === live ? cause : 'parent';
       run.wake?.();
       try { this.save(run.info); } catch (error) { this.warn(`Could not save stop status: ${String(error)}`); }
     }

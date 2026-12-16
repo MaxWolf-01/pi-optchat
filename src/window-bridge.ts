@@ -49,7 +49,7 @@ export async function serveWindows(directory: string, children: Children, availa
     importer?: (action: ImportAction, selection: string) => Promise<void>;
     generateTitle?: ReturnType<typeof createWindowTitler>;
   } = {}) {
-  const actions: readonly Action[] = worker ? REMOTE_ACTIONS : [...REMOTE_ACTIONS, 'spawn-machine'];
+  const actions: readonly Action[] = worker ? REMOTE_ACTIONS : [...REMOTE_ACTIONS, 'spawn-machine', 'machines'];
   // `zoom` runs on its own socket; `handoff-meta` advertises undelivered/unread fields on handoff frames.
   const capabilities = [...actions, 'zoom', 'handoff-meta'].join(' ');
   const path = profileSocket(directory, 'windows'); checkSocketPath(path);
@@ -67,6 +67,10 @@ export async function serveWindows(directory: string, children: Children, availa
     // just reads a finished agent), until the agent is live again. `closing`: the view takes nothing more.
     let phase: 'open' | 'finished' | 'closing' = 'open';
     let finalMessages: AgentMessage[] | undefined;
+    const isLive = (id: string) => {
+      const info = children.history.records.get(id);
+      return children.live(id) || info?.machine && isActiveRun(info);
+    };
     const controller = new AbortController();
     let queue = Promise.resolve();
     const track = (promise: Promise<void>) => { work.add(promise); void promise.finally(() => work.delete(promise)).catch(() => {}); };
@@ -176,6 +180,7 @@ export async function serveWindows(directory: string, children: Children, availa
             }
             // /complete has begun: from now on its subagents report to the main chat, and tell refuses guidance.
             if (frame.action === 'completing') { disconnect?.(); children.markCompleting(child); send({ kind: 'reply', id: frame.id }); return; }
+            if (frame.action === 'machines') { send({ kind: 'reply', id: frame.id, text: children.remote?.machines.join(', ') }); return; }
             if (frame.action === 'models') { send({ kind: 'reply', id: frame.id, text: children.models(frame.text || undefined) }); return; }
             if (frame.action === 'handoff') {
               phase = 'closing';
@@ -191,7 +196,11 @@ export async function serveWindows(directory: string, children: Children, availa
               send({ kind: 'reply', id: frame.id, text }); return;
             }
             // Esc and Alt+Up in the window, as agent-view.ts does them in the main one.
-            if (frame.action === 'interrupt') { send({ kind: 'reply', id: frame.id, text: await started(children.interrupt(child)) }); return; }
+            if (frame.action === 'interrupt') {
+              const action = children.interrupt(child);
+              const text = await (children.history.records.get(child)?.machine ? action : started(action));
+              send({ kind: 'reply', id: frame.id, text }); return;
+            }
             // The Agents page's stop: the agent and its own agents end, and its report says the user stopped it.
             if (frame.action === 'stop') {
               if (!attached) throw new Error('Only an agent you attached to stops from here; /complete ends this conversation');
@@ -201,7 +210,7 @@ export async function serveWindows(directory: string, children: Children, availa
             }
             if (frame.action === 'resume') {
               // Checked against the agent, not the view, which notices a finish only at its next tick.
-              if (!attached || children.live(child)) throw new Error(`Only a finished agent you attached to resumes; ${child} is running, so say reaches it`);
+              if (!attached || isLive(child)) throw new Error(`Only a finished agent you attached to resumes; ${child} is running, so say reaches it`);
               ready();
               await children.resumeByUser(child, frame.text ?? '');
               phase = 'open'; finalMessages = undefined; // As the next tick would, so a say right after this one is taken.
@@ -260,7 +269,7 @@ export async function serveWindows(directory: string, children: Children, availa
     const timer = setInterval(() => {
       if (!child || remote || socket.destroyed || phase === 'closing') return;
       // Whoever resumed a finished agent (this view, another one, or the main agent's tell), the view follows it again from where it left off.
-      if (phase === 'finished') { if (!children.live(child)) return; phase = 'open'; finalMessages = undefined; }
+      if (phase === 'finished') { if (!isLive(child)) return; phase = 'open'; finalMessages = undefined; }
       const live = children.live(child), info = children.history.records.get(child);
       if (!info) {
         // Deleted from the Agents page: end the window (and a headless join) instead of leaving it waiting forever.

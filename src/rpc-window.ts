@@ -31,13 +31,13 @@ const RECONNECT_MS = 5000;
 /** Only memory tools wait for a worker's replica. The first turn can start on the view from Home. */
 async function windowMemory(dir: string, worker: boolean) {
   if (worker) {
-    const replica = new MemoryReplica(join(dir, 'replica'), '', () => {});
+    const replica = new MemoryReplica(join(dir, 'replica'), { view: '' }, () => {});
     return {
       read: (signal?: AbortSignal) => replica.read(signal),
       settings() {
         const context = readContext(dir);
         if (!context) throw new Error('Connect this worker to Home before opening a window. Its initial context is missing.');
-        replica.seed = context.view;
+        replica.seed = context;
         return { memorySearch: context.settings.memorySearch ?? defaults.memorySearch, instructions: context.instructions };
       },
       view: () => replica.view(),
@@ -230,8 +230,10 @@ export async function openRemoteWindow(pi: ExtensionAPI, ctx: ExtensionContext, 
       }
       syncTools(config.memorySearch);
       event.systemPromptOptions.customPrompt = allowSearch(`${WINDOW}\n\n${VIEW_DOC}${config.memorySearch ? SEARCH_DOC : ''}`, config.memorySearch);
-      event.systemPromptOptions.sections.instructions = [config.instructions, WINDOW_STEERABLE].join('\n\n');
       await register();
+      const machines = registered && owns.includes('machines') && await connection?.request('machines').catch(() => undefined);
+      const hint = machines && `Remote machines for spawn({ machine }): ${machines}.`;
+      event.systemPromptOptions.sections.instructions = [config.instructions, WINDOW_STEERABLE, hint].filter(Boolean).join('\n\n');
     },
     /** Pi's messages with the view put in front of the request it was read for. */
     context<M extends AgentMessage>(messages: M[]) {

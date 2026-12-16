@@ -95,7 +95,7 @@ const hour = 60 * 60 * 1000;
 test('a worker launches before sync and logs guidance and deletion away from the replica', async () => {
   const { dir, make, requests, cleanup } = await setup('optchat-worker-');
   const events: string[] = [], seed = '<chat>\n0+2|frozen\n</chat>';
-  const replica = new MemoryReplica(join(dir, 'replica'), seed, (kind, text) => events.push(`${kind}: ${text}`));
+  const replica = new MemoryReplica(join(dir, 'replica'), { view: seed }, (kind, text) => events.push(`${kind}: ${text}`));
   const worker = make('satellite', nested, replica);
   try {
     const [id] = await worker.spawn([{ task: 'check' }], dir);
@@ -133,7 +133,7 @@ test('only a cold resume replaces the view; tool steps and a warm reopen keep th
     now += hour + 1;
     await first.tell(id, 'resume nobody'); // The fixture calls a tool, then takes another step.
     await until(() => !first.active);
-    const fresh = memory.render() + launch.slice(launch.indexOf('</chat>') + '</chat>'.length);
+    const view = memory.render(), fresh = view + launch.slice(launch.indexOf('</chat>') + '</chat>'.length);
     assert.match(fresh, /New decision/);
     assert.deepEqual(requests.slice(2), [[fresh, 'still warm', 'resume nobody'], [fresh, 'still warm', 'resume nobody']]);
     await first.close();
@@ -147,7 +147,8 @@ test('only a cold resume replaces the view; tool steps and a warm reopen keep th
     assert.equal(users(later, id)[0], launch);
     assert.doesNotMatch(runTranscript(later.transcript(id)!), /<chat>|New decision|Another decision/);
     const entries = SessionManager.open(later.history.records.get(id)!.sessionFile!).getBranch();
-    assert.equal(entries.filter(e => e.type === 'custom' && e.customType === 'optchat-child-view').length, 1);
+    const snapshots = entries.flatMap(e => e.type === 'custom' && e.customType === 'optchat-child-view' ? [e.data] : []);
+    assert.deepEqual(snapshots, [{ generation: '.' }, { generation: '.', view }]);
   } finally { await cleanup(first, ...later ? [later] : []); }
 });
 

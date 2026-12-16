@@ -23,6 +23,10 @@ export function atomicWrite(file: string, text: string | Uint8Array) {
   // One read-write handle: Windows refuses fsync on a read-only one, and it cannot open a directory at all, so there the file flush is the whole guarantee.
   const fd = openSync(temporary, 'w+', 0o600);
   try { writeFileSync(fd, text); fsyncSync(fd); } finally { closeSync(fd); }
+  publishFile(temporary, file);
+}
+/** Atomically publish a flushed temporary file beside its destination. */
+export function publishFile(temporary: string, file: string) {
   replace(temporary, file);
   if (process.platform === 'win32') return;
   const parent = openSync(resolve(file, '..'), 'r');

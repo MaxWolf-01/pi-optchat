@@ -1,8 +1,9 @@
-import { existsSync, readFileSync } from 'node:fs';
+import { existsSync, readdirSync, readFileSync, rmSync, statSync } from 'node:fs';
 import type { Socket } from 'node:net';
 import { join } from 'node:path';
 import type { AssistantMessage } from '@earendil-works/pi-ai';
 import type { ModelRegistry } from '@earendil-works/pi-coding-agent';
+import type { RunInfo } from '../run-record.ts';
 import { Children } from '../agents.ts';
 import { runPage } from '../core/tools.ts';
 import { UsageLedger } from '../usage.ts';
@@ -16,7 +17,30 @@ import { atomicWrite } from '../store.ts';
 import { runTranscript } from '../transcript.ts';
 import { streamTranscript } from './transcripts.ts';
 import { Outbox } from './outbox.ts';
-import { drain, listen, receive, send, type Context, type Operation, type Reply, type Request, type ToHome, type ToWorker } from './protocol.ts';
+import { REMOTE_PROTOCOL, drain, listen, receive, send, type Context, type Operation, type Reply, type Request, type ToHome, type ToWorker } from './protocol.ts';
+
+// Home retries within minutes. Keep a full day of receipts, including uncertain operations across worker restarts.
+const DAY = 86_400_000;
+function pruneReceipts(dir: string, warn: (message: string) => void) {
+  const folder = join(dir, 'operations'), cutoff = Date.now() - DAY;
+  try {
+    if (existsSync(folder)) for (const name of readdirSync(folder)) {
+      const file = join(folder, name);
+      const stat = name.endsWith('.json') && statSync(file, { throwIfNoEntry: false });
+      if (stat && stat.mtimeMs < cutoff) rmSync(file, { force: true });
+    }
+  } catch (error) { warn(`Could not prune worker receipts: ${String(error)}`); }
+}
+
+/** Home needs pending guidance, not the history already in the transcript. A single oversized task,
+ * report or handoff must not prevent the snapshot reaching ready (and the outbox replay after it). */
+function projection(run: RunInfo): RunInfo {
+  const projected = { ...run, guidance: run.guidance.filter(g => g.state !== 'delivered') };
+  if (Buffer.byteLength(JSON.stringify(projected)) < 3_900_000) return projected;
+  const notice = `Too large to preview. See the transcript with zoom("${run.id}").`;
+  return { ...run, task: `${run.task.slice(0, 500)}… ${notice}`, guidance: [], report: run.report && notice,
+    handoff: run.handoff && { reason: run.handoff.reason, delivered: run.handoff.delivered, text: notice } };
+}
 
 /** Mutations are serialized across connections. Save the intent before running: after a process crash an
  * incomplete receipt means uncertain, never permission to launch a second copy or repeat a steer. */
@@ -55,16 +79,17 @@ export async function serveWorker(dir: string, cwd: string, registry: ModelRegis
 
 function openWorker(dir: string, cwd: string, registry: ModelRegistry, warn: (text: string) => void,
   { builtins, noticeMs = 180_000 }: WorkerOptions) {
+  pruneReceipts(dir, warn);
   let link: Socket | undefined, timer: NodeJS.Timeout | undefined, closing = false;
   const publish = (frame: ToHome) => { if (link) send(link, frame); };
   // Changes to runs still flow during a snapshot. Wait to replay the journal until Home sees ready.
   let syncing = false;
   const outbox = new Outbox(dir, event => { if (!syncing) publish({ kind: 'event', event }); });
   let context = readContext(dir);
-  const memory = new MemoryReplica(join(dir, 'replica'), context?.view ?? '', (kind, text) => outbox.record({ text, quiet: true, user: kind === 'user' }));
+  const memory = new MemoryReplica(join(dir, 'replica'), context ?? { view: '' }, (kind, text) => outbox.record({ text, quiet: true, user: kind === 'user' }));
   function seed(next: Context) {
     atomicWrite(join(dir, 'context.json'), JSON.stringify(next));
-    context = next; memory.seed = next.view;
+    context = next; memory.seed = next;
   }
   const compactor = () => context?.settings.compactor ?? defaults.compactor;
   const usage = new UsageLedger(dir);
@@ -78,7 +103,7 @@ function openWorker(dir: string, cwd: string, registry: ModelRegistry, warn: (te
       hold: (key, texts) => outbox.hold(key, texts.length ? { parent: parent(key), text: texts.join('\n\n'), count: texts.length } : undefined),
       rootReport: (id, text, count, batch) => outbox.record({ parent: parent(id), text, count }, batch),
     });
-  children.history.onSave = run => publish({ kind: 'run', run });
+  children.history.onSave = run => { if (link) send(link, { kind: 'run', run: projection(run) }); };
   children.history.onRemove = id => publish({ kind: 'deleted', id });
   const idle = () => !children.active && outbox.empty;
   let lastIdle = idle();
@@ -95,7 +120,7 @@ function openWorker(dir: string, cwd: string, registry: ModelRegistry, warn: (te
     }, noticeMs).unref();
   }
   async function perform(op: Operation) {
-    if (op.action === 'spawn' || op.action === 'tell') seed(op.context);
+    if ('context' in op) seed(op.context);
     switch (op.action) {
       case 'spawn': {
         if (!op.ids.length || op.ids.length !== op.tasks.length || new Set(op.ids).size !== op.ids.length ||
@@ -108,13 +133,22 @@ function openWorker(dir: string, cwd: string, registry: ModelRegistry, warn: (te
         return children.start(op.tasks, cwd, undefined, undefined, op.adopt, op);
       }
       case 'tell': return children.tell(op.id, op.message, op.source);
-      case 'stop': await children.stop(op.id); return 'Stopped.';
+      case 'interrupt': return children.interrupt(op.id, 'started');
+      case 'resume': return children.resumeByUser(op.id, op.message);
+      // A synchronous refusal wins; don't serialize unrelated work behind a tool ignoring its abort.
+      case 'stop': {
+        const stopping = children.stop(op.id);
+        await Promise.race([stopping, undefined]);
+        void stopping.catch(error => warn(`Could not finish stopping ${op.id}: ${String(error)}`));
+        return 'Stopping.';
+      }
       case 'delete': if (children.history.records.has(op.id)) await children.remove(op.id); return 'Deleted.';
       case 'zoom': {
         const messages = children.transcript(op.id);
         if (!messages) throw new Error(`No run ${op.id}.`);
         return runPage(runTranscript(messages), op.page.offset, op.page.limit);
       }
+      default: throw new Error('Unknown worker operation.');
     }
   }
   // Ownership transfers synchronously. The compactor may take minutes; don't queue commands behind it.
@@ -124,15 +158,16 @@ function openWorker(dir: string, cwd: string, registry: ModelRegistry, warn: (te
     socket.on('close', () => { if (socket === link) { link = undefined; disconnected(); } });
     receive<ToWorker>(socket, async frame => {
       if (frame.kind === 'hello') {
-        if (frame.version !== 1) throw new Error(`Unsupported worker protocol version ${frame.version}.`);
+        if (frame.version !== REMOTE_PROTOCOL) throw new Error(`Unsupported worker protocol version ${frame.version}.`);
         if (frame.context) seed(frame.context);
         link?.destroy(); link = socket; clearTimeout(timer); timer = undefined;
         syncing = true;
-        for (const run of children.history.records.values()) {
-          if (send(socket, { kind: 'run', run }) === false) await drain(socket);
-          if (link !== socket || !socket.writable) return;
-        }
-        syncing = false;
+        try {
+          for (const run of children.history.records.values()) {
+            if (send(socket, { kind: 'run', run: projection(run) }) === false) await drain(socket);
+            if (link !== socket || !socket.writable) return;
+          }
+        } finally { if (link === socket) syncing = false; }
         lastIdle = idle();
         publish({ kind: 'ready', ids: [...children.history.records.keys()], idle: lastIdle });
         outbox.replay(); return;
@@ -159,11 +194,12 @@ function openWorker(dir: string, cwd: string, registry: ModelRegistry, warn: (te
       else queue = queue.then(run).catch(fail);
     }, warn);
   }
+  const prune = setInterval(() => pruneReceipts(dir, warn), DAY).unref();
   return {
     children, accept, report: async (text: string) => outbox.record({ text }),
     generateTitle: createWindowTitler(children, registry, compactor, account, dir),
     async close(windows?: () => Promise<void>) {
-      closing = true; clearTimeout(timer); children.deferHandoffs();
+      closing = true; clearInterval(prune); clearTimeout(timer); children.deferHandoffs();
       await windows?.(); await queue; await children.close();
     },
   };

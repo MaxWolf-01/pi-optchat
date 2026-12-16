@@ -57,7 +57,7 @@ It can import history into a profile the way `/optchat import` does, with the ap
 
 Use a dedicated replica directory, **never a live profile**. The app transports `memoryManifest(replicaDir)` to the owner, calls `memoryDelta(profileDir, manifest)` there, then `applyMemoryDelta(replicaDir, delta)` on the replica. Keep `delta.files` in order and its `data` as bytes. Use one writer and get a new manifest after an interrupted copy.
 
-The first copy includes the active generation, images, `config.json` and `AGENTS.md`, not runs, journals or usage. Later copies send only missing log bytes and changed files. Import generations switch after all their files land. Applying a copy publishes `sync.json` with `{"state":"complete"}` last. Before the first successful copy, the app can mark `state` as `offline` or `failed` to end waiting memory reads early. Leave a completed marker in place when disconnecting: the worker can keep reading offline.
+The first copy includes the active generation, images, `config.json` and `AGENTS.md`, not runs, journals or usage. Later copies send only missing log bytes and changed files. Import generations switch after all their files land. Applying a copy publishes its completed generation in `sync.json` last. Use `markMemorySync` to signal `syncing`, `offline` or `failed` without losing the last committed generation. For resumable transfers, see [Memory sync](remote-agents.md#memory-sync).
 
 ## Windows differences
 

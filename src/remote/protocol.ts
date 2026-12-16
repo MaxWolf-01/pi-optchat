@@ -7,21 +7,22 @@ import { bindSocket, profileSocket, type ModelChoice } from '../profiles.ts';
 import type { RunInfo } from '../run-record.ts';
 import type { Settings } from '../settings.ts';
 
-import type { Announcement, CatalogEvent } from './catalog.ts';
-export type { Announcement, CatalogEvent } from './catalog.ts';
+import { REMOTE_PROTOCOL, type Announcement, type CatalogEvent } from './catalog.ts';
+export { REMOTE_PROTOCOL, type Announcement, type CatalogEvent };
 
-export type Context = { view: string; instructions: string; choice: ModelChoice; settings: Settings & { compactor?: ModelChoice }; session: string };
+export type Context = { view: string; generation?: string; instructions: string; choice: ModelChoice; settings: Settings & { compactor?: ModelChoice }; session: string };
 export type Root = { ids: string[]; parent?: string; context: Context };
 export type Operation =
   | ({ action: 'spawn'; tasks: Task[]; adopt?: string[] } & Root)
   | { action: 'tell'; id: string; message: string; source: 'manager' | 'user'; context: Context }
-  | { action: 'stop' | 'delete'; id: string }
+  | { action: 'resume'; id: string; message: string; context: Context }
+  | { action: 'stop' | 'delete' | 'interrupt'; id: string }
   | { action: 'zoom'; id: string; page: PageRequest };
 export type Request = { kind: 'request'; opId: string; operation: Operation };
 export type Reply = { kind: 'reply'; opId: string } & ({ text: string } | { error: string });
 export type Event = Report & { seq: number; id: string; parent?: string; user?: boolean };
 export type Transcript = { kind: 'transcript'; id: string; data?: string; error?: string };
-export type ToWorker = Request | { kind: 'pull'; id: string } | { kind: 'hello'; version: 1; context?: Context } | { kind: 'ack'; seq: number }
+export type ToWorker = Request | { kind: 'pull'; id: string } | { kind: 'hello'; version: typeof REMOTE_PROTOCOL; context?: Context } | { kind: 'ack'; seq: number }
   | { kind: 'release'; id: string; window: string };
 export type ToHome = Reply | Transcript | { kind: 'event'; event: Event } | { kind: 'run'; run: RunInfo }
   | { kind: 'deleted'; id: string } | { kind: 'ready'; ids: string[]; idle: boolean } | { kind: 'idle'; idle: boolean };

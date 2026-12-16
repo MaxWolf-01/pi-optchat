@@ -6,7 +6,8 @@ export { createProfile, dataHome, listProfiles, memoryDirectory, profileOwner, p
 export { defaults, loadConfig, readInstructions, saveInstructions, THINKING, type ConfigPatch, type ModelChoice, type ProfileConfig } from './profiles.ts';
 export { percent, SETTING_KEYS, SETTINGS } from './settings.ts';
 export { fingerprint, readImage } from './store.ts';
-export { memoryManifest, memoryDelta, applyMemoryDelta, type MemoryManifest, type MemoryDelta } from './replica-sync.ts';
+export { memoryGeneration, memoryManifest, memoryPlan, readMemoryChunk, stageMemoryChunk, commitMemoryPlan, markMemorySync,
+  memoryDelta, applyMemoryDelta, type MemoryManifest, type MemoryPlan, type MemoryDelta } from './replica-sync.ts';
 export { readMemory, type Memory } from './memory.ts';
 export { hasPendingReports } from './pending-reports.ts';
 export { placement, readRun, readRuns, type RunInfo, type RunState } from './run-record.ts';
@@ -21,4 +22,4 @@ export { attachAgent, generateWindowTitle, resumeCutOff, updateConfig, type Wind
  * with the description `profileOwner` reads back), the socket path, which is a named pipe on Windows, and the socket's framing. */
 export { describeOwner, lockProfile, profileSocket, removeStaleSocket } from './profiles.ts';
 export { wire } from './window-client.ts';
-export type { Announcement, CatalogEvent } from './remote/catalog.ts';
+export { REMOTE_PROTOCOL, type Announcement, type CatalogEvent } from './remote/catalog.ts';

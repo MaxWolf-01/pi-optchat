@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict';
-import { existsSync, mkdtempSync, readFileSync, writeFileSync } from 'node:fs';
+import { randomUUID } from 'node:crypto';
+import { existsSync, mkdtempSync, readFileSync, utimesSync, writeFileSync } from 'node:fs';
 import { createConnection } from 'node:net';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -8,7 +9,7 @@ import { setTimeout as delay } from 'node:timers/promises';
 import { fixtureProvider, type Sent } from './fixtures/rpc-provider.ts';
 import { ModelRegistry, ModelRuntime } from '@earendil-works/pi-coding-agent';
 import { Children } from '../src/agents.ts';
-import { attachAgent, profileSocket, readRuns } from '../src/files.ts';
+import { REMOTE_PROTOCOL, applyMemoryDelta, attachAgent, memoryDelta, memoryDirectory, memoryManifest, profileSocket, readRuns } from '../src/files.ts';
 import { Memory } from '../src/memory.ts';
 import { PendingReports } from '../src/pending-reports.ts';
 import { serveHome } from '../src/remote/home.ts';
@@ -35,7 +36,8 @@ async function setup(t: TestContext, maxAgents = 4, groupReports = false) {
     if (task.startsWith('hold')) return new Promise<string>(resolve => release.set(task, () => resolve(`finished ${task}`)));
   }));
   const registry = new ModelRegistry(runtime), warnings: string[] = [], warn = (text: string) => warnings.push(text);
-  const memory = new Memory(dir, async () => 'summary'), reports = new PendingReports(dir);
+  let memory = new Memory(dir, async () => 'summary');
+  const reports = new PendingReports(dir);
   memory.append('user', 'first frozen view');
   const openHome = (parentSession = 'main') => new Children(memory, registry, () => ({ provider: 'fixture', model: 'fixture', thinking: 'off' }), () => '',
     async (text, options) => { reports.record(text, memory, options); }, warn, dir, { usage: new UsageLedger(dir), parentSession, settings: () => ({ maxAgents, subagentLevels: 3, groupReports, compactor: { provider: 'fixture', model: 'fixture', thinking: 'off' } }) });
@@ -72,13 +74,74 @@ async function setup(t: TestContext, maxAgents = 4, groupReports = false) {
     };
     return { messages, spawn };
   };
-  return { dir, workspace, get home() { return home; }, window, get children() { return worker.children; }, calls, release, bridge, start, connects, idle, busy, memory, reports,
+  return { dir, workspace, get home() { return home; }, window, get children() { return worker.children; }, calls, release, bridge, start, connects, idle, busy, get memory() { return memory; }, reports,
     async restartHome(session?: string) {
-      await close(); await home.close();
+      await close(); await home.close(); await memory.close();
+      memory = new Memory(memoryDirectory(dir), async () => 'summary');
       home = openHome(session); close = await serveHome(dir, home, () => true, warn, 500);
     },
     async restart() { await worker.close(); worker = await open(); } };
 }
+
+test('the catalog is lazy on first use, then reconnects known workers on Home restart', async t => {
+  const f = await setup(t);
+  const started = f.start('hold first use');
+  await until(() => f.connects.length > 0);
+  let version: number | undefined;
+  f.bridge(frame => { if (frame.kind === 'hello') version = frame.version; return false; });
+  await started;
+  assert.equal(version, REMOTE_PROTOCOL);
+  assert.equal(JSON.parse(readFileSync(join(f.workspace, 'context.json'), 'utf8')).generation, '.');
+  await until(() => f.release.has('hold first use'));
+  f.release.get('hold first use')!();
+  await until(() => f.reports.ready.length && f.idle.length);
+  writeFileSync(join(f.dir, 'remote-window-receipts.json'), JSON.stringify([['receipts-only', 'event']]));
+  await f.restartHome();
+  const catalog = createConnection(profileSocket(f.dir, 'remote')), events: string[] = [];
+  t.after(() => catalog.destroy());
+  receive<CatalogEvent>(catalog, frame => { events.push(frame.machine); }, assert.fail);
+  send(catalog, { kind: 'machines', machines: ['unused', 'lab', 'receipts-only'] });
+  await until(() => events.includes('receipts-only'));
+  assert.deepEqual(events, ['lab', 'receipts-only']);
+});
+
+test('a warm remote resume sees the rebuilt view and zoom IDs together, then keeps the new prefix', async t => {
+  const f = await setup(t); f.bridge();
+  const id = await f.start('inspect');
+  await until(() => f.reports.length && !f.children.active);
+  assert.match(f.calls[0].messages[0], /first frozen view/);
+  const next = `memories/${randomUUID()}`, rebuilt = new Memory(join(f.dir, next), async () => 'summary');
+  rebuilt.append('user', 'renumbered zero'); await rebuilt.close();
+  writeFileSync(join(f.dir, 'active-memory.json'), JSON.stringify(next));
+  const replica = join(f.workspace, 'replica');
+  applyMemoryDelta(replica, memoryDelta(f.dir, memoryManifest(replica)));
+  await f.restartHome(); f.bridge();
+  await f.home.resumeByUser(id, 'CALL zoom {"id":0}');
+  await until(() => f.calls.length >= 3 && !f.children.active);
+  const refreshed = f.calls[1].messages[0];
+  assert.match(refreshed, /renumbered zero/); assert.doesNotMatch(refreshed, /first frozen view/);
+  assert.match(f.calls[2].last, /0\+1\|user: renumbered zero/);
+  f.memory.append('user', 'later in same generation');
+  await f.home.tell(id, 'still warm');
+  await until(() => f.calls.length >= 4);
+  assert.equal(f.calls[3].messages[0], refreshed);
+});
+
+test('terminal windows release their remote children to Main on handoff or stop', async t => {
+  const f = await setup(t); f.bridge();
+  for (const reason of ['complete', 'disconnected', 'stop'] as const) {
+    const [parent] = await f.home.spawn([{ task: `terminal ${reason}` }], f.dir, undefined, undefined, true);
+    await until(() => f.home.history.records.get(parent)?.state === 'waiting');
+    assert.match(f.calls.at(-1)!.system, /Remote machines for spawn.*lab/);
+    const id = (await f.home.start([{ task: `hold ${reason}` }], f.dir, undefined, parent, undefined, 'lab')).slice(9, 17);
+    assert.equal(f.children.history.records.get(id)?.homeWindow, parent);
+    if (reason === 'stop') await f.home.stop(parent); else await f.home.finish(parent, reason);
+    await until(() => !f.children.history.records.get(id)?.homeWindow);
+    assert.equal(f.home.history.records.get(id)?.inheritedFrom, parent);
+    assert.equal(f.home.history.records.get(id)?.parentId, undefined);
+    await f.home.stop(id);
+  }
+});
 
 test('a lost spawn reply retries one opId; a lost event ACK replays one durable report after worker restart', async t => {
   const f = await setup(t);
@@ -123,6 +186,8 @@ test('offline parent notice, bounded tell retry, paged zoom, independent limits 
   await until(() => f.children.history.records.get(id)?.guidance.some(g => g.text === OFFLINE));
   assert.equal(f.home.remoteActive, true);
   await assert.rejects(f.home.tell(id, 'not delivered'), /offline or unreachable/);
+  await assert.rejects(f.home.interrupt(id), /offline or unreachable/);
+  await assert.rejects(f.home.resumeByUser(id, '  '), /Message is empty/);
   const controller = new AbortController(), waiting = f.home.page(id, {}, controller.signal);
   controller.abort(); await assert.rejects(Promise.resolve(waiting), { name: 'AbortError' });
   const tell = f.home.tell(id, 'delivered once');
@@ -218,6 +283,60 @@ test('a slow live tell may exceed the reconnect deadline; zoom does not wait beh
   assert.equal(slow.mock.callCount(), 1);
 });
 
+test('an app attached through Home can pause, guide and resume a remote agent as the user', async t => {
+  const f = await setup(t); f.bridge();
+  const id = await f.start('hold pause');
+  const close = await serveWindows(f.dir, f.home, () => true, async () => {});
+  const agent = await attachAgent(f.dir, id, () => {});
+  try {
+    await until(() => f.release.has('hold pause'));
+    assert.equal(await agent.interrupt(), 'paused');
+    await until(() => f.home.history.records.get(id)?.state === 'paused');
+    await agent.say('finish now');
+    await until(() => f.home.history.records.get(id)?.state === 'completed');
+    await agent.resume('hold user resume');
+    await until(() => f.release.has('hold user resume'));
+    assert.equal(f.children.history.records.get(id)?.guidance.at(-1)?.from, 'user');
+    assert.ok(f.calls.at(-1)?.messages.join('').includes('finish now'));
+    await agent.stop();
+  } finally { agent.close(); await close(); }
+});
+
+test('remote interrupt and stop acknowledge the abort without blocking the next command', async t => {
+  const f = await setup(t); f.bridge();
+  const id = await f.start('hold stubborn');
+  await until(() => f.release.has('hold stubborn'));
+  const session = f.children.live(id)!.session, gate = Promise.withResolvers<void>();
+  const abort = t.mock.method(session, 'abort', () => gate.promise);
+  try {
+    const commands = (async () => {
+      assert.equal(await f.home.interrupt(id), 'paused');
+      await f.home.stop(id);
+      await f.start('unrelated');
+    })();
+    await until(() => f.calls.some(call => call.last.endsWith('unrelated')));
+    await commands;
+    assert.equal(abort.mock.callCount(), 2);
+  } finally { abort.mock.restore(); gate.resolve(); await session.abort(); }
+});
+
+test('an attached view follows an external remote resume and rejects another resume while active', async t => {
+  const f = await setup(t); f.bridge();
+  const id = await f.start('finish');
+  await until(() => f.home.history.records.get(id)?.sessionFile);
+  const close = await serveWindows(f.dir, f.home, () => true, async () => {});
+  const events: string[] = [];
+  const agent = await attachAgent(f.dir, id, e => events.push(e.live?.state ?? e.name));
+  try {
+    await until(() => events.includes('finished'));
+    await f.home.tell(id, 'hold externally resumed');
+    await until(() => events.includes('running'));
+    await assert.rejects(agent.resume('oops'), /running, so say/);
+    await agent.say('visible');
+    assert.equal(f.children.history.records.get(id)?.guidance.at(-1)?.text, 'visible');
+  } finally { agent.close(); await close(); }
+});
+
 test('an attached remote agent propagates worker refusal instead of acknowledging stop locally', async t => {
   const f = await setup(t); f.bridge();
   const id = await f.start('hold stop');
@@ -301,6 +420,35 @@ test('the worker socket stays bound but refuses new work until child shutdown fi
   f.bridge(); await f.start('back'); await until(() => f.reports.length);
 });
 
+test('oversized runs cannot block ready; delivered guidance stays on the worker', async t => {
+  const f = await setup(t), text = 'x'.repeat(4_100_000), id = 'ba5eba11';
+  const run = { id, task: 'task', cwd: f.workspace, model: 'fixture', thinking: 'off', state: 'completed' as const,
+    started: 1, depth: 1, parentSession: '', guidance: [{ state: 'delivered' as const, date: 1, text }] };
+  f.children.history.save(run);
+  f.bridge(); await until(() => f.idle.length);
+  assert.deepEqual(f.home.history.records.get(id)?.guidance, []);
+  f.children.history.save({ ...run, report: text, handoff: { reason: 'complete', text } });
+  await until(() => f.home.history.records.get(id)?.report);
+  assert.match(f.home.history.records.get(id)?.handoff?.text ?? '', /zoom/);
+  assert.equal(readRuns(f.workspace).find(r => r.id === id)?.report?.length, text.length);
+  await f.start('still linked');
+});
+
+test('unknown worker commands fail explicitly and only old operation receipts are pruned', async t => {
+  const f = await setup(t), socket = createConnection(profileSocket(f.workspace, 'remote'));
+  const reply = Promise.withResolvers<string>();
+  receive<ToHome>(socket, frame => {
+    if (frame.kind === 'ready') socket.write(JSON.stringify({ kind: 'request', opId: 'unknown', operation: { action: 'other' } }) + '\n');
+    if (frame.kind === 'reply') reply.resolve('error' in frame ? frame.error : 'unexpected success');
+  }, reply.reject);
+  send(socket, { kind: 'hello', version: REMOTE_PROTOCOL });
+  try { assert.match(await reply.promise, /Unknown worker operation/); } finally { socket.destroy(); }
+  const old = join(f.workspace, 'operations', 'old.json');
+  writeFileSync(old, '{}'); utimesSync(old, 1, 1);
+  await f.restart();
+  assert.ok(!existsSync(old) && existsSync(join(f.workspace, 'operations', 'unknown.json')));
+});
+
 test('a paused bridge drains a multi-megabyte reconnect snapshot before ready', { timeout: 15_000 }, async t => {
   const f = await setup(t);
   const records = f.children.history.records;
@@ -316,7 +464,7 @@ test('a paused bridge drains a multi-megabyte reconnect snapshot before ready', 
     if (frame.kind === 'run') seen.push(frame.run.id);
     if (frame.kind === 'ready') ready.resolve(frame.ids);
   }, ready.reject);
-  socket.pause(); send(socket, { kind: 'hello', version: 1 });
+  socket.pause(); send(socket, { kind: 'hello', version: REMOTE_PROTOCOL });
   const resume = setTimeout(() => socket.resume(), 150);
   try {
     assert.deepEqual(await ready.promise, [...records.keys()]);
@@ -454,4 +602,68 @@ test('a worker window can finish offline, transfer its child to Main and sync ju
   assert.equal(ledger.entries[0].usage.output, 27);
   assert.match(f.reports.ready[2].text, /zoom\("window02"\)/);
   assert.ok(!f.reports.ready[2].text.includes(f.workspace));
+});
+
+test('contact intent survives a restart before the first projection and clears only after idle', async t => {
+  const f = await setup(t), contacts = join(f.dir, 'remote-contacts.json');
+  const started = assert.rejects(f.start('hold first report'), /Home is closing/);
+  await until(() => f.connects.length > 0);
+  f.bridge(frame => frame.kind === 'run');
+  await until(() => f.release.has('hold first report'));
+  assert.equal(f.home.history.records.size, 0);
+  assert.deepEqual(JSON.parse(readFileSync(contacts, 'utf8')), ['lab']);
+  f.release.get('hold first report')!();
+  await until(() => !f.children.active);
+  await f.restartHome();
+  await started;
+  const catalog = createConnection(profileSocket(f.dir, 'remote')), events: CatalogEvent[] = [];
+  t.after(() => catalog.destroy());
+  receive<CatalogEvent>(catalog, frame => { events.push(frame); }, assert.fail);
+  send(catalog, { kind: 'machines', machines: ['unused', 'lab'] });
+  await until(() => events.some(e => e.kind === 'connect' && e.machine === 'lab'));
+  assert.deepEqual(events.map(e => `${e.kind}:${e.machine}`), ['connect:lab']);
+  f.bridge();
+  await until(() => f.reports.ready.length === 1 && events.some(e => e.kind === 'idle' && e.machine === 'lab'));
+  assert.match(f.reports.ready[0].text, /finished hold first report/);
+  assert.deepEqual(JSON.parse(readFileSync(contacts, 'utf8')), []);
+});
+
+test('failed handshakes on an unused machine do not invite retries', async t => {
+  const f = await setup(t), contacts = join(f.dir, 'remote-contacts.json');
+  const catalog = createConnection(profileSocket(f.dir, 'remote')), events: CatalogEvent[] = [];
+  t.after(() => catalog.destroy());
+  receive<CatalogEvent>(catalog, frame => { events.push(frame); }, assert.fail);
+  send(catalog, { kind: 'machines', machines: ['unused', 'lab'] });
+  await until(() => f.home.remote?.machines.includes('unused'));
+  const link = createConnection(profileSocket(f.dir, 'remote'));
+  send(link, { kind: 'link', machine: 'unused' });
+  await new Promise<void>((resolve, reject) => {
+    link.once('error', reject).once('data', () => { link.destroy(); resolve(); });
+  });
+  await delay(100);
+  assert.deepEqual(events.filter(e => e.machine === 'unused'), []);
+
+  assert.ok(!existsSync(contacts));
+});
+
+test('tell and resume persist contact intent before sending', async t => {
+  const f = await setup(t), contacts = join(f.dir, 'remote-contacts.json');
+  const seenAtSend: Record<string, string[]> = {};
+  const disconnect = f.bridge(frame => {
+    if (frame.kind === 'request' && (frame.operation.action === 'tell' || frame.operation.action === 'resume')) {
+      seenAtSend[frame.operation.action] = JSON.parse(readFileSync(contacts, 'utf8'));
+    }
+    return false;
+  });
+  const id = await f.start('finish once');
+  await until(() => f.reports.ready.length === 1 && JSON.parse(readFileSync(contacts, 'utf8')).length === 0);
+  assert.deepEqual(JSON.parse(readFileSync(contacts, 'utf8')), []);
+  await f.home.tell(id, 'tell once');
+  await until(() => f.reports.ready.length === 2 && JSON.parse(readFileSync(contacts, 'utf8')).length === 0);
+  assert.deepEqual(seenAtSend.tell, ['lab']);
+  assert.deepEqual(JSON.parse(readFileSync(contacts, 'utf8')), []);
+  await f.home.resumeByUser(id, 'hold user resume');
+  await until(() => f.release.has('hold user resume'));
+  assert.deepEqual(seenAtSend.resume, ['lab']);
+  disconnect();
 });

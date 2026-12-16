@@ -14,7 +14,7 @@ import { createProfile, loadConfig, lockProfile, profilePath, profileSocket, sav
 import { textContent } from '../src/transcript.ts';
 import { ROLE_STATUS, type Role } from '../src/rpc-window.ts';
 import { fixtureProvider, type Sent } from './fixtures/rpc-provider.ts';
-import { connectWindow, wire, type WindowEvent } from '../src/window-client.ts';
+import { connectWindow, updateConfig, wire, type WindowEvent } from '../src/window-client.ts';
 import { removeDir } from './support.ts';
 import { applyMemoryDelta, memoryDelta, memoryManifest, generateWindowTitle, readRun, readRuns, readUsage } from '../src/files.ts';
 import { HANDOFF_REQUEST } from '../src/prompts.ts';
@@ -485,7 +485,16 @@ test('Main and both kinds of connected windows advertise remote spawn only while
   const name = profile(), owner = await rpc(name), window = await rpc(name);
   const terminal = await connectWindow(profilePath(name), () => {}, () => {});
   try {
-    for (const [turn, names] of [[], ['lab'], []].entries()) {
+    const turns = [
+      { names: [] },
+      { names: ['lab'], nested: true },
+      { names: ['lab'], patch: { subagentLevels: 1 } },
+      { names: ['lab'], patch: { subagentLevels: 2 }, nested: true },
+      { names: ['lab'], patch: { maxAgents: 1 } },
+      { names: [] },
+    ];
+    for (const [turn, { names, patch, nested = false }] of turns.entries()) {
+      if (patch) await updateConfig(profilePath(name), patch);
       machines = names;
       await owner.ask(`Main ${turn}`);
       await window.ask(`RPC ${turn}`);
@@ -498,7 +507,10 @@ test('Main and both kinds of connected windows advertise remote spawn only while
         const spawn = getCurrentTools(messages).find(tool => tool.name === 'spawn');
         assert.ok(spawn && record(spawn.parameters) && record(spawn.parameters.properties), `no spawn in ${chat} on turn ${turn}`);
         assert.equal(Object.hasOwn(spawn.parameters.properties, 'machine'), !!names.length, `${chat} schema on turn ${turn}`);
-        assert.equal(getCurrentSystemPrompt(messages).includes('Remote machines attached'), !!names.length, `${chat} prompt on turn ${turn}`);
+        const prompt = getCurrentSystemPrompt(messages);
+        assert.equal(prompt.includes('Remote machines attached'), !!names.length, `${chat} prompt on turn ${turn}`);
+        assert.equal(prompt.includes('orchestrate its own subagents'), nested, `${chat} nesting on turn ${turn}`);
+        assert.equal(prompt.includes('report back on reconnect'), !!names.length && !nested, `${chat} single level on turn ${turn}`);
       }
     }
   } finally { terminal.close(); await window.close(); await owner.close(); }

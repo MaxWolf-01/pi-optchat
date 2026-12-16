@@ -11,7 +11,6 @@ import { emptyUsage } from '../src/usage.ts';
 import { textContent } from '../src/transcript.ts';
 import { removeDir } from './support.ts';
 
-/** These tests cover delegation below the first level, which profiles opt into with Subagent levels. */
 const nested = () => ({ subagentLevels: 3, maxAgents: 8 });
 
 // The MCP extension reads mcp.json, its log and OAuth tokens from Pi's agent dir: never the user's real one.

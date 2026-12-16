@@ -536,7 +536,7 @@ export default function optchat(pi: ExtensionAPI) {
     // Pi's own prompt sections (AGENTS.md files, skills, cwd) stay; the profile's instructions go last.
     syncSearch(a.config);
     event.systemPromptOptions.customPrompt = allowSearch(`${MASTER}\n\n${modelsHint(a.config.subagent)}\n\n${VIEW_DOC}${a.config.previousExchange ? CONTINUITY : ''}${a.config.memorySearch ? SEARCH_DOC : ''}`, a.config.memorySearch);
-    event.systemPromptOptions.sections.instructions = [readInstructions(a.dir), IMPORT_GUIDANCE, syncSpawn(a.children.remote?.machines)].filter(Boolean).join('\n\n');
+    event.systemPromptOptions.sections.instructions = [readInstructions(a.dir), IMPORT_GUIDANCE, syncSpawn(a.children.remote?.machines, a.config)].filter(Boolean).join('\n\n');
     refreshContextFiles(event.systemPromptOptions);
   });
   const DUPLICATE_REPORT = '(duplicate report, already delivered)';

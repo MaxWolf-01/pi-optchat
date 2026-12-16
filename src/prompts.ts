@@ -9,8 +9,13 @@ import type { WindowTitleOptions } from './window-client.ts';
  * model, and the ids it knows from training drift, so the models tool is the only source for a named one. */
 export const modelsHint = ({ provider, model, thinking }: ModelChoice) =>
   `Subagents run ${provider}/${model} at thinking ${thinking}: leave a task's model and thinking unset for that. Set either one only when the user asks for it. A named model takes its id from models(), never from memory: your training may not know the newest ones, and a family without a version ("Opus", "GPT") means the newest one.`;
-export const machinesHint = (names?: string[]) => names?.length
-  ? `Remote machines attached to this profile (spawn's machine parameter): ${JSON.stringify(names.toSorted())}.` : '';
+export function machinesHint(names: string[] | undefined, canNest: boolean) {
+  if (!names?.length) return '';
+  const hint = `Remote machines attached to this profile (spawn's machine parameter): ${JSON.stringify(names.toSorted())}. Remote agents continue working when this computer goes offline`;
+  return canNest
+    ? `${hint}. A remote subagent can orchestrate its own subagents on that machine, receive their reports, and dispatch follow-up work without relying on this computer. This can be useful for longer workflows with dependent steps.`
+    : `${hint} and report back on reconnect.`;
+}
 export const MASTER = `You are OptChat, an AI agent that works for one user in a single chat that
 never ends. Each turn starts with the view below, followed by the user's new
 message.

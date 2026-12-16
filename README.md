@@ -87,13 +87,13 @@ Compression and subagents make extra model requests with your provider credentia
 
 ## Settings
 
-`/optchat settings` opens this profile's settings. Each row shows its value and default, the selected row says what it does and when a change applies, and a change is saved right away to the profile's `config.json`. Defaults follow Victor's recipe, except Previous exchange, Summary size tolerance and Turn refresh threshold.
+`/optchat settings` opens this profile's settings. Each row shows its value and default, the selected row says what it does and when a change applies, and a change is saved right away to the profile's `config.json`. Defaults follow Victor's recipe, except Subagent levels, Previous exchange, Summary size tolerance and Turn refresh threshold.
 
 | Setting | Default | What it does |
 | --- | --- | --- |
 | Compactor model | Sonnet 5.5, medium | Same as `/optchat model`. Applies to the next summary. |
 | Subagent model | Opus 5.5, high | Same as `/optchat agents model`. Applies to new subagents. |
-| Subagent levels | 1 | 1: only the main agent and connected windows start subagents. 2 or more: subagents may start their own, that many levels deep. Applies to subagents started or resumed after the change. |
+| Subagent levels | 3 | 1: only the main agent and connected windows start subagents. 2 or more: subagents may start their own, that many levels deep. Applies to subagents started or resumed after the change. |
 | Max active agents | 8 | Subagents running at once in the profile, all levels together, so it also caps how deep a chain can go. |
 | Group subagent reports | off | Off: each subagent reports as soon as it finishes (the recipe). On: the subagents started by one spawn report together, in one message once the last of them finishes. Applies to the next spawn. |
 | Previous exchange | on | Replays your last request and answer in full with the next turn. Off is the recipe. |
@@ -105,7 +105,7 @@ Compression and subagents make extra model requests with your provider credentia
 
 Numbers must be whole numbers of at least 1 (512 for the summary size tolerance, at most 64 for Summaries at once); Turn refresh threshold is a percentage from 0% to 90%. Missing keys in an older `config.json` take their defaults.
 
-**Upgrading from 0.6.x:** subagent levels used to be fixed at 3 and now default to 1, so subagents no longer start their own subagents until you set Subagent levels to 2 or 3.
+**Upgrading:** existing profiles keep their saved **Subagent levels**. If yours is set to 1, change it to 3 in `/optchat settings` to let subagents delegate further.
 
 ![Settings page](docs/screenshots/settings.png)
 
@@ -118,8 +118,8 @@ Ask in plain words, for example: "Spawn an agent to investigate this repository 
 - **Model**: children run the profile's subagent model. Ask for another in your request ("review it with anthropic/claude-haiku-5-5 at low") and the agent sets that task's `model` and `thinking`.
 - **Talking**: the parent sends guidance with `tell`; the child messages its parent mid-run with `tell_parent`. `tell` to a finished child resumes it with its saved transcript.
 - **Hand off work**: ask a new subagent to take over existing ones, for example “Once both reviews finish, fix the issues and run the tests.” The new parent receives their reports and sends you its result. This needs at least two **Subagent levels**.
-- **Limits**: by default only the main agent and connected windows start subagents. **Subagent levels** lets them delegate further, and **Max active agents** (8) caps how many run at once; going over returns an error, there is no queue.
-- **Stopping**: stopping an agent stops its whole subtree. Agents run inside the Pi process, so closing Pi stops them.
+- **Limits**: subagents can nest three levels deep by default. Set **Subagent levels** to 1 to disable nesting. **Max active agents** (8) caps how many run at once; going over returns an error, there is no queue.
+- **Stopping**: stopping an agent stops its whole subtree. Closing Pi stops local agents. Remote agents keep working and report back when you reconnect.
 - **Restarts**: agents cut off by a close, crash or `/reload` resume when the profile next opens in interactive Pi, and the main agent is told which. Ones you stopped or paused stay stopped.
 
 More (MCP inheritance, per-task models, report formats, the "agents at work" status line, resume rules): [docs/subagents.md](docs/subagents.md).
@@ -257,7 +257,7 @@ OptChat keeps the recipe's numbers: 512-byte lines, binary merges, the 128,000 �
 | Tool-result summaries | Result only | Also sees the raw tool call | Recall 3.88 → 4.22 (#153) |
 | Cache marks | View in 4-line blocks, one mark on the last whole block | Two more marks, 20 and 40 blocks before it | With one mark, a turn that added over 80 lines made the next turn rewrite the whole view; now up to 240 lines still read from cache |
 | Previous exchange | Memory view only | Last request and answer in full (up to 16 KB) | "Why is that?" refers to what you actually read |
-| Subagents | Reports start `[Name]` | Built in with Pi's SDK, not a separate package; reports start `[id]`; Subagent levels setting (default 1) | |
+| Subagents | Reports start `[Name]` | Built in with Pi's SDK, not a separate package; reports start `[id]`; Subagent levels setting (default 3) | |
 | Memory search | Not there | Opt-in `search` over original messages | Exact names, numbers and errors the view doesn't show |
 | Large messages | Returned whole, middle cut by the 30,000-character cap | `zoom(id, 1)` pages at 25,000 characters | Nothing cut out |
 | Long turns | No limit; a long turn can run out of window | Turn refresh at 30% of the window | Turns kept going past ~100K tokens (#146) |

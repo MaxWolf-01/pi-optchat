@@ -3,7 +3,7 @@ import { existsSync } from 'node:fs';
 import { join } from 'node:path';
 import type { AgentMessage } from '@earendil-works/pi-agent-core';
 import type { Static } from 'typebox';
-import type { HOME_SPAWN } from './agents.ts';
+import type { HOME_SPAWN, registerSpawn } from './agents.ts';
 import type { PageRequest } from './core/tools.ts';
 import type { BeforeAgentStartEvent, ExtensionAPI, ExtensionCommandContext, ExtensionContext } from '@earendil-works/pi-coding-agent';
 import { MemoryReplica } from './memory-replica.ts';
@@ -38,7 +38,7 @@ async function windowMemory(dir: string, worker: boolean) {
         const context = readContext(dir);
         if (!context) throw new Error('Connect this worker to Home before opening a window. Its initial context is missing.');
         replica.seed = context;
-        return { memorySearch: context.settings.memorySearch ?? defaults.memorySearch, instructions: context.instructions };
+        return { ...defaults, ...context.settings, instructions: context.instructions };
       },
       view: () => replica.view(),
     };
@@ -46,7 +46,7 @@ async function windowMemory(dir: string, worker: boolean) {
   let read = fingerprint(memoryDirectory(dir)), memory = await readMemory(memoryDirectory(dir));
   return {
     read: () => memory,
-    settings: () => ({ memorySearch: loadConfig(dir).memorySearch, instructions: `${readInstructions(dir)}\n\n${IMPORT_GUIDANCE}` }),
+    settings: () => ({ ...loadConfig(dir), instructions: `${readInstructions(dir)}\n\n${IMPORT_GUIDANCE}` }),
     async view() {
       // The owner may be mid-write. Keep the last good snapshot if a refresh fails.
       try {
@@ -221,7 +221,7 @@ export async function openRemoteWindow(pi: ExtensionAPI, ctx: ExtensionContext, 
         signal?.throwIfAborted();
       }
     },
-    async beforeRun(event: BeforeAgentStartEvent, syncSpawn: (machines?: string[]) => string) {
+    async beforeRun(event: BeforeAgentStartEvent, syncSpawn: ReturnType<typeof registerSpawn>) {
       task ??= event.messageType === 'user' ? event.prompt : textContent(event.message.content);
       if (!handingOff) {
         config = memory.settings();
@@ -235,7 +235,7 @@ export async function openRemoteWindow(pi: ExtensionAPI, ctx: ExtensionContext, 
       if (registered && connection && owns.includes('machines')) {
         try { machines = JSON.parse(await connection.request('machines') ?? '[]'); } catch { /* No machines if unavailable. */ }
       }
-      const hint = syncSpawn(isStringList(machines) ? machines : undefined);
+      const hint = syncSpawn(isStringList(machines) ? machines : undefined, config);
       event.systemPromptOptions.sections.instructions = [config.instructions, WINDOW_STEERABLE, hint].filter(Boolean).join('\n\n');
     },
     /** Pi's messages with the view put in front of the request it was read for. */

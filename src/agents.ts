@@ -34,7 +34,7 @@ import { result, type PageRequest } from './core/tools.ts';
 import type { RemoteHome } from './remote/home.ts';
 import type { Event as RemoteEvent, Root } from './remote/protocol.ts';
 import { HANDOFF_TIMEOUT, handoffText, withUndelivered, type HandoffEvidence } from './handoff.ts';
-import { DEFAULT_SETTINGS } from './settings.ts';
+import { DEFAULT_SETTINGS, type Settings } from './settings.ts';
 import { THINKING } from './profiles.ts';
 import { oneLine } from './inspector.ts';
 import type { WindowTitleOptions } from './window-client.ts';
@@ -116,7 +116,7 @@ export function registerSpawn(pi: ExtensionAPI, tool: Pick<ToolDefinition<typeof
   let parameters = SPAWN;
   const register = () => pi.registerTool({ ...tool, name: 'spawn', parameters });
   register();
-  return (machines?: string[]) => {
+  return (machines: string[] | undefined, { subagentLevels, maxAgents }: Settings) => {
     const active = pi.getActiveTools();
     const next = machines?.length ? HOME_SPAWN : SPAWN;
     if (next !== parameters) {
@@ -125,7 +125,8 @@ export function registerSpawn(pi: ExtensionAPI, tool: Pick<ToolDefinition<typeof
       // Pi's registry refresh reactivates allowlisted tools, even ones we disabled for this turn.
       pi.setActiveTools(active);
     }
-    return active.includes('spawn') ? machinesHint(machines) : '';
+    // Main and connected windows both launch a level-1 root on the worker. It needs room for a child.
+    return active.includes('spawn') ? machinesHint(machines, subagentLevels > 1 && maxAgents > 1) : '';
   };
 }
 export type Task = Static<typeof TASKS>[number];
@@ -515,7 +516,7 @@ export class Children {
         // Read every run, so edits reach a live child's next run (after a pause, or a connected window's next message); Pi sends only the changed sections.
         pi.on('before_agent_start', event => {
           event.systemPromptOptions.customPrompt = allowSearch(`${SUBAGENT}\n\n${VIEW_DOC}${memorySearch ? SEARCH_DOC : ''}`, memorySearch);
-          const hint = syncSpawn?.(this.remote?.machines);
+          const hint = syncSpawn?.(this.remote?.machines, this.settings);
           event.systemPromptOptions.sections.instructions = [this.instructions(), hint, delegates ? delegation(maxAgents, this.choice()) : NO_DELEGATION, STEERABLE, connected ? CONNECTED : NOT_CONNECTED].filter(Boolean).join('\n\n');
           refreshContextFiles(event.systemPromptOptions);
         });

@@ -58,8 +58,8 @@ test('a config.json from before settings existed loads with the defaults, and se
   const dir = mkdtempSync(join(tmpdir(), 'optchat-config-'));
   try {
     writeFileSync(join(dir, 'config.json'), JSON.stringify({ compactor: defaults.compactor, subagent: defaults.subagent }));
-    assert.deepEqual(loadConfig(dir), { ...defaults, subagentLevels: 1, maxAgents: 8, previousExchange: true, previousExchangeKB: 16, memorySearch: false, summaryAcceptBytes: 640 });
-    const changed = { ...loadConfig(dir), subagentLevels: 3, maxAgents: 12, previousExchange: false, previousExchangeKB: 4, memorySearch: true, summaryAcceptBytes: 512 };
+    assert.deepEqual(loadConfig(dir), { ...defaults, subagentLevels: 3, maxAgents: 8, previousExchange: true, previousExchangeKB: 16, memorySearch: false, summaryAcceptBytes: 640 });
+    const changed = { ...loadConfig(dir), subagentLevels: 1, maxAgents: 12, previousExchange: false, previousExchangeKB: 4, memorySearch: true, summaryAcceptBytes: 512 };
     saveConfig(dir, changed);
     assert.deepEqual(loadConfig(dir), changed);
     for (const [key, value] of [['subagentLevels', 0], ['maxAgents', -1], ['previousExchangeKB', 1.5], ['subagentLevels', '3'], ['previousExchange', 'yes'], ['summaryAcceptBytes', 511], ['maxAgents', null], ['jobs', 0], ['jobs', 65]] as const) {
@@ -77,9 +77,9 @@ test('a config.json from when Summaries at once was importJobs keeps its value',
   } finally { removeDir(dir); }
 });
 
-test('by default only the main agent starts subagents: a child gets no spawn or tell, nor search', async () => {
+test('with one subagent level, a child gets no spawn or tell, nor search by default', async () => {
   const dir = mkdtempSync(join(tmpdir(), 'optchat-levels-'));
-  const { children: c, releases, close } = await children(dir);
+  const { children: c, releases, close } = await children(dir, () => ({ subagentLevels: 1 }));
   try {
     const [child] = await c.spawn([{ task: 'hold child' }], dir);
     await until(() => releases.size === 1);
@@ -208,17 +208,17 @@ test('the settings page saves a valid number and explains an invalid one', () =>
     const config: ProfileConfig = { ...defaults, compactor: { provider: 'anthropic', model: 'claude-haiku-4-5', thinking: 'low' } };
     const page = settingsPage(plain, { profile: 'demo', config, models: [{ name: 'anthropic/claude-sonnet-5-5', thinking: ['low', 'medium'] }], dir }, () => {});
     const type = (...keys: string[]) => { for (const key of keys) page.handleInput(key); };
-    assert.match(page.render(100).join('\n'), /Subagent levels\s+1  default\n/);
+    assert.match(page.render(100).join('\n'), /Subagent levels\s+3  default\n/);
     assert.match(page.render(100).join('\n'), /claude-haiku-4-5 · low  default claude-sonnet-5-5 · medium/, 'a changed model shows its default too');
     type('\x1b[B', '\x1b[B', '\r'); // down to Subagent levels, open it
     type('0', '\r');
     assert.match(page.render(100).join('\n'), /must be a whole number of 1 or more/);
     type('\x7f', 'x', '\r');
     assert.match(page.render(100).join('\n'), /must be a whole number of 1 or more/);
-    type('\x7f', '3', '\r');
-    assert.equal(config.subagentLevels, 3);
-    assert.equal(JSON.parse(readFileSync(join(dir, 'config.json'), 'utf8')).subagentLevels, 3);
-    assert.match(page.render(100).join('\n'), /Subagent levels\s+3  default 1[\s\S]*Saved subagent levels 3/);
+    type('\x7f', '1', '\r');
+    assert.equal(config.subagentLevels, 1);
+    assert.equal(JSON.parse(readFileSync(join(dir, 'config.json'), 'utf8')).subagentLevels, 1);
+    assert.match(page.render(100).join('\n'), /Subagent levels\s+1  default 3[\s\S]*Saved subagent levels 1/);
   } finally { removeDir(dir); }
 });
 

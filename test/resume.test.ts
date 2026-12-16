@@ -20,7 +20,6 @@ import { emptyUsage } from '../src/usage.ts';
 import { runTranscript, textContent, withoutFullChat } from '../src/transcript.ts';
 import { removeDir } from './support.ts';
 
-/** These tests cover delegation below the first level, which profiles opt into with Subagent levels. */
 const nested = () => ({ subagentLevels: 3, maxAgents: 8 });
 
 // Children load installed extensions from Pi's agent dir; keep tests away from the user's real one.

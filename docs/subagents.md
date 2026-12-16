@@ -104,14 +104,14 @@ It lists the id and the first words of each task, so the main agent knows what i
 
 ## Levels and limits
 
-- By default only the main agent and connected windows start subagents (a window you talk to counts as the main chat, so its subagents are level 1). Set **Subagent levels** in `/optchat settings` to let them delegate further (3 means child, grandchild, great-grandchild).
+- **Subagent levels** defaults to 3: child, grandchild, great-grandchild. Subagents started by the main chat or a connected window are level 1. Set the limit to 1 in `/optchat settings` to disable nesting.
 - **Max active agents** (8 by default) caps how many agents can be active per profile, including parents waiting on descendants.
 - Going over a limit returns an error; there is no queue.
 
 ## Stopping and restarts
 
 - Stopping an agent stops its whole subtree. A failed parent stops its descendants.
-- Agents run inside the Pi process. Closing Pi stops them; there is no detached mode.
+- Local agents run inside the Pi process. Closing Pi stops them.
 - Subagents that were working when Pi closed, crashed or `/reload`ed are resumed from their saved transcripts when the profile next opens in interactive Pi, and the main agent is told which.
 - Headless `pi -p` doesn't resume them; they wait for the next interactive start.
 - `--mode rpc` doesn't resume them by itself either: its host asks its user, then resumes them with `resumeCutOff` from `pi-optchat/files`.
@@ -124,5 +124,7 @@ Subagent transcripts aren't in the summary tree, so subagents use Pi's own compa
 ## Remote machines
 
 When a [machine bridge](remote-agents.md) attaches machines to the profile, Main and connected windows on Home see their names and a `machine` parameter on `spawn`. Both appear or disappear on the next turn, without restarting Pi. The choice applies to the entire batch. An unknown machine or unsupported window owner errors rather than starting the work locally. Set `cwd` for the **remote** filesystem; the worker's launch directory is the default.
+
+Remote subagents keep working when Home goes offline and report back on reconnect. With nesting enabled, a remote subagent can receive reports and start follow-up work on the same machine without waiting for Home.
 
 Each worker enforces the profile's agent limit independently, including its nested subagents. Descendants stay on that machine; `peers` and `adopt` don't cross machines. For remote adoption specify the same machine as the agents being adopted. Home can `tell`, stop, delete and read pages of their chats over the link. Active remote work blocks importing into the profile, not closing Home.

@@ -24,6 +24,7 @@ import { childInput, splitChildTask } from './core/messages.ts';
 import { alive, runMessages, placement, requireLocal, CUT_OFF, reportHead, RunHistory, isActiveRun, isRunning, isSibling, transition, savedSession, undelivered, sentText, queuedWindows, unqueueWindow, type Guidance, type RemoteHandoff, type RemoteWindow, type RunInfo, type RunState, type FinishReason } from './runs.ts';
 import { Adoption } from './adoption.ts';
 import { ReportBatch, type ChildReport, type HoldReports } from './report-batch.ts';
+import { atomicWrite } from './store.ts';
 import { UsageLedger } from './usage.ts';
 import { fullChat, refreshFraction, runLabel, textContent } from './transcript.ts';
 import { Type, type Static } from 'typebox';
@@ -240,16 +241,28 @@ export class Children {
   }
   page(id: string, page: PageRequest, signal?: AbortSignal, reader?: string) {
     const run = this.history.records.get(id);
-    if (!run?.machine) return this.transcript(id, reader);
+    if (!run?.machine || run.sessionFile && existsSync(run.sessionFile)) return this.transcript(id, reader);
     if (!this.history.canRead(reader, id)) return;
     if (!this.remote) throw new Error(`${run.machine} is offline.`);
     return this.remote.call(run.machine, { action: 'zoom', id, page }, signal).then(page => ({ page }));
   }
-  project(machine: string, { sessionFile, homeWindow, cutOff, ...run }: RunInfo) {
+  project(machine: string, { sessionFile, window, homeWindow, cutOff, ...run }: RunInfo) {
     const existing = this.history.records.get(run.id);
     if (existing && existing.machine !== machine) throw new Error(`Run ID conflict: ${run.id}`);
-    const projection = { ...run, machine, parentId: run.parentId ?? homeWindow };
+    const projection: RunInfo = { ...run, machine, parentId: run.parentId ?? homeWindow };
+    // Only a local copy of this exact finish can serve zoom. A resumed worker keeps the same run ID.
+    if (existing?.sessionFile && existing.started === run.started && existing.ended === run.ended && existsSync(existing.sessionFile)) {
+      projection.sessionFile = existing.sessionFile;
+    }
     if (!isDeepStrictEqual(projection, existing)) this.save(projection);
+    return projection;
+  }
+  keepRemoteTranscript(run: RunInfo, data: Buffer) {
+    const sessionFile = join(this.profileDirectory, 'runs', 'remote', `${run.id}.jsonl`);
+    atomicWrite(sessionFile, data);
+    // Publish the pointer last: if interrupted before usage is durable, the next snapshot retries both.
+    this.options.usage?.backfill(sdk.parseSessionEntries(data.toString('utf8')).filter(e => e.type !== 'session'), run.parentSession, 'subagent', run.id);
+    this.save({ ...run, sessionFile });
   }
   forget(machine: string, id: string) { this.history.forget(machine, id); this.changed(); }
   async remoteReport({ id, parent, text, count, quiet, user }: RemoteEvent) {
@@ -401,7 +414,7 @@ export class Children {
         // One short line without brackets, so the `[id · title]` head of its reports stays parseable and small.
         const title = oneLine(task.title ?? '').replace(/[[\]]/g, '').trim().slice(0, 128).trimEnd();
         const info: RunInfo = { id, task: task.task, ...(title ? { title } : {}), cwd: directory, model: `${task.model.provider}/${task.model.id}`, thinking: session.thinkingLevel,
-          parentSession: root?.context.session ?? this.options.parentSession ?? '', homeWindow: root?.parent, parentId, depth, sessionFile: session.sessionFile, started: Date.now(), state: 'running', guidance: [], ...(connected ? { connected: true } : {}) };
+          parentSession: root?.context.session ?? this.options.parentSession ?? (parentId && this.history.records.get(parentId)?.parentSession) ?? '', homeWindow: root?.parent, parentId, depth, sessionFile: session.sessionFile, started: Date.now(), state: 'running', guidance: [], ...(connected ? { connected: true } : {}) };
         const live: LiveRun = { session, info, updated: Date.now(), tools: new Map(), pendingReports: [], pendingGuidance: [], steering: Promise.resolve() };
         launched.push(live); this.save(info); this.running.set(id, live);
         this.launching--; reserved--;
@@ -1098,7 +1111,8 @@ export class Children {
         }
       }
       const source = evidence.map(({ run: record, transcriptError }) => {
-        const location = record.sessionFile && existsSync(record.sessionFile) ? `Full transcript: ${record.sessionFile}`
+        const location = this.options.rootReport || record.machine ? fullChat(record.id)
+          : record.sessionFile && existsSync(record.sessionFile) ? `Full transcript: ${record.sessionFile}`
           : `No transcript available. Run metadata: ${join(this.profileDirectory, 'runs', `${record.id}.optchat.json`)}`;
         return `[${record.id}] ${record.state}${record.parentId ? ` · parent ${record.parentId}` : ''}\n${location}${transcriptError ? `\nTranscript read failed: ${transcriptError}` : ''}`;
       }).join('\n');
@@ -1113,11 +1127,20 @@ export class Children {
     const from = run.window?.session;
     if (run.sessionFile || !from || !existsSync(from)) return;
     const copy = join(this.profileDirectory, 'runs', `${run.id}.jsonl`);
-    try { copyFileSync(from, copy); run.sessionFile = copy; this.save(run); }
-    catch (error) { this.warn(`Could not copy the transcript of window ${run.id}: ${String(error)}`); return; }
-    // Its turns, the handoff's too, count as this profile's, as a subagent's do.
     const after = run.window?.after;
-    try { this.options.usage?.backfill(SessionManager.open(copy).getEntries().filter(entry => after === undefined || entry.type !== 'message' || entry.message.timestamp >= after), run.parentSession, 'subagent', run.id); }
+    try {
+      if (after === undefined) copyFileSync(from, copy);
+      else {
+        // A Pi session can span several /complete conversations. Keep only this one's entries, including usage.
+        const entries = sdk.parseSessionEntries(readFileSync(from, 'utf8')).filter(entry => entry.type === 'session'
+          || (entry.type === 'message' ? entry.message.timestamp : Date.parse(entry.timestamp)) >= after);
+        if (!entries.length) return;
+        atomicWrite(copy, entries.map(entry => JSON.stringify(entry)).join('\n') + '\n');
+      }
+      run.sessionFile = copy; this.save(run);
+    } catch (error) { this.warn(`Could not copy the transcript of window ${run.id}: ${String(error)}`); return; }
+    // Its turns, the handoff's too, count as this profile's, as a subagent's do.
+    try { this.options.usage?.backfill(SessionManager.open(copy).getEntries(), run.parentSession, 'subagent', run.id); }
     catch (error) { this.warn(`Could not record the usage of window ${run.id}: ${String(error)}`); }
   }
   /** The window's own session writes the handoff: Pi sends it one more message, so the request repeats the window's last one and
@@ -1184,7 +1207,15 @@ export class Children {
   async remove(id: string) {
     const record = this.history.records.get(id);
     if (!record) throw new Error(`No subagent ${id}.`);
-    if (record.machine && this.remote) { await this.remote.call(record.machine, { action: 'delete', id }); return; }
+    if (record.machine && this.remote) {
+      // 'deleted' frames can break the tree before the reply, or go missing entirely on reconnect.
+      const descendants = new Set(this.history.descendants(id).map(child => child.id));
+      await this.remote.call(record.machine, { action: 'delete', id });
+      for (const child of this.history.descendants(id)) descendants.add(child.id);
+      for (const child of descendants) this.forget(record.machine, child);
+      this.forget(record.machine, id);
+      return;
+    }
     requireLocal(record);
     if (placement(record) === 'window') throw new Error(`${id} is a connected window in a Pi process of its own: it ends when that window runs /complete or closes, and can be deleted then.`);
     if (this.deleting.has(id)) throw new Error(`${id} is already being deleted.`);

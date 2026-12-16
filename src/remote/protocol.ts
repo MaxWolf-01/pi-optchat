@@ -20,8 +20,9 @@ export type Operation =
 export type Request = { kind: 'request'; opId: string; operation: Operation };
 export type Reply = { kind: 'reply'; opId: string } & ({ text: string } | { error: string });
 export type Event = Report & { seq: number; id: string; parent?: string; user?: boolean };
-export type ToWorker = Request | { kind: 'hello'; version: 1 } | { kind: 'ack'; seq: number };
-export type ToHome = Reply | { kind: 'event'; event: Event } | { kind: 'run'; run: RunInfo }
+export type Transcript = { kind: 'transcript'; id: string; data?: string; error?: string };
+export type ToWorker = Request | { kind: 'pull'; id: string } | { kind: 'hello'; version: 1 } | { kind: 'ack'; seq: number };
+export type ToHome = Reply | Transcript | { kind: 'event'; event: Event } | { kind: 'run'; run: RunInfo }
   | { kind: 'deleted'; id: string } | { kind: 'ready'; ids: string[]; idle: boolean } | { kind: 'idle'; idle: boolean };
 
 export function send(socket: Socket, frame: ToHome | ToWorker | Announcement | CatalogEvent) {

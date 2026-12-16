@@ -179,6 +179,7 @@ export class RunHistory {
   }
   forget(machine: string, id: string) {
     if (this.records.get(id)?.machine !== machine) return;
+    rmSync(join(this.directory, 'remote', `${id}.jsonl`), { force: true });
     rmSync(join(this.directory, 'remote', `${id}.optchat.json`), { force: true });
     this.records.delete(id);
   }

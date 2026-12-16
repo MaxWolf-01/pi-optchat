@@ -8,6 +8,7 @@ import { MemoryReplica } from '../memory-replica.ts';
 import { defaults } from '../profiles.ts';
 import { atomicWrite } from '../store.ts';
 import { runTranscript } from '../transcript.ts';
+import { streamTranscript } from './transcripts.ts';
 import { Outbox } from './outbox.ts';
 import { drain, listen, receive, send, type Context, type Operation, type Reply, type Request, type ToHome, type ToWorker } from './protocol.ts';
 
@@ -56,6 +57,7 @@ function openWorker(dir: string, cwd: string, registry: ModelRegistry, warn: (te
   const parent = (id: string) => children.history.records.get(id)?.homeWindow;
   const children: Children = new Children(memory, registry, () => context?.choice ?? defaults.subagent, () => context?.instructions ?? '',
     async (text, options) => outbox.record({ text, ...options }), warn, dir, {
+      get parentSession() { return context?.session; },
       builtins, settings: () => context?.settings ?? defaults,
       hold: (key, texts) => outbox.hold(key, texts.length ? { parent: parent(key), text: texts.join('\n\n'), count: texts.length } : undefined),
       rootReport: (id, text, count, batch) => outbox.record({ parent: parent(id), text, count }, batch),
@@ -94,7 +96,7 @@ function openWorker(dir: string, cwd: string, registry: ModelRegistry, warn: (te
       }
       case 'tell': return children.tell(op.id, op.message, op.source);
       case 'stop': await children.stop(op.id); return 'Stopped.';
-      case 'delete': await children.remove(op.id); return 'Deleted.';
+      case 'delete': if (children.history.records.has(op.id)) await children.remove(op.id); return 'Deleted.';
       case 'zoom': {
         const messages = children.transcript(op.id);
         if (!messages) throw new Error(`No run ${op.id}.`);
@@ -121,6 +123,7 @@ function openWorker(dir: string, cwd: string, registry: ModelRegistry, warn: (te
       }
       if (link !== socket) throw new Error('Worker handshake required.');
       if (frame.kind === 'ack') { outbox.ack(frame.seq); return; }
+      if (frame.kind === 'pull') { void streamTranscript(socket, frame.id, () => children.history.records.get(frame.id)); return; }
       if (frame.kind !== 'request') throw new Error('Unknown worker request.');
       const run = async () => {
         const reply = await execute(dir, frame, perform);

@@ -5,7 +5,8 @@ import type { Socket } from 'node:net';
 import { setTimeout as delay } from 'node:timers/promises';
 import { atomicWrite } from '../store.ts';
 import type { Children } from '../agents.ts';
-import { isRun } from '../run-record.ts';
+import { isActiveRun, isRun } from '../run-record.ts';
+import { TranscriptPulls } from './transcripts.ts';
 import { listen, receive, send, type Announcement, type Operation, type Reply, type Request, type ToHome } from './protocol.ts';
 
 type Pending = { machine: string; request: Request; route: (socket?: Socket) => void; finish: (reply: Reply) => void };
@@ -13,7 +14,7 @@ type Pending = { machine: string; request: Request; route: (socket?: Socket) => 
 /** Local app announcements outlive individual links. A reconnect reissues unanswered requests with the same opId. */
 export class RemoteHome {
   private readonly catalogs = new Map<Socket, string[]>();
-  private readonly links = new Map<string, Socket>();
+  private readonly links = new Map<string, { socket: Socket; pulls: TranscriptPulls }>();
   private readonly pending = new Map<string, Pending>();
   private closing = false;
   private readonly ready = new Set<Socket>();
@@ -28,12 +29,12 @@ export class RemoteHome {
   }
   get machines() { return [...new Set([...this.catalogs.values()].flat().concat([...this.links.keys()]))]; }
   private needsLink(machine: string) {
-    return !this.idle.has(machine) || [...this.pending.values()].some(p => p.machine === machine)
+    return !this.idle.has(machine) || this.links.get(machine)?.pulls.busy || [...this.pending.values()].some(p => p.machine === machine)
       || this.children.ids.some(id => this.children.history.records.get(id)?.machine === machine);
   }
   private update(machine: string, catalog?: Socket) {
     if (this.closing) return;
-    const socket = this.links.get(machine), needed = this.needsLink(machine);
+    const socket = this.links.get(machine)?.socket, needed = this.needsLink(machine);
     if (socket && !this.ready.has(socket)) return;
     if (!socket && !needed) return;
     if (!catalog && socket && this.announcedIdle.has(machine) === !needed) return;
@@ -49,7 +50,8 @@ export class RemoteHome {
     let machine: string | undefined;
     socket.on('close', () => {
       this.catalogs.delete(socket); this.ready.delete(socket);
-      if (machine && this.links.get(machine) === socket) {
+      if (machine && this.links.get(machine)?.socket === socket) {
+        if (this.links.get(machine)?.pulls.busy) this.idle.delete(machine);
         this.links.delete(machine);
         this.announcedIdle.delete(machine); this.route(machine);
       }
@@ -62,7 +64,8 @@ export class RemoteHome {
       }
       if (frame.kind === 'link' && !machine && frame.machine) {
         machine = frame.machine;
-        this.links.get(machine)?.destroy(); this.links.set(machine, socket);
+        this.links.get(machine)?.socket.destroy();
+        this.links.set(machine, { socket, pulls: new TranscriptPulls(socket, this.children, warn) });
         this.idle.delete(machine);
         send(socket, { kind: 'hello', version: 1 }); return;
       }
@@ -73,23 +76,35 @@ export class RemoteHome {
         try { while (!this.available() && !this.closing && !socket.destroyed) await delay(100); }
         finally { if (!socket.destroyed) socket.resume(); }
       }
-      if (this.closing || this.links.get(machine) !== socket || socket.destroyed) return;
+      const link = this.links.get(machine);
+      if (this.closing || link?.socket !== socket || socket.destroyed) return;
+      const { pulls } = link;
       if (frame.kind === 'idle' || frame.kind === 'ready') {
         if (frame.idle) this.idle.add(machine); else this.idle.delete(machine);
       }
       switch (frame.kind) {
         case 'ready': {
           const known = new Set(frame.ids);
-          for (const run of this.children.history.records.values()) if (run.machine === machine && !known.has(run.id)) this.children.forget(machine, run.id);
+          for (const run of this.children.history.records.values()) if (run.machine === machine && isActiveRun(run) && !known.has(run.id)) this.children.forget(machine, run.id);
           this.ready.add(socket);
+          pulls.next();
           this.route(machine, socket);
           break;
         }
         case 'idle': this.update(machine); break;
-        case 'run':
-          if (!isRun(frame.run) || frame.run.window || frame.run.connected) throw new Error('Invalid remote projection.');
-          this.children.project(machine, frame.run); break;
-        case 'deleted': this.children.forget(machine, frame.id); break;
+        case 'run': {
+          if (!isRun(frame.run)) throw new Error('Invalid remote projection.');
+          if ((frame.run.window || frame.run.connected) && isActiveRun(frame.run)) break;
+          const run = this.children.project(machine, frame.run);
+          if (frame.run.sessionFile) pulls.observe(run);
+          if (this.ready.has(socket)) { pulls.next(); this.update(machine); }
+          break;
+        }
+        case 'transcript': pulls.receive(frame); if (!pulls.busy) this.update(machine); break;
+        case 'deleted':
+          pulls.drop(frame.id);
+          this.children.forget(machine, frame.id);
+          this.update(machine); break;
         case 'event':
           if (this.delivered.get(machine) !== frame.event.id) {
             await this.children.remoteReport(frame.event);
@@ -129,7 +144,7 @@ export class RemoteHome {
     this.pending.set(opId, { machine, request, route, finish: reply => 'error' in reply ? reject(new Error(reply.error)) : resolve(reply.text) });
     const retry = setInterval(() => { if (!this.links.has(machine)) this.update(machine); }, 500);
     try {
-      const socket = this.links.get(machine);
+      const socket = this.links.get(machine)?.socket;
       route(socket && this.ready.has(socket) ? socket : undefined);
       this.update(machine);
       return await promise;

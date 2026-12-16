@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { mkdtempSync, readFileSync } from 'node:fs';
+import { existsSync, mkdtempSync, readFileSync, writeFileSync } from 'node:fs';
 import { createConnection } from 'node:net';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -16,7 +16,9 @@ import { receive, send, type CatalogEvent, type ToHome, type ToWorker } from '..
 import { OFFLINE, serveWorker } from '../src/remote/worker.ts';
 import { serveWindows } from '../src/window-bridge.ts';
 import { isSibling } from '../src/runs.ts';
-import { runTranscript } from '../src/transcript.ts';
+import { memoryTools } from '../src/tools.ts';
+import { emptyUsage, UsageLedger } from '../src/usage.ts';
+import { runTranscript, textContent } from '../src/transcript.ts';
 
 async function until(check: () => unknown) {
   const deadline = Date.now() + 10_000;
@@ -34,9 +36,9 @@ async function setup(t: TestContext, maxAgents = 4, groupReports = false) {
   const registry = new ModelRegistry(runtime), warnings: string[] = [], warn = (text: string) => warnings.push(text);
   const memory = new Memory(dir, async () => 'summary'), reports = new PendingReports(dir);
   memory.append('user', 'first frozen view');
-  const home = new Children(memory, registry, () => ({ provider: 'fixture', model: 'fixture', thinking: 'off' }), () => '',
-    async (text, options) => { reports.record(text, memory, options); }, warn, dir, { settings: () => ({ maxAgents, subagentLevels: 3, groupReports }) });
-  const close = await serveHome(dir, home, () => true, warn, 500);
+  const openHome = (parentSession = 'main') => new Children(memory, registry, () => ({ provider: 'fixture', model: 'fixture', thinking: 'off' }), () => '',
+    async (text, options) => { reports.record(text, memory, options); }, warn, dir, { usage: new UsageLedger(dir), parentSession, settings: () => ({ maxAgents, subagentLevels: 3, groupReports }) });
+  let home = openHome(), close = await serveHome(dir, home, () => true, warn, 500);
   const open = () => serveWorker(workspace, workspace, registry, warn, { noticeMs: maxAgents === 1 ? 60 : undefined });
   let worker = await open();
   const catalog = createConnection(profileSocket(dir, 'remote')), connects: string[] = [];
@@ -69,7 +71,11 @@ async function setup(t: TestContext, maxAgents = 4, groupReports = false) {
     };
     return { messages, spawn };
   };
-  return { dir, workspace, home, window, get children() { return worker.children; }, calls, release, bridge, start, connects, idle, memory, reports,
+  return { dir, workspace, get home() { return home; }, window, get children() { return worker.children; }, calls, release, bridge, start, connects, idle, memory, reports,
+    async restartHome(session?: string) {
+      await close(); await home.close();
+      home = openHome(session); close = await serveHome(dir, home, () => true, warn, 500);
+    },
     async restart() { await worker.close(); worker = await open(); } };
 }
 
@@ -277,4 +283,90 @@ test('repeated failed handshakes share a single offline tell deadline', async t 
   }
   const ms = await elapsed;
   assert.ok(ms >= 450 && ms < 950, `tell timed out after ${ms}ms`);
+});
+
+test('finished runs zoom offline across Home restarts; resume refreshes the copy and charges each turn once', async t => {
+  const f = await setup(t); f.bridge();
+  const id = await f.start('first task'), copy = join(f.dir, 'runs', 'remote', `${id}.jsonl`);
+  await until(() => f.home.history.records.get(id)?.sessionFile === copy);
+  const first = new UsageLedger(f.dir).entries;
+  assert.equal(first.length, 1);
+  assert.equal(first[0].role, 'subagent'); assert.equal(first[0].session, 'main'); assert.equal(first[0].runId, id);
+  await f.restartHome('next session');
+  const [zoom] = memoryTools(() => f.memory, (id, page, signal) => f.home.page(id, page, signal));
+  const chat = async () => textContent((await zoom.execute('', { id }, AbortSignal.timeout(1000))).content);
+  assert.match(await chat(), /talk\|Reply: .*first task/s);
+  const pulls: string[] = [];
+  const disconnect = f.bridge(frame => { if (frame.kind === 'pull') pulls.push(frame.id); return false; });
+  await f.home.tell(id, 'hold again');
+  await until(() => f.release.has('hold again'));
+  assert.equal(f.home.history.records.get(id)?.sessionFile, undefined);
+  assert.ok('page' in (await f.home.page(id, {}))!);
+  f.release.get('hold again')!();
+  await until(() => f.home.history.records.get(id)?.sessionFile === copy);
+  disconnect();
+  assert.deepEqual(pulls, [id]);
+  assert.match(await chat(), /first task.*finished hold again/s);
+  const ledger = new UsageLedger(f.dir);
+  assert.deepEqual(ledger.entries.map(entry => entry.session), ['main', 'next session']);
+  assert.deepEqual(ledger.entries[0], first[0]);
+  let lost = false;
+  f.bridge(frame => lost = frame.kind === 'deleted');
+  const deletion = f.home.remove(id);
+  await until(() => lost);
+  f.bridge(); await deletion;
+  assert.equal(existsSync(copy), false); assert.equal(readRuns(f.dir).length, 0);
+});
+
+test('reconnect catches up a large finished transcript after a broken transfer; a missing worker record does not delete it', async t => {
+  const f = await setup(t), id = 'large', file = join(f.workspace, 'large.jsonl');
+  const data = JSON.stringify({ type: 'message', message: { role: 'user', content: '🌍'.repeat(1_200_000) } }) + '\n';
+  writeFileSync(file, data);
+  f.children.history.save({ id, task: 'large', cwd: f.workspace, model: 'fixture', thinking: 'off', state: 'completed',
+    started: 1, ended: 2, depth: 1, guidance: [], parentSession: 'main', sessionFile: file });
+  const before = f.connects.length;
+  let dropped = false;
+  f.bridge(frame => dropped = frame.kind === 'transcript' && !!frame.data);
+  await until(() => dropped && f.connects.length > before);
+  assert.equal(f.home.history.records.get(id)?.sessionFile, undefined);
+  const disconnect = f.bridge();
+  await until(() => f.home.history.records.get(id)?.sessionFile);
+  const copy = f.home.history.records.get(id)!.sessionFile!;
+  assert.equal(readFileSync(copy, 'utf8'), data);
+  disconnect(); f.children.history.records.delete(id);
+  const idle = f.idle.length;
+  f.bridge(); await until(() => f.idle.length > idle);
+  assert.equal(readRuns(f.dir)[0].sessionFile, copy);
+  assert.equal(readFileSync(copy, 'utf8'), data);
+  await f.home.remove(id);
+  assert.equal(existsSync(copy), false); assert.equal(readRuns(f.dir).length, 0);
+});
+
+test('deleting a parent also removes a finished descendant only Home still has', async t => {
+  const f = await setup(t); f.bridge();
+  const parent = await f.start('hold parent');
+  const [child] = await f.children.spawn([{ task: 'finished child' }], f.workspace, undefined, parent);
+  await until(() => f.home.history.records.get(child)?.sessionFile);
+  const copy = f.home.history.records.get(child)!.sessionFile!;
+  f.children.history.records.delete(child);
+  await f.home.remove(parent);
+  assert.equal(existsSync(copy), false); assert.equal(readRuns(f.dir).length, 0);
+});
+
+test('a reused RPC window keeps and transfers only the new conversation, including its usage', async t => {
+  const f = await setup(t), id = 'window02', session = join(f.workspace, 'reused.jsonl');
+  const answer = (id: string, time: number) => ({ type: 'message', id, timestamp: new Date(time).toISOString(), message: {
+    role: 'assistant', content: [{ type: 'text', text: id }], timestamp: time, model: 'fixture', provider: 'fixture', usage: { ...emptyUsage(), output: 27 } } });
+  writeFileSync(session, [answer('previous', 10), answer('current', 30)].map(entry => JSON.stringify(entry)).join('\n'));
+  f.bridge();
+  await f.children.adopt({ id, pid: process.pid, task: 'request', cwd: f.workspace, session, after: 20, model: 'fixture', thinking: 'off' }, { announce: false });
+  await f.children.endRemote(id, 'complete', { text: 'Finished.' });
+  await until(() => f.home.history.records.get(id)?.sessionFile && f.reports.length);
+  assert.equal(runTranscript(f.home.transcript(id)!), 'talk|current');
+  assert.doesNotMatch(readFileSync(f.home.history.records.get(id)!.sessionFile!, 'utf8'), /previous/);
+  const ledger = new UsageLedger(f.dir);
+  assert.deepEqual(ledger.entries.map(e => e.id), [`entry:current:${new Date(30).toISOString()}`]);
+  assert.equal(ledger.entries[0].usage.output, 27);
+  assert.match(f.reports.ready[0].text, /zoom\("window02"\)/);
+  assert.ok(!f.reports.ready[0].text.includes(f.workspace));
 });

@@ -22,7 +22,7 @@ import { childMemory, type ChildMemory } from './memory-replica.ts';
 import type { Report, ReportOptions } from './pending-reports.ts';
 import type { ModelChoice, ProfileConfig } from './profiles.ts';
 import { cachePayload } from './core/cache.ts';
-import { childInput, splitChildTask } from './core/messages.ts';
+import { childInput, formatWindowOpened, splitChildTask } from './core/messages.ts';
 import { alive, markForRestart, runMessages, windowEntries, placement, requireLocal, CUT_OFF, reportHead, RunHistory, isActiveRun, isRunning, isSibling, transition, savedSession, undelivered, sentText, queuedWindows, unqueueWindow, type Guidance, type RemoteHandoff, type RemoteWindow, type RunInfo, type RunState, type FinishReason } from './runs.ts';
 import { Adoption, type WindowDestination } from './adoption.ts';
 import { ReportBatch, type ChildReport, type HoldReports } from './report-batch.ts';
@@ -752,7 +752,7 @@ export class Children {
   private async execute(live: LiveRun, prompt: string) {
     const { session, info } = live;
     try {
-      if (info.connected) await this.report(`[${info.id}] User started a connected conversation in ${info.cwd}. That agent is handling this request with the user directly. Initial message: ${info.task}\n\nIt stays open between replies and sends a final handoff on completion or disconnect. While open, zoom("${info.id}") reads its conversation so far and tell reaches it.`, { quiet: true });
+      if (info.connected) await this.report(formatWindowOpened({ agent: info.id, by: 'user', cwd: info.cwd, task: info.task, external: false }), { quiet: true });
       // A stop that lands before the first prompt has no turn to abort, so it is honoured here.
       const state: RunState = info.state; // a local, so the loop below still sees later state changes
       if (this.closing || info.handoff || state === 'stopping') throw new Error('Stopped before its first request.');
@@ -1227,7 +1227,9 @@ export class Children {
     const { id, cwd, task } = window;
     const opening = parseSkillBlocks(task)?.body ?? task;
     const byAgent = AGENT_OPENED_WINDOW.test(opening);
-    if (this.registerWindow(window) && announce) await this.report(`[${id}] ${byAgent ? 'An agent' : 'User'} started a connected conversation in ${cwd}, in a Pi window of its own. That agent is handling this request with the user directly. Initial message: ${byAgent ? opening : task}\n\nIt sends a final handoff on completion or disconnect. While open, zoom("${id}") reads its conversation so far and tell reaches it.`, { quiet: true });
+    if (this.registerWindow(window) && announce) await this.report(formatWindowOpened({
+      agent: id, by: byAgent ? 'agent' : 'user', cwd, task: byAgent ? opening : task, external: true,
+    }), { quiet: true });
   }
   private prepareRemoteEnd(run: RunInfo, reason: FinishReason, written?: RemoteHandoff) {
     run.handoff = { reason, ...(written?.unread?.length ? { unread: written.unread } : {}) }; run.ended = Date.now();

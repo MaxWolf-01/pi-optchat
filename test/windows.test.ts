@@ -11,6 +11,7 @@ import { createAssistantMessageEventStream, type AssistantMessage } from '@earen
 import { showAgentView } from '../src/agent-view.ts';
 import optchat from '../src/index.ts';
 import { Children } from '../src/agents.ts';
+import { formatWindowOpened, parseWindowOpened } from '../src/core/index.ts';
 import { readRun } from '../src/runs.ts';
 import { Memory } from '../src/memory.ts';
 import { emptyUsage, UsageLedger } from '../src/usage.ts';
@@ -334,6 +335,25 @@ test('a callback that finishes while steer() is still awaiting input hooks does 
   } finally { gate?.release(); inputReleased.resolve(); await callback?.catch(() => {}); await f.close(); }
 });
 
+test('a window start keeps the whole task regardless of how the advice to Main is worded', () => {
+  const opened = { agent: 'a-1', by: 'user', task: 'Check the canary.\n\nUse tell with this agent ID if needed.' } as const;
+  const note = formatWindowOpened({ ...opened, cwd: '/work/env', external: true });
+  assert.deepEqual(parseWindowOpened(note), opened);
+  assert.deepEqual(parseWindowOpened(note.slice(0, note.lastIndexOf('\n\n')) + '\n\nNew advice.'), opened);
+  assert.equal(parseWindowOpened('[a-1] Connected conversation completed.\n\nFull chat: zoom("a-1")'), undefined);
+});
+
+test('window starts in old logs still identify the author and task', () => {
+  const head = `[abc12345] User started a connected conversation in /work/env`;
+  const direct = `That agent is handling this request with the user directly; don't do it yourself`;
+  const opened = { agent: 'abc12345', by: 'user', task: 'One.\n\nTwo.' };
+  for (const note of [
+    `${head}. ${direct}. Initial message: ${opened.task}\n\nUse tell with this agent ID only if you know something it needs.`,
+    `${head}, in a Pi window of its own. ${direct}. Initial message: ${opened.task}\n\nIt runs in another Pi process, so tell can't reach it.`,
+    `${head}. Initial request: ${opened.task}\nUse tell with this agent ID to coordinate.`,
+  ]) assert.deepEqual(parseWindowOpened(note), opened);
+});
+
 test('connected window keeps one real SDK conversation, communicates both ways, and completes its subtree with one handoff', async () => {
   const f = await fixture();
   // The compactor's handoff: the window fails to write its own.
@@ -345,7 +365,8 @@ test('connected window keeps one real SDK conversation, communicates both ways, 
     await client.request('start', 'Investigate this repository.', f.dir);
     const id = events.find(e => e.name === 'started')?.text; assert.ok(id);
     await until(() => f.children.history.records.get(id)?.state === 'waiting');
-    assert.equal(f.reports.length, 1); assert.match(f.reports[0], /User started/);
+    assert.equal(f.reports.length, 1);
+    assert.deepEqual(parseWindowOpened(f.reports[0]), { agent: id, by: 'user', task: 'Investigate this repository.' });
     assert.equal(f.children.active, true, 'the conversation remains open between replies');
     await client.request('say', 'Correction: keep the existing API.');
     await until(() => f.children.messages(id).some(m => m.role === 'assistant' && textContent(m.content) === 'Reply: Correction: keep the existing API.'));
@@ -1690,7 +1711,7 @@ test('a skill in an agent opening does not hide the author or forward the expand
   try {
     const task = '<skill name="review" location="/test">\nSKILL BODY\n</skill>\n\n[Opened by Main chat agent, not the user]\n\nRun /skill:review';
     await f.children.adopt({ id: 'agopen01', task, cwd: f.dir, model: 'window-test/child', thinking: 'off', pid: process.pid });
-    assert.match(f.reports[0], /An agent started a connected conversation.*not the user\]\n\nRun \/skill:review/);
+    assert.deepEqual(parseWindowOpened(f.reports[0]), { agent: 'agopen01', by: 'agent', task: '[Opened by Main chat agent, not the user]\n\nRun /skill:review' });
     assert.doesNotMatch(f.reports[0], /SKILL BODY/);
   } finally { await f.close(); }
 });

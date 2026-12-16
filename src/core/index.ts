@@ -6,7 +6,7 @@ export { isMime, type ImageStore, type Lease, type Mime, type Saved, type Store 
 export { ACCEPTED_BYTES, createCompressor, type CompactorModel, type CompressorOptions, type Retryable } from './compactor.ts';
 export { cachePayload, type CacheOptions } from './cache.ts';
 export { allowSearch, CHILD, COMPACT, CONTINUITY, SEARCH_DOC, TURN_REFRESHED, VIEW_DOC } from './prompts.ts';
-export { boundedMessage, childInput, completedExchange, logMessage, refreshBudget, refreshedRun, refreshPoint, said, textContent, withView, type AnyMessage, type ImageRef } from './messages.ts';
+export { boundedMessage, childInput, completedExchange, formatWindowOpened, logMessage, parseWindowOpened, refreshBudget, refreshedRun, refreshPoint, said, textContent, withView, type AnyMessage, type ImageRef } from './messages.ts';
 export { memoryTools, runPage, searchTool, type PageRequest } from './tools.ts';
 export { decode, isImage, loadImage, loadImages, ref, refName } from './images.ts';
 export type { ImageContent } from '@earendil-works/pi-ai';

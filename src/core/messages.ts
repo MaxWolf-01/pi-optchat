@@ -41,6 +41,25 @@ export function logMessage(memory: Memory, message: AnyMessage, { kind, receipt,
   const date = new Date(message.timestamp).toISOString();
   for (const [k, text] of said(message, { kind, imageRef })) memory.append(k, text, date, receipt);
 }
+
+interface WindowOpened { agent: string; by: 'user' | 'agent'; task: string }
+/** The quiet work entry Main receives when a connected window opens. Keep the advice in one final paragraph. */
+export function formatWindowOpened({ agent, by, cwd, task, external }: WindowOpened & { cwd: string; external: boolean }) {
+  const who = by === 'agent' ? 'An agent' : 'User';
+  const where = external ? `${cwd}, in a Pi window of its own` : cwd;
+  const what = external ? 'It sends' : 'It stays open between replies and sends';
+  return `[${agent}] ${who} started a connected conversation in ${where}. That agent is handling this request with the user directly. Initial message: ${task}\n\n${what} a final handoff on completion or disconnect. While open, zoom("${agent}") reads its conversation so far and tell reaches it.`;
+}
+/** Read a window start from the log without depending on the advice's wording. Before “Initial message”,
+ * the advice was separated from the task by a single newline. */
+export function parseWindowOpened(text: string): WindowOpened | undefined {
+  const head = /^\[([\w-]+)\] (User|An agent) started a connected conversation in .+?(\. Initial message|\. Initial request|; don't do it yourself): /s.exec(text);
+  if (!head) return;
+  const end = text.lastIndexOf(head[3] === '. Initial message' ? '\n\n' : '\n');
+  if (end < head[0].length) return;
+  return { agent: head[1], by: head[2] === 'An agent' ? 'agent' : 'user', task: text.slice(head[0].length, end) };
+}
+
 /** Ends a child conversation's first input, before its task. */
 const TASK_HEADER = '\n\nYour task:\n';
 /** A child conversation's first input: the view, then optionally the exchange before the run and the run so far as `kind: text`

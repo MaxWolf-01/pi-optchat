@@ -13,7 +13,7 @@ export const KINDS = ['user', 'talk', 'tool', 'echo', 'note', 'work'] as const;
 export type Kind = typeof KINDS[number];
 /** Marks an entry as imported history: the summarizer treats it as historical, not as a new request. `source` is a label the host
  * chooses, such as "claude" or "email". */
-export interface Origin { source: string; conversation: string; message: string; title: string; project?: string }
+export interface Origin { source: string; conversation: string; message: string; title: string; project?: string; forkedFrom?: string }
 /** A message as stores save it. */
 export interface Entry { i: number; kind: Kind; text: string; date: string; receipt?: string; origin?: Origin }
 /** A message as memory keeps it in RAM: its text stays in the store, and `Memory.text(i)` reads it. */

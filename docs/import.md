@@ -41,7 +41,7 @@ Older imports stored a `[Historical …]` header line in each message's text. Lo
 Left out:
 
 - Tool calls and results, intermediate commentary, reasoning, subagent transcripts, replayed context, and image/audio/file bytes. Imported conversations keep a text placeholder for images.
-- The output Claude Code logs for slash and shell commands. The command itself stays as typed (`/name args` or `!command`).
+- The output Claude Code logs for slash and shell commands. The command itself stays as typed (`/name args` or `!command`), except for a bare `/compact`.
 - Claude Code's `[Request interrupted by user]` markers and the replies they cut off. A message typed to Claude Code while it was working counts as a user message.
 - The context messages Codex injects, such as the AGENTS.md instructions and the environment context.
 - The messages OMP injects (reminders, background job notices).
@@ -50,6 +50,8 @@ Left out:
 
 Also:
 
+- Claude Code task reports and messages from other agents are marked as `work`, not your words.
+- For T3 Code conversations recorded by Claude Code or Codex, imports keep your questions, quotes and comments without replaying handoffs, automatic continuations or context dumps. Explicit agent messages, delegated results and scheduled prompts count as `work`. Prompts from the CLI stay as user messages. Repetition alone never marks a prompt as scheduled.
 - Dropped text never becomes a conversation's title.
 - ChatGPT alternate branches are labelled as alternatives, and so are Pi / OMP branches left by a rewind (`[alternate branch]`).
 - A forked session adds only its new messages.
@@ -60,7 +62,7 @@ The auto-memory topic files in `~/.claude/projects/*/memory/` (not `MEMORY.md`, 
 
 ## Duplicates
 
-Re-importing skips messages already present, even if titles or paths changed. A resumed Claude Code session copies earlier messages into its own file; those copies are matched by message id and text, so they come in once, also against messages an earlier import stored. Changed source messages can appear as a separate historical version.
+Re-importing skips messages already present, even if titles or paths changed. Claude Code resumes and forks (including T3 side chats) copy earlier messages. Imports match the original message ID, block index and text, even if a fork assigns new IDs. Importing a fork alone keeps its history. Re-importing does not relabel or remove messages already in memory. Changed source messages can appear as a separate historical version.
 
 ## Pausing
 

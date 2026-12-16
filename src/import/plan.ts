@@ -4,7 +4,7 @@ import { planImport } from '../core/import.ts';
 import { readMemory, type Memory } from '../memory.ts';
 import { isModelChoice, memoryDirectory, type ModelChoice } from '../profiles.ts';
 import { record } from '../core/cache.ts';
-import { copyKey, readConversation, scanChatGPT, SOURCES, withNotes, type Conversation, type ImportedEntry } from './sources.ts';
+import { copyKeys, readConversation, scanChatGPT, SOURCES, withNotes, type Conversation, type ImportedEntry } from './sources.ts';
 import { deduplicate, type ImportMode } from './job.ts';
 
 // What choosing an import computes, for Pi's terminal picker and for another app through pi-optchat/files. Pi-free.
@@ -16,7 +16,8 @@ function isImportedEntry(value: unknown): value is ImportedEntry {
   if (!record(value) || !isEntry({ ...value, i: 0 }) || typeof value.receipt !== 'string' || !/^import:.+/.test(value.receipt)) return false;
   const { origin } = value;
   return origin === undefined || record(origin) && ['source', 'conversation', 'message', 'title'].every(key => typeof origin[key] === 'string')
-    && (origin.project === undefined || typeof origin.project === 'string');
+    && (origin.project === undefined || typeof origin.project === 'string')
+    && (origin.forkedFrom === undefined || typeof origin.forkedFrom === 'string');
 }
 
 /** Check a parsed message received from another machine and keep only fields that belong in memory. */
@@ -24,8 +25,9 @@ export function parseImportedEntry(value: unknown): ImportedEntry | undefined {
   if (!isImportedEntry(value)) return;
   const { kind, text, date, receipt, origin } = value;
   if (!origin) return { kind, text, date, receipt };
-  const { source, conversation, message, title, project } = origin;
-  return { kind, text, date, receipt, origin: { source, conversation, message, title, ...project !== undefined && { project } } };
+  const { source, conversation, message, title, project, forkedFrom } = origin;
+  return { kind, text, date, receipt, origin: { source, conversation, message, title,
+    ...project !== undefined && { project }, ...forkedFrom !== undefined && { forkedFrom } } };
 }
 
 /** Unlike a raw transcript, a parsed selection must be readable in full. Never stage a partial import. */
@@ -79,7 +81,7 @@ export interface ImportEstimate { bytes: number; tokens: number; summaries: numb
  * messages over NODE bytes, and `merges`, unbuilt merges whose two lines, flattened and joined, exceed NODE bytes (shorter ones are kept
  * as they are, for free). A compactor's line is taken to be NODE bytes, about what it writes; retries add variance. */
 export function estimate(memory: Memory, staged: readonly ImportedEntry[], mode: ImportMode): ImportEstimate {
-  const plan = planImport(memory.entries(), staged, mode, copyKey);
+  const existing = memory.entries(), plan = planImport(existing, staged, mode, copyKeys(existing, staged).key);
   if (!plan) return { bytes: 0, tokens: 0, summaries: 0, longLeaves: 0, merges: 0 };
   // In append mode the existing tree stays: its nodes are free and their saved sizes feed the merges above them.
   const built = (part: Part) => mode === 'append' ? memory.node(part) : undefined;

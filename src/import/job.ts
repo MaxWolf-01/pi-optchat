@@ -7,7 +7,7 @@ import { deduplicate as dedupe, planImport, runImport as build, type ImportMode 
 import { atomicWrite } from '../store.ts';
 import { ACTIVE_MEMORY, generationPath, isModelChoice, memoryDirectory, profileOwner, type ModelChoice } from '../profiles.ts';
 import { record } from '../core/cache.ts';
-import { copyKey, type ImportedEntry } from './sources.ts';
+import { copyKeys, type ImportedEntry } from './sources.ts';
 import { DEFAULT_SETTINGS } from '../settings.ts';
 
 export type { ImportMode };
@@ -34,13 +34,21 @@ export function pendingImport(dir: string): ImportJob | undefined {
     created: j.created, added: Number(j.added), skipped: Number(j.skipped), total: Number(j.total), inputBytes: Number(j.inputBytes),
     ...j.model && { model: { provider: j.model.provider, model: j.model.model, thinking: j.model.thinking } } };
 }
-/** Pi also drops a Claude message copied into a forked session (`copyKey`). */
-export const deduplicate = (existing: readonly Entry[], incoming: readonly ImportedEntry[]) => dedupe(existing, incoming, copyKey);
+/** Prefer the original even when a local fork arrives before its remote parent. Restore
+ * selection order afterwards so a fork imported on its own still starts with its history. */
+export function deduplicate(existing: readonly Entry[], incoming: readonly ImportedEntry[]) {
+  const { key, depth } = copyKeys(existing, incoming);
+  if (!incoming.some(e => e.origin?.forkedFrom)) return dedupe(existing, incoming, key);
+  const originalsFirst = incoming.toSorted((a, b) => depth(a) - depth(b));
+  const { added, skipped } = dedupe(existing, originalsFirst, key);
+  const keep = new Set(added);
+  return { added: incoming.filter(e => keep.delete(e)), skipped };
+}
 /** Call only while holding the profile lock, after closing its old Memory worker. `skipped`: duplicates already left out of `incoming`. */
 export function prepareImport(dir: string, old: Memory, incoming: readonly ImportedEntry[], mode: ImportMode, skipped = 0, model?: ModelChoice): ImportJob | undefined {
   if (pendingImport(dir)) throw new Error('Resume or discard the pending import first.');
   if (model !== undefined && !isModelChoice(model)) throw new Error('Invalid import model.');
-  const plan = planImport(old.entries(), incoming, mode, copyKey);
+  const existing = old.entries(), plan = planImport(existing, incoming, mode, copyKeys(existing, incoming).key);
   if (!plan) return undefined;
   const { entries, kept } = plan, id = randomUUID(), target = `memories/${id}`, path = generationPath(dir, target);
   for (const sub of ['main', 'tree']) mkdirSync(join(path, sub), { recursive: true, mode: 0o700 });

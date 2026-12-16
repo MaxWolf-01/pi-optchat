@@ -60,6 +60,7 @@ test('Claude slash and shell commands stay as typed, with or without arguments, 
   const raw = '<command-message>oreo-mode</command-message>\n<command-name>/oreo-mode</command-name>\n<command-args>ship the parser fix</command-args>';
   lines(file, [
     user('compact', '<command-name>/compact</command-name>\n            <command-message>compact</command-message>\n            <command-args></command-args>'),
+    user('focus', '<command-name>/compact</command-name><command-args>keep examples</command-args>'),
     user('stdout', '<local-command-stdout>Compacted (ctrl+o to see full summary)</local-command-stdout>'),
     user('stderr', '<local-command-stderr>Unknown command</local-command-stderr>'),
     user('shell', '<bash-input>git status</bash-input>'),
@@ -71,11 +72,11 @@ test('Claude slash and shell commands stay as typed, with or without arguments, 
   ]);
   try {
     const parsed = await readConversation(conversation('claude', file));
-    assert.deepEqual(parsed.entries.map(e => e.text), ['/compact', '!git status', '/oreo-mode ship the parser fix', 'shipped', 'what is next?', 'the docs']);
+    assert.deepEqual(parsed.entries.map(e => e.text), ['/compact keep examples', '!git status', '/oreo-mode ship the parser fix', 'shipped', 'what is next?', 'the docs']);
     assert.doesNotMatch(JSON.stringify(parsed.entries), /command-|bash-|Compacted|Unknown command|On branch/);
     assert.equal(parsed.entries[2].receipt, `import:${createHash('sha256').update(JSON.stringify(['claude', 'conversation-1', 'skill', 'user', raw])).digest('hex')}`, 'the receipt still hashes the raw text');
     const scan = await scanLocal('claude', [dir]);
-    assert.equal(scan.conversations[0].title, '/compact', 'the title is the command as typed, not its markup');
+    assert.equal(scan.conversations[0].title, '/compact keep examples', 'the title is the command as typed, not its markup');
   } finally { removeDir(dir); }
 });
 

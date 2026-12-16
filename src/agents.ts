@@ -8,7 +8,7 @@ import * as sdk from '@earendil-works/pi-coding-agent';
 import type { AgentMessage } from '@earendil-works/pi-agent-core';
 import type { Api, Model } from '@earendil-works/pi-ai';
 import { allowSearch, SEARCH_DOC, VIEW_DOC } from './core/prompts.ts';
-import { batchPeers, windowHandoff, CONNECTED, cutOffChildren, delegation, NO_DELEGATION, NOT_CONNECTED, RESTARTED, STEERABLE, SUBAGENT } from './prompts.ts';
+import { batchPeers, windowHandoff, CONNECTED, cutOffChildren, delegation, machinesHint, NO_DELEGATION, NOT_CONNECTED, RESTARTED, STEERABLE, SUBAGENT } from './prompts.ts';
 import { memoryTools } from './tools.ts';
 import { searchTool } from './core/tools.ts';
 import { isView, VIEW } from './core/memory.ts';
@@ -488,8 +488,7 @@ export class Children {
         // Read every run, so edits reach a live child's next run (after a pause, or a connected window's next message); Pi sends only the changed sections.
         pi.on('before_agent_start', event => {
           event.systemPromptOptions.customPrompt = allowSearch(`${SUBAGENT}\n\n${VIEW_DOC}${memorySearch ? SEARCH_DOC : ''}`, memorySearch);
-          const machines = connected && delegates ? this.remote?.machines : undefined;
-          const hint = machines?.length ? `Remote machines for spawn({ machine }): ${machines.join(', ')}.` : '';
+          const hint = connected && delegates ? machinesHint(this.remote?.machines) : '';
           event.systemPromptOptions.sections.instructions = [this.instructions(), hint, delegates ? delegation(maxAgents, this.choice()) : NO_DELEGATION, STEERABLE, connected ? CONNECTED : NOT_CONNECTED].filter(Boolean).join('\n\n');
           refreshContextFiles(event.systemPromptOptions);
         });

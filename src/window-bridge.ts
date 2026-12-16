@@ -180,7 +180,7 @@ export async function serveWindows(directory: string, children: Children, availa
             }
             // /complete has begun: from now on its subagents report to the main chat, and tell refuses guidance.
             if (frame.action === 'completing') { disconnect?.(); children.markCompleting(child); send({ kind: 'reply', id: frame.id }); return; }
-            if (frame.action === 'machines') { send({ kind: 'reply', id: frame.id, text: children.remote?.machines.join(', ') }); return; }
+            if (frame.action === 'machines') { send({ kind: 'reply', id: frame.id, text: JSON.stringify(children.remote?.machines ?? []) }); return; }
             if (frame.action === 'models') { send({ kind: 'reply', id: frame.id, text: children.models(frame.text || undefined) }); return; }
             if (frame.action === 'handoff') {
               phase = 'closing';

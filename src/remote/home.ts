@@ -47,7 +47,7 @@ export class RemoteHome {
     atomicWrite(this.contactsFile, JSON.stringify([...next]));
     this.contacts = next;
   }
-  get machines() { return [...new Set([...this.catalogs.values()].flat().concat([...this.links.keys()]))].sort(); }
+  get machines() { return [...new Set([...this.catalogs.values()].flat().concat([...this.links.keys()]))]; }
   private needsLink(machine: string) {
     return this.draining.has(machine) || this.links.get(machine)?.pulls.busy || [...this.pending.values()].some(p => p.machine === machine)
       || this.children.ids.some(id => this.children.history.records.get(id)?.machine === machine);
@@ -154,7 +154,7 @@ export class RemoteHome {
   async call(machine: string, operation: Operation, signal?: AbortSignal) {
     signal?.throwIfAborted();
     if (this.closing || !this.available()) throw new Error('Profile is importing or closing.');
-    if (operation.action === 'spawn' && !this.machines.includes(machine)) throw new Error(`Unknown machine: ${machine}. Available: ${this.machines.join(', ') || 'none'}.`);
+    if (operation.action === 'spawn' && !this.machines.includes(machine)) throw new Error(`Unknown machine: ${machine}. Available: ${this.machines.sort().join(', ') || 'none'}.`);
     const opId = randomUUID(), request: Request = { kind: 'request', opId, operation };
     const { promise, resolve, reject } = Promise.withResolvers<string>();
     const cancel = () => reject(signal?.reason);

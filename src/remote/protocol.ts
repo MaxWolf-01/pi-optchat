@@ -68,7 +68,7 @@ export async function listen(directory: string, accept: (socket: Socket) => void
     socket.on('error', () => socket.destroy()).on('close', () => sockets.delete(socket));
     accept(socket);
   });
-  const close = await bindSocket(server, profileSocket(directory, 'remote'));
+  const close = await bindSocket(server, profileSocket(directory, 'remote'), 'liveness');
   return async (drain?: () => Promise<void>) => {
     closing = true;
     for (const socket of sockets) socket.destroy();

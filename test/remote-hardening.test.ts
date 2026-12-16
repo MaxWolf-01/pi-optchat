@@ -1,12 +1,11 @@
 import assert from 'node:assert/strict';
-import { mkdtempSync } from 'node:fs';
-import { createServer } from 'node:net';
+import { mkdtempSync, renameSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
-import { bindSocket, profileSocket, ProfileBusyError } from '../src/profiles.ts';
+import { isWindows, profileSocket, ProfileBusyError } from '../src/profiles.ts';
 import { Outbox } from '../src/remote/outbox.ts';
-import type { Event } from '../src/remote/protocol.ts';
+import { listen, type Event } from '../src/remote/protocol.ts';
 import { removeDir } from './support.ts';
 
 test('an oversized batch remains replayable after restart and does not block the next report', t => {
@@ -30,9 +29,17 @@ test('an oversized batch remains replayable after restart and does not block the
   assert.equal(sent.at(-1)?.text, 'Next report');
 });
 
-test('a live worker socket is busy even though it never sends an owner greeting', async t => {
-  const dir = mkdtempSync(join(tmpdir(), 'probe-')), path = profileSocket(dir, 'remote');
-  const close = await bindSocket(createServer(socket => socket.resume()), path);
+test('a remote listener replaces a stale socket but refuses a live one without an owner greeting', async t => {
+  const dir = mkdtempSync(join(tmpdir(), 'probe-'));
+  const open = () => listen(dir, socket => socket.resume());
+  if (!isWindows) {
+    // Move the socket before close so the OS leaves the same dead entry as after a crash.
+    const close = await open(), path = profileSocket(dir, 'remote'), stale = join(dir, 'stale');
+    renameSync(path, stale);
+    await close();
+    renameSync(stale, path);
+  }
+  const close = await open();
   t.after(async () => { await close(); removeDir(dir); });
-  await assert.rejects(bindSocket(createServer(), path, 'liveness'), ProfileBusyError);
+  await assert.rejects(open(), ProfileBusyError);
 });

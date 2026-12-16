@@ -47,7 +47,7 @@ const isLive = (value: unknown): value is LiveState => record(value) && typeof v
   && Array.isArray(value.tools) && value.tools.every(t => record(t) && typeof t.id === 'string' && typeof t.name === 'string' && typeof t.started === 'number')
   && (value.agents === undefined || typeof value.agents === 'number')
   && (value.queued === undefined || Array.isArray(value.queued) && value.queued.every(text => typeof text === 'string'));
-const isStringList = (value: unknown): value is string[] => Array.isArray(value) && value.every(item => typeof item === 'string');
+export const isStringList = (value: unknown): value is string[] => Array.isArray(value) && value.every(item => typeof item === 'string');
 function parse(value: unknown): Frame {
   if (!record(value)) throw new Error('Invalid window message');
   const name = value.name, action = value.action, from = value.from;

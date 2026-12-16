@@ -12,9 +12,9 @@ import { readMemory } from './memory.ts';
 import { fingerprint } from './store.ts';
 import { defaults, loadConfig, memoryDirectory, profilePath, readInstructions } from './profiles.ts';
 import { allowSearch, IMPORT_GUIDANCE, SEARCH_DOC, VIEW_DOC } from './core/prompts.ts';
-import { WINDOW, WINDOW_STEERABLE, windowHandoff } from './prompts.ts';
+import { machinesHint, WINDOW, WINDOW_STEERABLE, windowHandoff } from './prompts.ts';
 import { placeView } from './core/messages.ts';
-import { connectWindow } from './window-client.ts';
+import { connectWindow, isStringList } from './window-client.ts';
 import { HANDOFF_TIMEOUT, handoffText } from './handoff.ts';
 import { queueWindow, readRun, runMessages, unqueueWindow, type FinishReason, type RemoteHandoff, type RemoteWindow } from './runs.ts';
 import { COMPLETED_TYPE, HANDOFF_TYPE, MAIN_GUIDANCE, REPORT_TYPE, textContent } from './transcript.ts';
@@ -231,8 +231,11 @@ export async function openRemoteWindow(pi: ExtensionAPI, ctx: ExtensionContext, 
       syncTools(config.memorySearch);
       event.systemPromptOptions.customPrompt = allowSearch(`${WINDOW}\n\n${VIEW_DOC}${config.memorySearch ? SEARCH_DOC : ''}`, config.memorySearch);
       await register();
-      const machines = registered && owns.includes('machines') && await connection?.request('machines').catch(() => undefined);
-      const hint = machines && `Remote machines for spawn({ machine }): ${machines}.`;
+      let machines: unknown;
+      if (registered && connection && owns.includes('machines')) {
+        try { machines = JSON.parse(await connection.request('machines') ?? '[]'); } catch { /* No hint while disconnected. */ }
+      }
+      const hint = isStringList(machines) ? machinesHint(machines) : '';
       event.systemPromptOptions.sections.instructions = [config.instructions, WINDOW_STEERABLE, hint].filter(Boolean).join('\n\n');
     },
     /** Pi's messages with the view put in front of the request it was read for. */

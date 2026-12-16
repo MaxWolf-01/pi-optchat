@@ -503,11 +503,13 @@ test('a connected window starts, zooms and receives a report from a dedicated RP
     await worker.ask('misrouted prompt');
     assert.match(worker.notes.join(' '), /cannot accept direct prompts/);
     assert.equal(worker.sent.length, 0);
+    home.write('{"kind":"machines","machines":["zulu","alpha"]}\n');
     home.write('{"kind":"link","machine":"lab"}\n');
     home.pipe(satellite).pipe(home);
+    await until(() => existsSync(join(workspace, 'context.json')));
     const args = { tasks: [{ task: 'build' }], machine: 'lab' };
     assert.match(await window.ask(`CALL spawn ${JSON.stringify(args)}`) ?? '', /Started:/);
-    assert.match(window.sent[0].system, /Remote machines for spawn.*lab/);
+    assert.match(window.sent[0].system, /Configured machines.*alpha.*lab.*zulu.*Use only when the user asks/);
     const role = window.role(); assert.ok(role?.role === 'window');
     const run = readRuns(profilePath(name)).find(run => run.machine === 'lab')!;
     assert.equal(run.parentId, role.id); assert.equal(run.sessionFile, undefined);

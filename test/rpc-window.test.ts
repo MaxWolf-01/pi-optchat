@@ -776,10 +776,10 @@ test('the main agent can message a connected remote window with tell, keeps it i
   try {
     await window.ask('Investigating the release.');
     const role = window.role(), id = role?.role === 'window' ? role.id : '';
-    // The start notice reaches the main agent on its next turn and invites tell instead of saying it can't reach the window.
+    // The start notice reaches the main agent on its next turn and notes that zoom reads and tell reaches the open window.
     await until(() => readFileSync(join(profilePath(name), 'pending-reports.json'), 'utf8').includes(`[${id}] User started a connected conversation`));
     await owner.ask('Anything new?');
-    assert.match(owner.sent.at(-1)!.messages.join('\n'), new RegExp(`\\[${id}\\] User started a connected conversation[\\s\\S]*Use tell with this agent ID`));
+    assert.match(owner.sent.at(-1)!.messages.join('\n'), new RegExp(`\\[${id}\\] User started a connected conversation[\\s\\S]*zoom\\(\\\\?"${id}\\\\?"\\)[\\s\\S]*tell reaches it`));
 
     const sent = await owner.ask(`CALL tell ${JSON.stringify({ id, message: 'Skip the staging check.' })}`);
     assert.equal(sent, 'Reply: Message sent to the connected window.');

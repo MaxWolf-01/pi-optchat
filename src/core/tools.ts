@@ -43,7 +43,7 @@ export type RunText = string | { page: string } | undefined;
  * no such run. A host can return an already formatted `runPage` instead of transferring the full transcript. */
 export function memoryTools(memory: GetMemory, runs?: (id: string, page: PageRequest, signal?: AbortSignal) => RunText | Promise<RunText>) {
   return [
-    { name: 'zoom', label: 'Zoom memory', description: `Open the line id+n of the view into the two lines of n/2 under it; n = 1 (the default) gives the message whole. A message over ${PAGE.toLocaleString('en-US')} characters comes in pages; offset and limit (characters) read any part of it, and are not needed for a shorter one. A message's images come back with it.${runs ? ' zoom("<run id>") gives a subagent\'s whole chat so far, in the same pages.' : ''}`,
+    { name: 'zoom', label: 'Zoom memory', description: `Open the line id+n of the view into the two lines of n/2 under it; n = 1 (the default) gives the message whole. A message over ${PAGE.toLocaleString('en-US')} characters comes in pages; offset and limit (characters) read any part of it, and are not needed for a shorter one. A message's images come back with it.${runs ? ' zoom("<run id>") gives a subagent\'s or connected window\'s whole chat so far, in the same pages.' : ''}`,
       parameters: zoomParameters,
       async execute(_id: string, { id, n = 1, offset, limit }: Static<typeof zoomParameters>, signal?: AbortSignal) {
         if (typeof id === 'string') {

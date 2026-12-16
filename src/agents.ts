@@ -743,7 +743,7 @@ export class Children {
   private async execute(live: LiveRun, prompt: string) {
     const { session, info } = live;
     try {
-      if (info.connected) await this.report(`[${info.id}] User started a connected conversation in ${info.cwd}. That agent is handling this request with the user directly; don't do it yourself. Initial message: ${info.task}\n\nUse tell with this agent ID only if you know something it needs. It stays open between replies and sends a final handoff on completion or disconnect.`, { quiet: true });
+      if (info.connected) await this.report(`[${info.id}] User started a connected conversation in ${info.cwd}. That agent is handling this request with the user directly. Initial message: ${info.task}\n\nIt stays open between replies and sends a final handoff on completion or disconnect. While open, zoom("${info.id}") reads its conversation so far and tell reaches it.`, { quiet: true });
       // A stop that lands before the first prompt has no turn to abort, so it is honoured here.
       const state: RunState = info.state; // a local, so the loop below still sees later state changes
       if (this.closing || info.handoff || state === 'stopping') throw new Error('Stopped before its first request.');
@@ -1142,7 +1142,7 @@ export class Children {
     const { id, cwd, task } = window;
     const opening = parseSkillBlocks(task)?.body ?? task;
     const byAgent = AGENT_OPENED_WINDOW.test(opening);
-    if (this.registerWindow(window) && announce) await this.report(`[${id}] ${byAgent ? 'An agent' : 'User'} started a connected conversation in ${cwd}, in a Pi window of its own. That agent is handling this request with the user directly; don't do it yourself. Initial message: ${byAgent ? opening : task}\n\nUse tell with this agent ID only if you know something it needs. It sends a final handoff on completion or disconnect.`, { quiet: true });
+    if (this.registerWindow(window) && announce) await this.report(`[${id}] ${byAgent ? 'An agent' : 'User'} started a connected conversation in ${cwd}, in a Pi window of its own. That agent is handling this request with the user directly. Initial message: ${byAgent ? opening : task}\n\nIt sends a final handoff on completion or disconnect. While open, zoom("${id}") reads its conversation so far and tell reaches it.`, { quiet: true });
   }
   private prepareRemoteEnd(run: RunInfo, reason: FinishReason, written?: RemoteHandoff) {
     run.handoff = { reason, ...(written?.unread?.length ? { unread: written.unread } : {}) }; run.ended = Date.now();

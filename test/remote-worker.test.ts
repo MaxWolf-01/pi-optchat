@@ -214,6 +214,9 @@ test('offline parent notice, bounded tell retry, paged zoom, independent limits 
   await assert.rejects(f.home.resumeByUser(id, '  '), /Message is empty/);
   const controller = new AbortController(), waiting = f.home.page(id, {}, controller.signal);
   controller.abort(); await assert.rejects(Promise.resolve(waiting), { name: 'AbortError' });
+  const cancel = new AbortController();
+  const cancelled = f.home.tell(id, 'cancelled', 'manager', undefined, cancel.signal);
+  cancel.abort(); await assert.rejects(cancelled, { name: 'AbortError' });
   const tell = f.home.tell(id, 'delivered once');
   await delay(20); f.bridge(); await tell;
   assert.deepEqual(f.children.history.records.get(id)?.guidance.map(g => g.text), [OFFLINE, 'delivered once']);

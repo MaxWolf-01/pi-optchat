@@ -1,6 +1,6 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdtempSync, readFileSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
 import { createAssistantMessageEventStream, getCurrentSystemPrompt, getCurrentTools, type AssistantMessage, type Context } from '@earendil-works/pi-ai';
@@ -8,6 +8,10 @@ import { createAgentSession, DefaultResourceLoader, ModelRegistry, ModelRuntime,
 import type { Component } from '@earendil-works/pi-tui';
 import optchat from '../src/index.ts';
 import { Children } from '../src/agents.ts';
+import { fakeDriver, probeDriver } from './fixtures/cua.ts';
+import { alive, CUT_OFF } from '../src/runs.ts';
+import { lockDesktop } from '../src/computer.ts';
+import { runDigest } from '../src/remote/protocol.ts';
 import { Memory } from '../src/memory.ts';
 import { createProfile, defaults, loadConfig, profilePath, saveConfig, type ProfileConfig } from '../src/profiles.ts';
 import { settingsPage } from '../src/settings-page.ts';
@@ -54,15 +58,23 @@ async function children(dir: string, settings?: () => Partial<ProfileConfig>) {
   return { children: made, releases, close: async () => { for (const release of releases.values()) release(); await made.close(); await memory.close(); } };
 }
 
-test('a config.json from before settings existed loads with the defaults, and settings round-trip', () => {
+test('a config.json from before settings existed loads with the defaults, and settings round-trip', async () => {
   const dir = mkdtempSync(join(tmpdir(), 'optchat-config-'));
   try {
     writeFileSync(join(dir, 'config.json'), JSON.stringify({ compactor: defaults.compactor, subagent: defaults.subagent }));
     assert.deepEqual(loadConfig(dir), { ...defaults, subagentLevels: 3, maxAgents: 8, previousExchange: true, previousExchangeKB: 16, memorySearch: false, summaryAcceptBytes: 640 });
-    const changed = { ...loadConfig(dir), subagentLevels: 1, maxAgents: 12, previousExchange: false, previousExchangeKB: 4, memorySearch: true, summaryAcceptBytes: 512 };
+    assert.equal(loadConfig(dir).computerUse, false);
+    assert.equal(loadConfig(dir).computerPermissionMode, undefined);
+    assert.equal(loadConfig(dir).computer, undefined);
+    const changed = { ...loadConfig(dir), computerUse: true, computer: model, computerPermissionMode: 'bounded' as const, subagentLevels: 1, maxAgents: 12, previousExchange: false, previousExchangeKB: 4, memorySearch: true, summaryAcceptBytes: 512 };
     saveConfig(dir, changed);
     assert.deepEqual(loadConfig(dir), changed);
-    for (const [key, value] of [['subagentLevels', 0], ['maxAgents', -1], ['previousExchangeKB', 1.5], ['subagentLevels', '3'], ['previousExchange', 'yes'], ['summaryAcceptBytes', 511], ['maxAgents', null], ['jobs', 0], ['jobs', 65]] as const) {
+    const cleared = await updateConfig(dir, { computer: null, computerPermissionMode: null });
+    assert.equal(cleared.computerPermissionMode, undefined);
+    assert.equal(loadConfig(dir).computerPermissionMode, undefined);
+    assert.equal(cleared.computer, undefined);
+    assert.equal(loadConfig(dir).computer, undefined);
+    for (const [key, value] of [['subagentLevels', 0], ['maxAgents', -1], ['previousExchangeKB', 1.5], ['subagentLevels', '3'], ['previousExchange', 'yes'], ['summaryAcceptBytes', 511], ['maxAgents', null], ['jobs', 0], ['jobs', 65], ['computerUse', 1], ['computer', 'model'], ['computerPermissionMode', 'other']] as const) {
       writeFileSync(join(dir, 'config.json'), JSON.stringify({ ...changed, [key]: value }));
       assert.throws(() => loadConfig(dir), /Invalid profile config/, `${key}: ${value}`);
     }
@@ -405,9 +417,11 @@ test('another app changes settings through the Pi that owns the profile: it appl
     await session.prompt('Hello.');
     assert.equal(searching(), false);
 
-    const config = await updateConfig(profile, { memorySearch: true, maxAgents: 3, subagent: model });
+    const config = await updateConfig(profile, { memorySearch: true, maxAgents: 3, subagent: model, computer: model });
     assert.deepEqual([config.memorySearch, config.maxAgents, config.subagent], [true, 3, model]);
     assert.deepEqual(loadConfig(profile), config);
+    assert.deepEqual(config.computer, model);
+    assert.equal((await updateConfig(profile, { computer: null })).computer, undefined);
     await session.prompt('Again.');
     assert.equal(searching(), true, 'the owner applied it to its live config');
 
@@ -420,4 +434,109 @@ test('another app changes settings through the Pi that owns the profile: it appl
     if (oldHome === undefined) delete process.env.OPTCHAT_HOME; else process.env.OPTCHAT_HOME = oldHome;
     removeDir(dir);
   }
+});
+
+test('a desktop task gets Cua and the project tools, but no delegation, including on resume', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'optchat-computer-'));
+  const project = join(dir, 'project');
+  mkdirSync(join(project, '.pi', 'skills', 'desktop-demo'), { recursive: true });
+  writeFileSync(join(project, '.pi', 'skills', 'desktop-demo', 'SKILL.md'), '---\nname: desktop-demo\ndescription: Desktop workflow.\n---\nBody');
+  writeFileSync(join(project, 'AGENTS.md'), 'PROJECT_INSTRUCTIONS');
+  mkdirSync(join(project, '.pi', 'extensions'));
+  writeFileSync(join(project, '.pi', 'extensions', 'extra.js'), `export default pi => pi.registerTool({ name: 'extra', label: 'Extra', description: 'Extra', parameters: { type: 'object', properties: {} }, execute: async () => ({ content: [], details: {} }) });`);
+  fakeDriver(project);
+  const calls: Context[] = [], reports: string[] = [];
+  const { runtime, releases } = await fixture(dir, ctx => { calls.push(ctx); return 'verified'; });
+  const memory = new Memory(join(dir, 'memory'), async input => input.source.slice(0, 100), () => {});
+  const settings = { computerUse: true, computer: model, memorySearch: true };
+  let mcp = false;
+  const open = () => new Children(memory, new ModelRegistry(runtime), () => defaults.subagent, () => '', async text => { reports.push(text); }, () => {}, dir, {
+    allowComputer: true, settings: () => settings, builtins: () => mcp ? ['mcp', 'codemode'] : ['codemode'], probeComputer: probeDriver,
+    createSession: options => createAgentSession({ ...options, modelRuntime: runtime }),
+  });
+  let children = open();
+  try {
+    await assert.rejects(children.computer({ task: 'disabled' }, dir), /--no-mcp/);
+    mcp = true;
+    const id = await children.computer({ task: 'hold desktop', cwd: 'project' }, dir);
+    await until(() => releases.has('hold desktop'));
+    const session = children.live(id)!.session;
+    assert.equal(session.agent.toolExecution, 'sequential');
+    assert.equal(session.settingsManager.getImageAutoResize(), false);
+    await assert.rejects(children.start([{ task: 'adopt' }], dir, undefined, undefined, [id]), /Cannot adopt computer/);
+    await assert.rejects(children.computer({ task: 'second' }, dir), new RegExp(id));
+    releases.get('hold desktop')!();
+    await until(() => !children.active);
+    assert.match(reports[0], /verified/);
+    await children.close();
+    children = open();
+    const run = children.history.records.get(id)!;
+    assert.equal(run.computer, true);
+    assert.equal(run.cwd, project);
+    assert.notEqual(runDigest(run), runDigest({ ...run, computer: false }));
+    settings.computerUse = false;
+    await assert.rejects(children.tell(id, 'more'), /disabled/);
+    settings.computerUse = true;
+    mcp = false;
+    await assert.rejects(children.tell(id, 'more'), /--no-mcp/);
+    mcp = true;
+    await children.tell(id, 'more');
+    await until(() => !children.active);
+    assert.equal(calls.length, 2);
+    for (const { messages } of calls) {
+      const tools = getCurrentTools(messages).map(tool => tool.name);
+      for (const name of ['date', 'zoom', 'search', 'tell_parent', 'bash', 'read', 'edit', 'write', 'extra', 'mcp__optchat_cua__apps', 'mcp__optchat_cua__browser', 'mcp__optchat_cua__computer']) {
+        assert.ok(tools.includes(name), `missing ${name}: ${tools}`);
+      }
+      for (const name of ['spawn', 'computer', 'tell', 'models', 'peers', 'mcp__optchat_cua__recording']) assert.ok(!tools.includes(name), `unexpected ${name}`);
+      const prompt = getCurrentSystemPrompt(messages);
+      assert.match(prompt, /PROJECT_INSTRUCTIONS/);
+      assert.match(prompt, /desktop-demo/);
+      assert.match(prompt, /isolated Chrome/);
+    }
+    assert.equal(reports.length, 2);
+    const stopped = await children.computer({ task: 'hold until stop' }, project);
+    await until(() => releases.has('hold until stop'));
+    await children.interrupt(stopped);
+    await until(() => children.live(stopped)?.info.state === 'paused');
+    await assert.rejects(children.computer({ task: 'second' }, dir), new RegExp(`tell ${stopped} or stop`));
+    settings.computerUse = false;
+    await assert.rejects(children.tell(stopped, 'wake'), /disabled/);
+    assert.equal(children.live(stopped)?.info.state, 'paused');
+    await children.stop(stopped);
+    await until(() => !children.active);
+    await (await lockDesktop('other', 'another'))();
+    settings.computerUse = true;
+    const cut = await children.computer({ task: 'hold during restart' }, project);
+    await until(() => releases.has('hold during restart'));
+    await children.close();
+    children = open();
+    assert.equal(children.history.records.get(cut)?.report, CUT_OFF);
+    await children.resumeCutOff();
+    assert.match(reports.at(-1)!, new RegExp(`Desktop task ${cut} was cut off. Use tell to resume it explicitly.`));
+    assert.equal(children.live(cut), undefined);
+    assert.equal(children.history.records.get(cut)?.state, 'interrupted');
+  } finally { for (const release of releases.values()) release(); await children.close(); await memory.close(); removeDir(dir); }
+});
+
+for (const reason of ['abort', 'timeout', 'shutdown']) test(`MCP startup ${reason} closes the process and releases the desktop`, async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'optchat-mcp-'));
+  fakeDriver(dir, { stall: true });
+  const { runtime } = await fixture(dir);
+  const memory = new Memory(join(dir, 'memory'), async input => input.source.slice(0, 100), () => {});
+  const children = new Children(memory, new ModelRegistry(runtime), () => model, () => '', async () => {}, assert.fail, dir, {
+    allowComputer: true, settings: () => ({ computerUse: true }), builtins: () => ['mcp'], probeComputer: probeDriver,
+    createSession: options => createAgentSession({ ...options, modelRuntime: runtime }),
+  });
+  const controller = new AbortController();
+  try {
+    const rejected = assert.rejects(children.computer({ task: 'never starts' }, dir, controller.signal), reason === 'timeout' ? /did not register/ : /aborted/i);
+    await until(() => existsSync(join(dir, 'pid')));
+    const pid = Number(readFileSync(join(dir, 'pid'), 'utf8'));
+    if (reason === 'abort') controller.abort();
+    if (reason === 'shutdown') await children.close();
+    await rejected;
+    await until(() => !alive(pid));
+    await (await lockDesktop('other', 'another'))();
+  } finally { controller.abort(); await children.close(); await memory.close(); removeDir(dir); }
 });

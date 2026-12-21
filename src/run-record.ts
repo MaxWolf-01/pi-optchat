@@ -29,6 +29,8 @@ export interface RunInfo {
   machine?: string;
   /** Worker root whose parent lives on Home, not in the worker's Children. */
   homeWindow?: string;
+  /** A session with desktop access, also when resumed. */
+  computer?: boolean;
   connected?: boolean;
   /** A connected window whose agent runs in its own Pi process (an RPC host's second session on a busy profile): `pid` is that
    * process, `session` its live Pi session file, copied when the window ends. The record is all this process has of it. `after`: a window
@@ -58,6 +60,7 @@ export function isRun(value: unknown): value is RunInfo {
     && (value.returnToMain === undefined || typeof value.returnToMain === 'boolean')
     && (value.machine === undefined || typeof value.machine === 'string' && !!value.machine)
     && (value.homeWindow === undefined || typeof value.homeWindow === 'string' && /^[a-zA-Z0-9-]+$/.test(value.homeWindow))
+    && (value.computer === undefined || typeof value.computer === 'boolean')
     && (value.connected === undefined || typeof value.connected === 'boolean')
     && (value.cutOff === undefined || typeof value.cutOff === 'boolean')
     && (value.pausedOnClose === undefined || typeof value.pausedOnClose === 'boolean')

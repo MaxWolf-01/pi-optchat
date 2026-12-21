@@ -7,6 +7,7 @@ import { crc32, deflateSync } from 'node:zlib';
 import { createAgentSession, ModelRegistry, ModelRuntime } from '@earendil-works/pi-coding-agent';
 import { Type } from 'typebox';
 import { Children } from '../src/agents.ts';
+import { fakeDriver, probeDriver } from './fixtures/cua.ts';
 import { fixtureProvider, type Sent } from './fixtures/rpc-provider.ts';
 import { saveImages } from '../src/images.ts';
 import { Memory } from '../src/memory.ts';
@@ -105,6 +106,24 @@ test(`a child resizes tool images once, keeping original coordinates and metadat
     assert.ok(result && typeof result === 'object' && 'structuredContent' in result);
     assert.deepEqual(result.structuredContent, structuredContent);
     assert.ok(calls[1].messages.at(-1)?.includes(resized.data));
+  } finally { await children.close(); }
+}));
+
+test('a desktop agent receives and stores the original MCP screenshot at native click coordinates', () => withMemory(async (memory, dir) => {
+  const wide = image(png(4096, 32, () => [255, 0, 0]));
+  fakeDriver(dir, { image: wide });
+  const runtime = await ModelRuntime.create({ authPath: join(dir, 'auth.json'), modelsPath: null, modelsStorePath: join(dir, 'models-cache.json'), refreshOnCreate: false });
+  const calls: Sent[] = [], provider = fixtureProvider(calls, (_, role) => role === 'user' ? 'CALL mcp__optchat_cua__computer {}' : undefined);
+  runtime.registerProvider('fixture', { ...provider, models: provider.models?.map(model => ({ ...model, input: ['text', 'image'] })) });
+  const children = new Children(memory, new ModelRegistry(runtime), () => ({ provider: 'fixture', model: 'fixture', thinking: 'off' }), () => '',
+    async () => {}, assert.fail, dir, { allowComputer: true, settings: () => ({ computerUse: true }), builtins: () => ['mcp'],
+      probeComputer: probeDriver, createSession: options => createAgentSession({ ...options, modelRuntime: runtime }) });
+  try {
+    const id = await children.computer({ task: 'Take a screenshot' }, dir);
+    await children.live(id)!.completion;
+    const saved = children.transcript(id)?.find(message => message.role === 'toolResult');
+    assert.deepEqual(saved?.content, [wide]);
+    assert.ok(calls[1].messages.at(-1)?.includes(wide.data));
   } finally { await children.close(); }
 }));
 

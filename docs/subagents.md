@@ -9,6 +9,10 @@ The README covers the basics. This page has the rest.
 
 The view stays the same between requests so the model can reuse its prompt cache. If more than an hour has passed since the child's last successful response (or launch if it hasn't replied yet), the next request refreshes the view without changing the task or transcript.
 
+### Desktop tasks
+
+With [Computer use](../README.md#computer-use) enabled and Cua Driver ready, Main, local connected windows and subagents that can still delegate can use `computer` for one local task. It takes the same task fields as `spawn`, including `cwd`. The child has its usual tools, project instructions and extensions plus desktop and browser control. It can't delegate, be adopted, or list peers. Its parent can steer it with `tell` and read its transcript with `zoom`. A connected window that ends passes its live desktop task to Main.
+
 ### MCP servers
 
 Your MCP servers (`~/.pi/agent/mcp.json`, the project's `.pi/mcp.json`) work in subagents, with the sign-ins you made in Pi.
@@ -117,7 +121,7 @@ It lists the id and the first words of each task, so the main agent knows what i
 - Subagents that were working when Pi closed, crashed or `/reload`ed are resumed from their saved transcripts when the profile next opens in interactive Pi, and the main agent is told which.
 - Headless `pi -p` doesn't resume them; they wait for the next interactive start.
 - `--mode rpc` doesn't resume them by itself either: its host asks its user, then resumes them with `resumeCutOff` from `pi-optchat/files`.
-- Ones you stopped or paused aren't resumed.
+- Ones you stopped or paused aren't resumed. Desktop tasks also require an explicit resume; Pi never restarts them on its own.
 
 ## Long subagent turns
 

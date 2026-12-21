@@ -12,7 +12,7 @@ import { buildContext, refreshFraction, textContent } from '../src/transcript.ts
 import { messageChars, refreshBudget, refreshedRun, refreshPoint } from '../src/core/messages.ts';
 import { parsePercent } from '../src/settings-page.ts';
 import { invalid } from '../src/settings.ts';
-import { subagentCompaction } from '../src/agents.ts';
+import { subagentCompaction } from '../src/child-session.ts';
 import { COMPACT, TURN_REFRESHED } from '../src/core/prompts.ts';
 import { emptyUsage } from '../src/usage.ts';
 import { removeDir } from './support.ts';

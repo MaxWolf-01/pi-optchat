@@ -3,7 +3,7 @@ import { existsSync } from 'node:fs';
 import { join } from 'node:path';
 import type { AgentMessage } from '@earendil-works/pi-agent-core';
 import type { Static } from 'typebox';
-import type { HOME_SPAWN, registerSpawn } from './agents.ts';
+import type { HOME_SPAWN, registerSpawn } from './child-session.ts';
 import type { PageRequest } from './core/tools.ts';
 import type { BeforeAgentStartEvent, ExtensionAPI, ExtensionCommandContext, ExtensionContext } from '@earendil-works/pi-coding-agent';
 import { MemoryReplica } from './memory-replica.ts';
@@ -182,12 +182,12 @@ export async function openRemoteWindow(pi: ExtensionAPI, ctx: ExtensionContext, 
   publish();
 
   /** A spawn waits for memory to settle, which can take minutes; timing out would drop this window's connection. */
-  const delegate = async (action: 'spawn' | 'spawn-machine' | 'tell' | 'models', text?: string) => {
+  const delegate = async (action: 'spawn' | 'spawn-machine' | 'computer' | 'tell' | 'models', text?: string, signal?: AbortSignal) => {
     await register({ quiet: true });
     if (!connection || !registered) throw new Error(workspace ? 'Cannot reach the worker. Retry once it is running.'
       : 'No main window is reachable, so this window can\'t reach subagents now. Try again once the profile is open in Pi or the OptChat app.');
     if (!owns.includes(action)) throw new Error(`The ${owner} runs an older pi-optchat, which does not support ${action} for a connected window. Restart it after updating pi-optchat, then try again.`);
-    return await connection.request(action, text, ctx.cwd, { timeout: 30 * 60_000 }) ?? '';
+    return await connection.request(action, text, ctx.cwd, { timeout: 30 * 60_000, signal: owns.includes('cancel') ? signal : undefined }) ?? '';
   };
 
   return {
@@ -218,7 +218,7 @@ export async function openRemoteWindow(pi: ExtensionAPI, ctx: ExtensionContext, 
         signal?.throwIfAborted();
       }
     },
-    async beforeRun(event: BeforeAgentStartEvent, syncSpawn: ReturnType<typeof registerSpawn>) {
+    async beforeRun(event: BeforeAgentStartEvent, syncSpawn: ReturnType<typeof registerSpawn>, syncComputer: (ready: boolean) => string) {
       task ??= event.messageType === 'user' ? event.prompt : textContent(event.message.content);
       if (!handingOff) {
         config = memory.settings();
@@ -233,7 +233,11 @@ export async function openRemoteWindow(pi: ExtensionAPI, ctx: ExtensionContext, 
         try { machines = JSON.parse(await connection.request('machines') ?? '[]'); } catch { /* No machines if unavailable. */ }
       }
       const hint = syncSpawn(isStringList(machines) ? machines : undefined, config);
-      event.systemPromptOptions.sections.instructions = [config.instructions, WINDOW_STEERABLE, hint].filter(Boolean).join('\n\n');
+      let ready = false;
+      if (!handingOff && config.computerUse && registered && connection && owns.includes('computer-ready')) {
+        try { ready = await connection.request('computer-ready') === 'true'; } catch { /* Owner unavailable. */ }
+      }
+      event.systemPromptOptions.sections.instructions = [config.instructions, WINDOW_STEERABLE, hint, syncComputer(ready)].filter(Boolean).join('\n\n');
     },
     /** Pi's messages with the view put in front of the request it was read for. */
     context<M extends AgentMessage>(messages: M[]) {

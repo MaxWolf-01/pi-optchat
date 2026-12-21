@@ -14,8 +14,20 @@ const PIPE_PREFIX = '\\\\.\\pipe\\';
 export const THINKING = ['off', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max'] as const;
 export interface ModelChoice { provider: string; model: string; thinking: typeof THINKING[number] }
 export const dataHome = () => resolve(process.env.OPTCHAT_HOME ?? join(homedir(), '.optchat'));
+const permissionModes = ['standard', 'bounded', 'unrestricted'] as const;
+type ComputerPermissionMode = typeof permissionModes[number];
+function permissionMode(value: unknown) {
+  const mode = permissionModes.find(mode => mode === value);
+  if (!mode) throw new Error(`computerPermissionMode must be one of ${permissionModes.join(', ')}.`);
+  return mode;
+}
 /** `main` is the last model and thinking level picked in Pi while this profile was open, recorded on the first open too. */
-export interface ProfileConfig extends Settings { compactor: ModelChoice; subagent: ModelChoice; main?: ModelChoice }
+export interface ProfileConfig extends Settings {
+  compactor: ModelChoice; subagent: ModelChoice; main?: ModelChoice;
+  computer?: ModelChoice;
+  /** Leave unset to inherit Cua Driver's environment and default policy. */
+  computerPermissionMode?: ComputerPermissionMode;
+}
 /** A new profile's config. One shared object: copy it, don't change it. */
 export const defaults: ProfileConfig = {
   compactor: { provider: 'anthropic', model: 'claude-sonnet-5-5', thinking: 'medium' },
@@ -67,9 +79,10 @@ export function createProfile(name: string, home = dataHome()) {
 }
 export function saveConfig(dir: string, config: ProfileConfig) { atomicWrite(join(dir, 'config.json'), JSON.stringify(config, null, 2) + '\n'); }
 /** Saves a change and applies it to `config`, the object a running Pi reads its settings from; throws if it can't be written. */
-export function applyConfig(dir: string, config: ProfileConfig, patch: Partial<ProfileConfig>) {
-  saveConfig(dir, { ...config, ...patch });
-  Object.assign(config, patch);
+export function applyConfig(dir: string, config: ProfileConfig, patch: ConfigPatch | Partial<ProfileConfig>) {
+  const update = changes(patch);
+  saveConfig(dir, { ...config, ...update });
+  Object.assign(config, update);
 }
 export function isModelChoice(value: unknown): value is ModelChoice {
   return record(value) && typeof value.provider === 'string' && value.provider.length > 0
@@ -78,19 +91,32 @@ export function isModelChoice(value: unknown): value is ModelChoice {
 }
 export const loadConfig = (dir: string) => parseConfig(dir, JSON.parse(readFileSync(join(dir, 'config.json'), 'utf8')));
 function parseConfig(dir: string, value: unknown): ProfileConfig {
-  if (!record(value) || !isModelChoice(value.compactor) || !isModelChoice(value.subagent) || value.main !== undefined && !isModelChoice(value.main)) throw new Error(`Invalid profile config: ${dir}/config.json`);
-  const { compactor, subagent, main } = value;
-  try { return { compactor, subagent, ...main && { main }, ...readSettings(value) }; }
-  catch (error) { throw new Error(`Invalid profile config: ${dir}/config.json: ${error instanceof Error ? error.message : String(error)}`); }
+  if (!record(value) || !isModelChoice(value.compactor) || !isModelChoice(value.subagent)
+    || value.computer !== undefined && !isModelChoice(value.computer) || value.main !== undefined && !isModelChoice(value.main)) throw new Error(`Invalid profile config: ${dir}/config.json`);
+  const { compactor, subagent, main, computer, computerPermissionMode } = value;
+  try {
+    return { compactor, subagent, ...main && { main }, ...computer && { computer },
+      ...computerPermissionMode !== undefined && { computerPermissionMode: permissionMode(computerPermissionMode) }, ...readSettings(value) };
+  } catch (error) { throw new Error(`Invalid profile config: ${dir}/config.json: ${error instanceof Error ? error.message : String(error)}`); }
 }
-/** What another app may change: any setting, and the compactor or subagent model. The main model follows Pi's own pick. */
-export type ConfigPatch = Partial<Omit<ProfileConfig, 'main'>>;
+/** What another app may change: any setting, and the compactor, subagent or computer model. The main model follows Pi's own pick. */
+export type ConfigPatch = Partial<Omit<ProfileConfig, 'main' | 'computer' | 'computerPermissionMode'>> & {
+  computer?: ModelChoice | null; computerPermissionMode?: ComputerPermissionMode | null;
+};
+/** JSON null clears a model or permission override. Don't touch absent keys. */
+function changes(patch: ConfigPatch | Partial<ProfileConfig>): Partial<ProfileConfig> {
+  const { computer, computerPermissionMode, ...rest } = patch;
+  return { ...rest, ...'computer' in patch && { computer: computer ?? undefined },
+    ...'computerPermissionMode' in patch && { computerPermissionMode: computerPermissionMode ?? undefined } };
+}
 /** Checks a change as the settings page would; throws the first reason it can't be used. */
 export function checkPatch(patch: unknown): asserts patch is ConfigPatch {
   if (!record(patch)) throw new Error('A config change must be an object.');
   for (const [key, value] of Object.entries(patch)) {
     if (key === 'main') throw new Error('The main model follows Pi: pick it there (RPC set_model), and Pi saves it to the profile.');
-    if (key === 'compactor' || key === 'subagent') {
+    if ((key === 'computer' || key === 'computerPermissionMode') && value === null) continue;
+    if (key === 'computerPermissionMode') { permissionMode(value); continue; }
+    if (key === 'compactor' || key === 'subagent' || key === 'computer') {
       if (!isModelChoice(value)) throw new Error(`${key} must be { provider, model, thinking }, thinking one of ${THINKING.join(', ')}.`);
       continue;
     }
@@ -104,7 +130,7 @@ export function checkPatch(patch: unknown): asserts patch is ConfigPatch {
 export function patchConfigFile(dir: string, patch: ConfigPatch) {
   const raw: unknown = JSON.parse(readFileSync(join(dir, 'config.json'), 'utf8'));
   if (!record(raw)) throw new Error(`Invalid profile config: ${dir}/config.json`);
-  const next = { ...raw, ...patch }, config = parseConfig(dir, next);
+  const next = { ...raw, ...changes(patch) }, config = parseConfig(dir, next);
   atomicWrite(join(dir, 'config.json'), JSON.stringify(next, null, 2) + '\n');
   return config;
 }

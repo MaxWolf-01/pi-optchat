@@ -8,8 +8,8 @@ import { checkPatch, loadConfig, lockProfile, patchConfigFile, ProfileBusyError,
 
 /** `register` and `handoff` are a window whose agent runs in its own process (an RPC host's): it registers once it has a request,
  * and `handoff` ends it with the handoff it wrote. A window that drops its connection without one ended without /complete.
- * Its `spawn`, `tell` and `models` are its agent's tools, run here; its subagents' reports come back as `message` events. */
-const ACTIONS = ['list-agents', 'attach', 'start', 'say', 'tell-main', 'answer', 'interrupt', 'stop', 'resume', 'withdraw', 'complete', 'register', 'handoff', 'configure', 'resume-cut-off', 'spawn', 'spawn-machine', 'machines', 'zoom', 'tell', 'models', 'completing',
+ * Its `spawn`, `computer`, `tell` and `models` are its agent's tools, run here; its subagents' reports come back as `message` events. */
+const ACTIONS = ['list-agents', 'attach', 'start', 'say', 'tell-main', 'answer', 'interrupt', 'stop', 'resume', 'withdraw', 'complete', 'register', 'handoff', 'configure', 'resume-cut-off', 'spawn', 'spawn-machine', 'machines', 'computer', 'computer-ready', 'zoom', 'tell', 'models', 'completing',
   'generate-title', 'import-start', 'import-start-model', 'import-start-entries', 'import-pause', 'import-resume', 'import-resume-model', 'import-discard'] as const;
 export type Action = typeof ACTIONS[number];
 const isAction = (value: unknown): value is Action => ACTIONS.some(action => action === value);
@@ -39,7 +39,7 @@ export interface WindowEvent {
 }
 /** What the window draws with Pi's components: the agent's replies and its tool results. */
 export type WindowMessage = AssistantMessage | ToolResultMessage;
-type Frame = Request | Reply | WindowEvent;
+type Frame = Request | Reply | WindowEvent | { kind: 'cancel'; id: number };
 const isMessage = (value: unknown): value is WindowMessage => record(value) && (value.role === 'assistant' || value.role === 'toolResult') && Array.isArray(value.content);
 export const isAssistant = (value: unknown): value is AssistantMessage => isMessage(value) && value.role === 'assistant';
 const isLive = (value: unknown): value is LiveState => record(value) && typeof value.state === 'string' && typeof value.model === 'string'
@@ -56,6 +56,7 @@ function parse(value: unknown): Frame {
       message: isMessage(value.message) ? value.message : undefined, live: isLive(value.live) ? value.live : undefined,
       title: typeof value.title === 'string' ? value.title : undefined };
   if (typeof value.id !== 'number' || !Number.isSafeInteger(value.id)) throw new Error('Invalid request ID');
+  if (value.kind === 'cancel') return { kind: 'cancel', id: value.id };
   if (value.kind === 'reply' && (value.error === undefined || typeof value.error === 'string') && (value.text === undefined || typeof value.text === 'string'))
     return { kind: 'reply', id: value.id, error: value.error, text: value.text };
   if (value.kind === 'request' && isAction(action)
@@ -123,18 +124,27 @@ export async function connectWindow(directory: string, event: (event: WindowEven
   });
   socket.setTimeout(0);
   return {
-    async request(action: Action, text?: string, cwd?: string, options: { timeout?: number; activeOnly?: boolean; limit?: number; from?: 'agent'; undelivered?: string[]; unread?: string[] } = {}) {
+    async request(action: Action, text?: string, cwd?: string, options: { signal?: AbortSignal; timeout?: number; activeOnly?: boolean; limit?: number; from?: 'agent'; undelivered?: string[]; unread?: string[] } = {}) {
       if (socket.destroyed) throw new Error('The original Pi window is disconnected');
       const limit = options.limit ?? 256_000;
       if (text && text.length > limit) throw new Error(`Connected-window messages are limited to ${limit.toLocaleString('en')} characters`);
-      const id = next++;
+      const id = next++, { signal } = options;
+      signal?.throwIfAborted();
+      const cancel = () => {
+        const request = pending.get(id);
+        if (!request || !signal) return;
+        pending.delete(id); clearTimeout(request.timer);
+        send({ kind: 'cancel', id });
+        request.reject(signal.reason);
+      };
+      signal?.addEventListener('abort', cancel, { once: true });
       return await new Promise<string | undefined>((resolve, reject) => {
         const timer = setTimeout(() => { pending.delete(id); reject(new Error('Owner response timed out; closing this connection')); socket.destroy(); }, options.timeout ?? 120_000);
         pending.set(id, { resolve, reject, timer });
         send({ kind: 'request', id, action, text, cwd, activeOnly: options.activeOnly, from: options.from,
           ...(options.undelivered?.length ? { undelivered: options.undelivered } : {}),
           ...(options.unread?.length ? { unread: options.unread } : {}) });
-      });
+      }).finally(() => signal?.removeEventListener('abort', cancel));
     },
     close() { socket.destroy(); },
   };

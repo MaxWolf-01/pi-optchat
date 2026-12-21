@@ -13,6 +13,7 @@ function targets(history: RunHistory, ids: string[], caller?: string, homeOwner?
     const run = history.records.get(id);
     if (!run) throw new Error(`No subagent ${id}.`);
     requireLocal(run);
+    if (run.computer) throw new Error(`Cannot adopt computer task ${id}.`);
     if (run.connected) throw new Error(`Cannot adopt connected window ${id}.`);
     const seen = new Set([id]);
     let root = run;

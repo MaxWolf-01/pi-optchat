@@ -44,7 +44,7 @@ export function runDigest(run: RunInfo): string {
     run.id, run.task, run.cwd, run.model, run.thinking, run.title ?? null,
     run.parentSession, run.started, run.ended ?? null, run.parentId ?? run.homeWindow ?? null,
     run.depth, run.state, run.report ?? null, run.inheritedFrom ?? null,
-    run.connected ?? false, run.handoff ?? null, run.pausedOnClose ?? false, guidance,
+    run.connected ?? false, run.handoff ?? null, run.pausedOnClose ?? false, guidance, ...(run.computer ? [true] : []),
   ])).digest('hex').slice(0, 16);
 }
 

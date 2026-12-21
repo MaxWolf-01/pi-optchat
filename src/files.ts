@@ -23,3 +23,4 @@ export { attachAgent, generateWindowTitle, resumeCutOff, updateConfig, type Wind
 export { describeOwner, lockProfile, profileSocket, removeStaleSocket } from './profiles.ts';
 export { wire } from './window-client.ts';
 export { REMOTE_PROTOCOL, type Announcement, type CatalogEvent } from './remote/catalog.ts';
+export { probeComputer, type ComputerStatus } from './computer.ts';

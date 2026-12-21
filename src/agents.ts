@@ -1,45 +1,41 @@
 import { isDeepStrictEqual } from 'node:util';
 import { randomUUID } from 'node:crypto';
-import { existsSync, readFileSync, statSync } from 'node:fs';
-import { join, dirname, resolve } from 'node:path';
+import { existsSync, statSync } from 'node:fs';
+import { basename, join, resolve } from 'node:path';
 import { homedir } from 'node:os';
-import { createAgentSession, DefaultResourceLoader, SessionManager, SettingsManager, getAgentDir, type AgentSession, type AgentSessionEvent, type ExtensionAPI, type InlineExtension, type InputSource, type ModelRegistry, type ToolDefinition } from '@earendil-works/pi-coding-agent';
-import * as sdk from '@earendil-works/pi-coding-agent';
+import { SessionManager, type createAgentSession, type AgentSession, type AgentSessionEvent, type InputSource, type ModelRegistry } from '@earendil-works/pi-coding-agent';
 import type { AgentMessage } from '@earendil-works/pi-agent-core';
 import type { Api, Model } from '@earendil-works/pi-ai';
-import { allowSearch, SEARCH_DOC, VIEW_DOC } from './core/prompts.ts';
-import { batchPeers, windowHandoff, CONNECTED, cutOffChildren, delegation, machinesHint, NO_DELEGATION, NOT_CONNECTED, RESTARTED, STEERABLE, SUBAGENT } from './prompts.ts';
-import { shrinkToolImages } from './images.ts';
+import { batchPeers, windowHandoff, cutOffChildren, RESTARTED } from './prompts.ts';
+import type { probeComputer } from './computer.ts';
+import { computerAvailability, computerTool, requireComputer, openComputerSession } from './computer-session.ts';
+import { abortable, HOME_SPAWN, modelsTool, openSubagentSession, SPAWN, type ChildSession, type Task } from './child-session.ts';
 import { memoryTools } from './tools.ts';
 import { completeWindowTool } from './window-tools.ts';
-import { searchTool } from './core/tools.ts';
-import { isView, VIEW } from './core/memory.ts';
-import { childView } from './child-view.ts';
-import { expandSkills, parseSkillBlocks } from './skills.ts';
-import { noteLimits, noteRefusal } from './limits.ts';
+import { parseSkillBlocks } from './skills.ts';
+import { noteRefusal } from './limits.ts';
 import type { Memory } from './memory.ts';
 import { memoryGeneration } from './replica-sync.ts';
 import { childMemory, type ChildMemory } from './memory-replica.ts';
 import type { Report, ReportOptions } from './pending-reports.ts';
 import type { ModelChoice, ProfileConfig } from './profiles.ts';
-import { cachePayload } from './core/cache.ts';
-import { childInput, formatWindowOpened, splitChildTask } from './core/messages.ts';
+import { childInput, formatWindowOpened } from './core/messages.ts';
 import { alive, markForRestart, runMessages, windowEntries, placement, requireLocal, CUT_OFF, reportHead, RunHistory, isActiveRun, isRunning, isSibling, transition, savedSession, undelivered, sentText, queuedWindows, unqueueWindow, type Guidance, type RemoteHandoff, type RemoteWindow, type RunInfo, type RunState, type FinishReason } from './runs.ts';
 import { Adoption, type WindowDestination } from './adoption.ts';
 import { ReportBatch, type ChildReport, type HoldReports } from './report-batch.ts';
 import { atomicWrite, publishFile } from './store.ts';
 import { UsageLedger } from './usage.ts';
-import { fullChat, refreshFraction, runLabel, runTranscript, textContent } from './transcript.ts';
+import { fullChat, runLabel, runTranscript, textContent } from './transcript.ts';
 import { Type, type Static } from 'typebox';
 import { result, runPage, type PageRequest } from './core/tools.ts';
 import type { RemoteHome } from './remote/home.ts';
 import type { Event as RemoteEvent, ResolvedRoot } from './remote/protocol.ts';
 import { HANDOFF_TIMEOUT, handoffText, withUndelivered, type HandoffEvidence } from './handoff.ts';
-import { DEFAULT_SETTINGS, type Settings } from './settings.ts';
-import { THINKING } from './profiles.ts';
+import { DEFAULT_SETTINGS } from './settings.ts';
 import { oneLine } from './inspector.ts';
 import type { WindowTitleOptions } from './window-client.ts';
 
+export type { Task, ReportOptions };
 export interface LiveRun {
   session: AgentSession; info: RunInfo; updated: number; streaming?: AgentMessage;
   tools: Map<string, { name: string; args: unknown; output?: unknown; started: number }>;
@@ -72,6 +68,9 @@ const STOPPED: Record<StopCause, string> = {
 const stoppedReport = (cause: StopCause, text = '') => `${STOPPED[cause]}${text ? `\n\nIts last message before the stop:\n${text}` : ''}`;
 interface Options { parentSession?: string; usage?: UsageLedger; createSession?: typeof createAgentSession;
   now?: () => number;
+  /** Only the local profile owner may launch desktop tasks. Workers inherit settings, not this capability. */
+  allowComputer?: boolean;
+  probeComputer?: typeof probeComputer;
   /** The profile's folder where the children's answers keep the subscription's limits (limits.ts): the headers of each, and the refusal one ends in. */
   limits?: string;
   /** Names of the built-in extensions the main session loaded (see `loadedBuiltins`). */
@@ -88,85 +87,9 @@ interface Options { parentSession?: string; usage?: UsageLedger; createSession?:
   /** How long a window may take to write its handoff before the compactor writes it; 5 minutes by default. */
   windowHandoffTimeout?: number }
 
-// Subagents load the user's installed extensions, except any copy of OptChat itself: they get memory tools directly and must not open a profile.
-const packageName = (path: string): string | undefined => {
-  for (let dir = dirname(path); dir !== dirname(dir); dir = dirname(dir)) {
-    const manifest = join(dir, 'package.json');
-    if (!existsSync(manifest)) continue;
-    try {
-      const data: unknown = JSON.parse(readFileSync(manifest, 'utf8'));
-      return data && typeof data === 'object' && 'name' in data && typeof data.name === 'string' ? data.name : undefined;
-    } catch { return undefined; } // A broken manifest is not OptChat's and must not block every spawn.
-  }
-};
 /** A task's cwd may start with `~` and may be relative to the spawning agent's directory. */
 export const taskDirectory = (cwd: string, path = '.', windows = process.platform === 'win32') =>
   resolve(cwd, path.replace(windows ? /^~(?=$|[\\/])/ : /^~(?=$|\/)/, homedir()));
-const TITLE_DOC = 'Short label shown to the user, e.g. "Fix steering bug"';
-const CWD_DOC = 'Project directory the subagent works in (~ allowed); its AGENTS.md files load from there. Defaults to your current directory.';
-/** The spawn tools' tasks. What a task leaves out of model and thinking is the profile's subagent choice. */
-export const TASKS = Type.Array(Type.Object({ task: Type.String(), title: Type.Optional(Type.String({ description: TITLE_DOC })), cwd: Type.Optional(Type.String({ description: CWD_DOC })),
-  model: Type.Optional(Type.String({ description: 'Leave unset for the profile\'s subagent model (named in your instructions). Set only when the user asks for a model, as provider/id from models().' })),
-  thinking: Type.Optional(Type.Unsafe<typeof THINKING[number]>({ type: 'string', enum: [...THINKING], description: 'Leave unset for the profile\'s subagent level. Set only when the user asks for one.' })) }), { minItems: 1 });
-export const SPAWN = Type.Object({ tasks: TASKS, adopt: Type.Optional(Type.Array(Type.String(), { minItems: 1,
-  description: 'Give one new task ownership of these subagent IDs from your subtree. Their reports go to it instead of you. Needs room for another level. Already finished results are included.' })) });
-export const HOME_SPAWN = Type.Object({ ...SPAWN.properties, machine: Type.Optional(Type.String({ minLength: 1,
-  description: 'Remote machine for the whole batch. Each cwd is resolved there, defaulting to the worker directory.' })) });
-/** Keep the prompt and spawn schema in sync without refreshing Pi's tool registry when only names change. */
-export function registerSpawn(pi: ExtensionAPI, tool: Pick<ToolDefinition<typeof HOME_SPAWN>, 'label' | 'description' | 'execute'>) {
-  let parameters = SPAWN;
-  const register = () => pi.registerTool({ ...tool, name: 'spawn', parameters });
-  register();
-  return (machines: string[] | undefined, { subagentLevels, maxAgents }: Settings) => {
-    const active = pi.getActiveTools();
-    const next = machines?.length ? HOME_SPAWN : SPAWN;
-    if (next !== parameters) {
-      parameters = next;
-      register();
-      // Pi's registry refresh reactivates allowlisted tools, even ones we disabled for this turn.
-      pi.setActiveTools(active);
-    }
-    // Main and connected windows both launch a level-1 root on the worker. It needs room for a child.
-    return active.includes('spawn') ? machinesHint(machines, subagentLevels > 1 && maxAgents > 1) : '';
-  };
-}
-export type Task = Static<typeof TASKS>[number];
-export type { ReportOptions };
-/** The tool beside spawn that lists what a task's `model` may be. */
-export const modelsTool = (list: (provider?: string) => string | Promise<string>) => ({ name: 'models', label: 'List models',
-  description: 'The models a spawn task may name, as provider/id, with the profile\'s subagent default marked. provider narrows the list to one provider.',
-  parameters: Type.Object({ provider: Type.Optional(Type.String()) }),
-  execute: async (_id: string, args: { provider?: string }) => result(await list(args.provider)) });
-const isOptchat = (path: string) => packageName(path) === 'pi-optchat';
-
-// Pi's CLI adds its built-in extensions (MCP, codemode, tool search) to its own session; SDK sessions such as
-// subagents must add them. Pi versions that do not export a factory simply do not get that extension.
-const BUILTINS: Record<string, string> = { mcp: 'createMcpExtension', codemode: 'createCodemodeExtension', 'tool-search': 'createToolSearchExtension' };
-const PREFIX = 'builtin:';
-/** The built-in extensions a session loaded: `--no-mcp`, `-builtin:<name>` settings and replacing extensions leave them out. */
-export const loadedBuiltins = (pi: Pick<ExtensionAPI, 'getCommands' | 'getAllTools'>) => new Set([...pi.getCommands(), ...pi.getAllTools()]
-  .map(item => item.sourceInfo?.path ?? '').filter(path => path.startsWith(PREFIX) && Object.hasOwn(BUILTINS, path.slice(PREFIX.length))).map(path => path.slice(PREFIX.length)));
-/** Fresh built-in extensions for one session, as `builtin:<name>` resources, so the session's own settings still apply. */
-export const builtinExtensions = (names: Iterable<string>): InlineExtension[] => [...new Set(names)].flatMap(name => {
-  const create = Object.hasOwn(BUILTINS, name) ? (sdk as unknown as Record<string, unknown>)[BUILTINS[name]] : undefined;
-  return typeof create === 'function' ? [{ name, factory: create(), replaceable: true, builtin: true }] : [];
-});
-/** Subagent transcripts are never summarized into the memory tree, so the mid-turn view refresh can't cover them; we rely on
- * Pi's built-in compaction instead, set to start at about the main agent's Turn refresh threshold: that share of the window on top of the
- * view in the task. If subagent quality drops after compaction, look into giving subagents their own summary tree (same refresh
- * as the main agent) or a hybrid: Pi compaction plus a zoomable summarized transcript. With the threshold off, Pi's default applies. */
-export function subagentCompaction(contextWindow: number, fraction: number) {
-  if (!(fraction > 0)) return { enabled: true };
-  return { enabled: true, reserveTokens: Math.max(16_384, Math.round(contextWindow * (1 - fraction) - VIEW / 4)) };
-}
-/** Waits for `promise`, or until `signal` aborts. */
-async function abortable(promise: Promise<unknown>, signal?: AbortSignal) {
-  let stop = () => {};
-  const aborted = new Promise<void>(resolve => { stop = resolve; });
-  signal?.addEventListener('abort', stop, { once: true });
-  if (signal?.aborted) stop();
-  try { await Promise.race([promise, aborted]); } finally { signal?.removeEventListener('abort', stop); }
-}
 /** Resolves once the session's model starts answering, or its request ends without an answer. */
 const answering = (session: AgentSession) => new Promise<void>(resolve => {
   const off = session.subscribe(event => {
@@ -178,13 +101,9 @@ const answering = (session: AgentSession) => new Promise<void>(resolve => {
 export const INTERRUPTED = 'Interrupted by the user:\n\n';
 const interruptedWith = (texts: string[]) => `${INTERRUPTED}${texts.join('\n\n')}`;
 
-/** Pi reads AGENTS.md/CLAUDE.md only at session start and /reload. Re-reading the files Pi loaded picks up edits each run and keeps
- * the session's own choices (`-nc`, its agent dir); a file that can't be read is skipped, as Pi does. A new file still needs /reload. */
-export function refreshContextFiles(options: { contextFiles: Array<{ path: string; content: string }> }) {
-  options.contextFiles = options.contextFiles.flatMap(({ path }) => { try { return [{ path, content: readFileSync(path, 'utf8') }]; } catch { return []; } });
-}
 /** How far a run nests below a chat the user talks to. A connected window is such a chat, like the main one: its record says depth 1, its children are level 1 too. */
 const level = ({ depth, connected }: Pick<RunInfo, 'depth' | 'connected'>) => connected ? depth - 1 : depth;
+const desktopInterrupted = (id: string) => `Desktop task ${id} was cut off. Use tell to resume it explicitly.`;
 const survivesWindow = (run: RunInfo) => run.cutOff || run.pausedOnClose || run.state === 'running' || run.state === 'waiting' || run.state === 'paused';
 
 const originNote = (run?: RunInfo) => run?.inheritedFrom && !run.parentId
@@ -212,11 +131,13 @@ export class Children {
   /** Aborted when Pi starts closing: see deferHandoffs(). */
   private readonly deferring = new AbortController();
   private readonly memory: ChildMemory;
+  private desktopReady: () => boolean;
   constructor(memory: Memory | ChildMemory, private readonly registry: ModelRegistry,
     private readonly choice: () => ModelChoice, private readonly instructions: () => string,
     private readonly report: (text: string, options?: ReportOptions) => Promise<void>, private readonly warn: (text: string) => void,
     private readonly profileDirectory: string, private readonly options: Options = {}) {
     this.memory = childMemory(memory, profileDirectory);
+    this.desktopReady = computerAvailability(options.probeComputer, this.deferring.signal);
     this.history = new RunHistory(profileDirectory);
     for (const warning of this.history.warnings) warn(warning);
     for (const run of this.history.records.values()) {
@@ -368,7 +289,21 @@ export class Children {
     } catch (error) { this.warn(`Could not record subagent activity: ${String(error)}`); }
   }
   async spawn(tasks: Task[], cwd: string, signal?: AbortSignal, parentId?: string, connected = false) {
-    return (await this.launch(tasks, cwd, signal, parentId, connected)).ids;
+    return (await this.launch(tasks, cwd, signal, parentId, { connected })).ids;
+  }
+  refreshComputer() {
+    this.desktopReady = computerAvailability(this.options.probeComputer, this.deferring.signal);
+    return this.computerReady;
+  }
+  get computerReady() {
+    return !!this.options.allowComputer && this.settings.computerUse && new Set(this.options.builtins?.()).has('mcp') && this.desktopReady();
+  }
+  async computer(task: Task, cwd: string, signal?: AbortSignal, parentId?: string) {
+    this.checkComputer();
+    const paused = [...this.running.values()].find(({ info }) => info.computer && info.state === 'paused');
+    if (paused) throw new Error(`Desktop in use by paused run ${paused.info.id}; tell ${paused.info.id} or stop it.`);
+    const startup = signal ? AbortSignal.any([this.deferring.signal, signal]) : this.deferring.signal;
+    return (await this.launch([task], cwd, startup, parentId, { computer: true })).ids[0];
   }
   private adoption(ids: string[], caller?: string, homeOwner?: string) {
     return new Adoption(this.history, ids, caller, id => {
@@ -396,23 +331,24 @@ export class Children {
       if (tasks.length !== 1) throw new Error('With adopt, supply exactly one task to manage the adopted subagents.');
       const adoption = this.adoption(adopt, parentId, root?.parent);
       try {
-        const { ids } = await this.launch(tasks, cwd, signal, parentId, false, adoption, root);
+        const { ids } = await this.launch(tasks, cwd, signal, parentId, { adoption, root });
         return `Started: ${ids[0]}. It takes over active work from ${adopt.join(', ')} and receives any finished results. Its report will arrive automatically.`;
       } finally { adoption.release(); }
     }
-    const { ids, grouped } = await this.launch(tasks, cwd, signal, parentId, false, undefined, root);
+    const { ids, grouped } = await this.launch(tasks, cwd, signal, parentId, { root });
     return `Started: ${ids.join(', ')}. ${grouped && ids.length > 1 ? 'Their reports will arrive together, as one message, once all of them have finished.' : 'Reports will arrive automatically.'}`;
   }
-  private async launch(tasks: Task[], cwd: string, signal: AbortSignal | undefined, parentId: string | undefined, connected = false, adoption?: Adoption, root?: ResolvedRoot) {
+  private async launch(tasks: Task[], cwd: string, signal: AbortSignal | undefined, parentId: string | undefined,
+    { connected = false, computer = false, adoption, root }: { connected?: boolean; computer?: boolean; adoption?: Adoption; root?: ResolvedRoot }) {
     for (const directory of tasks.map(t => taskDirectory(cwd, t.cwd))) if (!existsSync(directory) || !statSync(directory).isDirectory()) throw new Error(`No such directory: ${directory}`);
-    const profile = this.choice();
+    const profile = computer ? this.settings.computer ?? this.choice() : this.choice();
     const runs = [];
     for (const task of tasks) {
       const name = task.model ?? `${profile.provider}/${profile.model}`, model = this.find(name);
       // Home's default may not be signed in here. Like Pi, allow async discovery beyond the registry snapshot.
       if (!model || !this.registry.hasConfiguredAuth(model) && !await this.registry.getProviderAuth(model.provider)) {
         const available = this.registry.getAvailable().map(m => `${m.provider}/${m.id}`).join(', ');
-        throw new Error(`Subagent model unavailable: ${name}. Models you can use: ${available || 'none'}.`);
+        throw new Error(`${computer ? 'Computer' : 'Subagent'} model unavailable: ${name}. Models you can use: ${available || 'none'}.`);
       }
       runs.push({ ...task, model, thinking: task.thinking ?? profile.thinking });
     }
@@ -422,6 +358,7 @@ export class Children {
     try { view = root ? root.context.view : await this.memory.launch(signal); } finally { this.settling--; }
     const parent = parentId ? this.parentRun(parentId) : undefined;
     if (parentId && (!parent || parent.state !== 'running')) throw new Error('The parent is no longer running.');
+    if (parent?.computer) throw new Error('Computer tasks cannot delegate.');
     const depth = parent ? level(parent) + 1 : 1;
     const cancelled = () => this.closing || !!parent && (this.parentRun(parent.id)?.state !== 'running' || level(parent) + 1 !== depth);
     const { subagentLevels, maxAgents, groupReports } = this.settings;
@@ -429,7 +366,7 @@ export class Children {
     if (depth > subagentLevels) throw new Error(`Delegation depth limit reached: this profile allows ${subagentLevels} level${subagentLevels === 1 ? '' : 's'} of subagents.`);
     if (this.closing) throw new Error('Profile is closing.');
     if (this.full(tasks.length)) throw new Error(`Profile limit: at most ${maxAgents} active agents, including parents and descendants. Reduce the batch or continue without delegating.`);
-    const { launched, adopted } = await this.track(this.launchBatch({ tasks: runs, cwd, depth, parentId, connected, signal, cancelled, root,
+    const { launched, adopted } = await this.track(this.launchBatch({ tasks: runs, cwd, depth, parentId, connected, computer, signal, cancelled, root,
       ready: parent => adoption?.commit({ parentId: parent.id, depth: parent.depth }, subagentLevels, groupReports, (child, owner, nextBatch) => this.detach(child, owner, nextBatch)) }));
     // Grouped, the last child of this spawn to finish delivers every report; otherwise each reports on its own.
     const ids = launched.map(c => c.info.id);
@@ -457,8 +394,8 @@ export class Children {
     launch.then(done, done);
     return launch;
   }
-  private async launchBatch({ tasks, cwd, depth, parentId, connected, signal, cancelled, ready, root }: { root?: ResolvedRoot; tasks: (Omit<Task, 'model' | 'thinking'> & { model: Model<Api>; thinking: ModelChoice['thinking'] })[]; cwd: string; depth: number;
-    parentId?: string; connected: boolean; signal?: AbortSignal; cancelled: () => boolean; ready: (parent: RunInfo) => string | undefined }) {
+  private async launchBatch({ tasks, cwd, depth, parentId, connected, computer, signal, cancelled, ready, root }: { root?: ResolvedRoot; tasks: (Omit<Task, 'model' | 'thinking'> & { model: Model<Api>; thinking: ModelChoice['thinking'] })[]; cwd: string; depth: number;
+    parentId?: string; connected: boolean; computer: boolean; signal?: AbortSignal; cancelled: () => boolean; ready: (parent: RunInfo) => string | undefined }) {
     const launched: LiveRun[] = [];
     let reserved = tasks.length;
     this.launching += reserved;
@@ -467,12 +404,12 @@ export class Children {
         signal?.throwIfAborted();
         if (cancelled()) throw new Error('Parent or profile is stopping.');
         const id = root?.ids[launched.length] ?? randomUUID().slice(0, 8), directory = taskDirectory(cwd, task.cwd);
-        const session = await this.open({ id, directory, depth, connected, model: task.model, thinking: task.thinking,
+        const session = await this.open({ id, directory, depth, connected, computer, signal, model: task.model, thinking: task.thinking,
           sessionManager: SessionManager.create(directory, join(this.profileDirectory, 'runs')) });
         // One short line without brackets, so the `[id · title]` head of its reports stays parseable and small.
         const title = oneLine(task.title ?? '').replace(/[[\]]/g, '').trim().slice(0, 128).trimEnd();
         const info: RunInfo = { id, task: task.task, ...(title ? { title } : {}), cwd: directory, model: `${task.model.provider}/${task.model.id}`, thinking: session.thinkingLevel,
-          parentSession: root?.context.session ?? this.options.parentSession ?? (parentId && this.history.records.get(parentId)?.parentSession) ?? '', homeWindow: root?.parent, parentId, depth, sessionFile: session.sessionFile, started: Date.now(), state: 'running', guidance: [], ...(connected ? { connected: true } : {}) };
+          parentSession: root?.context.session ?? this.options.parentSession ?? (parentId && this.history.records.get(parentId)?.parentSession) ?? '', homeWindow: root?.parent, parentId, depth, sessionFile: session.sessionFile, started: Date.now(), state: 'running', guidance: [], ...(computer ? { computer: true } : {}), ...(connected ? { connected: true } : {}) };
         const live: LiveRun = { session, info, updated: Date.now(), tools: new Map(), pendingReports: [], pendingGuidance: [], steering: Promise.resolve() };
         launched.push(live); this.save(info); this.running.set(id, live);
         this.launching--; reserved--;
@@ -493,74 +430,35 @@ export class Children {
       throw error;
     } finally { this.launching -= reserved; }
   }
-  /** Builds a child session with the same prompt, tools and extensions whether it is new or resumed. */
-  private async open(o: { id: string; directory: string; depth: number; connected: boolean; model: Model<Api>;
-    thinking?: ModelChoice['thinking']; sessionManager: SessionManager }) {
-    const { id, directory, depth, connected } = o;
-    const { subagentLevels, maxAgents, memorySearch } = this.settings, delegates = level({ depth, connected }) < subagentLevels;
+  private checkComputer() {
+    requireComputer(this.options.allowComputer && this.settings.computerUse, this.options.builtins?.());
+  }
+  /** New and resumed sessions have the same capabilities. Desktop tasks cannot delegate. */
+  private async open(o: ChildSession & { computer?: boolean }) {
+    const { id, directory, connected } = o;
+    const context = { ...o, memory: this.memory, registry: this.registry, settings: () => this.settings, builtins: this.options.builtins?.() ?? [],
+      instructions: this.instructions, warn: this.warn, limits: this.options.limits, now: this.options.now,
+      createSession: this.options.createSession, cleanup: async (session: AgentSession) => { await this.shutdown(session); this.dispose(session); },
+      tools: [...memoryTools(signal => this.memory.read(signal), (run, page, signal) => this.page(run, page, signal, id)), this.parentTool(id, connected)] };
+    if (o.computer) {
+      this.checkComputer();
+      return openComputerSession(context, basename(this.profileDirectory), this.settings.computerPermissionMode, this.options.probeComputer);
+    }
+    const { subagentLevels, maxAgents } = this.settings;
     const [spawn, tell] = this.delegationTools(id, directory, subagentLevels, maxAgents);
-    // The user's settings list their installed packages; a copy in memory keeps the child from writing them back.
-    const settingsManager = SettingsManager.inMemory({ ...SettingsManager.create(directory, getAgentDir()).getSettings(),
-      compaction: subagentCompaction(o.model.contextWindow, refreshFraction(this.settings.refreshAt)), cacheWarming: 'off' });
-    const loader = new DefaultResourceLoader({ cwd: directory, agentDir: getAgentDir(), settingsManager,
-      noPromptTemplates: true,
-      extensionsOverride: base => ({ ...base, extensions: base.extensions.filter(e => !isOptchat(e.resolvedPath)) }),
-      extensionFactories: [...builtinExtensions(this.options.builtins?.() ?? []), pi => {
-        const provider = this.registry.getRegisteredProviderConfig(o.model.provider);
-        if (provider) pi.registerProvider(o.model.provider, provider);
-        // SDK customTools override extension tools. A connected window needs to be able to replace spawn.
-        const syncSpawn = connected && delegates ? registerSpawn(pi, spawn) : undefined;
-        pi.on('tool_result', shrinkToolImages);
-        if (!connected) childView(pi, o.sessionManager, this.memory, this.options.now);
-        // Same multi-skill and mid-message `/skill:` expansion as the main session (for steered/resumed messages and connected windows).
-        // Skip `source: 'extension'` (requeued steers, interrupt continuations, child reports, handoffs), which are already prepared.
-        // On the first prompt, expand skills only in this child's task, not the memory view or sibling labels.
-        pi.on('input', event => {
-          if (event.source === 'extension') return { action: 'continue' };
-          const onError = (path: string, error: unknown) => this.warn(`Could not read skill ${path}: ${String(error)}`);
-          if (isView(event.text)) {
-            const input = splitChildTask(event.text);
-            if (!input) return { action: 'continue' };
-            const expanded = expandSkills(input.task, pi.getCommands(), { onError, expandLeading: true });
-            return expanded ? { action: 'transform', text: `${input.prefix}${expanded}` } : { action: 'continue' };
-          }
-          const expanded = expandSkills(event.text, pi.getCommands(), { onError });
-          return expanded ? { action: 'transform', text: expanded } : { action: 'continue' };
-        });
-        // Same prompt as the main agent (AGENTS.md files, skills, cwd); only the OptChat preamble differs.
-        // Read every run, so edits reach a live child's next run (after a pause, or a connected window's next message); Pi sends only the changed sections.
-        pi.on('before_agent_start', event => {
-          event.systemPromptOptions.customPrompt = allowSearch(`${SUBAGENT}\n\n${VIEW_DOC}${memorySearch ? SEARCH_DOC : ''}`, memorySearch);
-          const hint = syncSpawn?.(this.remote?.machines, this.settings);
-          event.systemPromptOptions.sections.instructions = [this.instructions(), hint, delegates ? delegation(maxAgents, this.choice()) : NO_DELEGATION, STEERABLE, connected ? CONNECTED : NOT_CONNECTED].filter(Boolean).join('\n\n');
-          refreshContextFiles(event.systemPromptOptions);
-        });
-        pi.on('before_provider_request', async (event, ctx) => {
-          // Set by launch for a sibling's first request; a stop or an interrupt aborts the request, which ends the wait.
-          const live = this.running.get(id), primed = live?.primed;
-          if (live && primed) { live.primed = undefined; await abortable(primed, ctx.signal); }
-          return ctx.model?.api === 'anthropic-messages' ? cachePayload(event.payload) : event.payload;
-        });
-        pi.on('after_provider_response', event => { if (this.options.limits) noteLimits(this.options.limits, event.headers); });
-      }],
+    return openSubagentSession(context, {
+      choice: this.choice, machines: () => this.remote?.machines,
+      delegates: level(o) < subagentLevels, spawn, tell, models: modelsTool(provider => this.models(provider)),
+      peerOrWindow: connected ? completeWindowTool(async target => this.completeSelfWindow(id, target), true) : this.peersTool(id),
+      computer: pi => {
+        const sync = computerTool(pi, (task, cwd, signal) => this.computer(task, cwd, signal, id));
+        return () => sync(this.computerReady && level(this.parentRun(id) ?? o) < this.settings.subagentLevels);
+      },
+      waitForSibling: async signal => {
+        const live = this.running.get(id), primed = live?.primed;
+        if (live && primed) { live.primed = undefined; await abortable(primed, signal); }
+      },
     });
-    await loader.reload();
-    const { session } = await (this.options.createSession ?? createAgentSession)({ cwd: directory, resourceLoader: loader, settingsManager,
-      model: o.model, thinkingLevel: o.thinking, sessionManager: o.sessionManager,
-      customTools: [
-        ...memoryTools(signal => this.memory.read(signal), (run, page, signal) => this.page(run, page, signal, id)),
-        ...(memorySearch ? [searchTool(signal => this.memory.read(signal))] : []),
-        ...(connected ? [completeWindowTool(async target => this.completeSelfWindow(id, target), true)] : [this.peersTool(id)]),
-        ...(delegates && !connected ? [spawn] : []),
-        ...(delegates ? [tell, modelsTool(provider => this.models(provider))] : []),
-        this.parentTool(id, connected),
-      ],
-      excludeTools: delegates ? [] : ['spawn', 'tell', 'models'],
-    });
-    // Callers track the session only after this returns: clean up here if its extensions fail to start.
-    try { await session.bindExtensions({}); }
-    catch (error) { await this.shutdown(session); this.dispose(session); throw error; }
-    return session;
   }
   private peersTool(id: string) {
     return { name: 'peers', label: 'List sibling agents',
@@ -579,7 +477,7 @@ export class Children {
       execute: async (_id: string, args: Static<typeof HOME_SPAWN>, signal?: AbortSignal) => result(await this.start(args.tasks, cwd, signal, parentId, args.adopt, args.machine)),
     }, { name: 'tell', label: 'Guide child', description: 'Send guidance to one of your direct children. A finished child is resumed with its earlier conversation, and its new report arrives automatically.',
       parameters: Type.Object({ id: Type.String(), message: Type.String() }),
-      execute: async (_id: string, args: { id: string; message: string }) => result(await this.guide(parentId, args.id, args.message)),
+      execute: async (_id: string, args: { id: string; message: string }, signal?: AbortSignal) => result(await this.guide(parentId, args.id, args.message, signal)),
     }] as const;
   }
   /** Lets a child message its parent mid-run, the way tell lets the parent guide it. */
@@ -625,9 +523,9 @@ export class Children {
       : `Queued completion for connected window ${id}. It will hand off to Main once its turn succeeds.`;
   }
   /** A parent agent's tell to one of its own children. */
-  async guide(parentId: string, id: string, message: string) {
+  async guide(parentId: string, id: string, message: string, signal?: AbortSignal) {
     if (this.history.records.get(id)?.parentId !== parentId) throw new Error('You can only guide your own children.');
-    return this.tell(id, message, 'manager', parentId);
+    return this.tell(id, message, 'manager', parentId, signal);
   }
   /** A parent that takes its children's reports: a live run here, or a window in its own Pi while its socket is open. */
   private parentRun(id: string) { return this.running.get(id)?.info ?? (this.windows.has(id) ? this.history.records.get(id) : undefined); }
@@ -648,13 +546,13 @@ export class Children {
     this.completingWindows.add(id);
     this.inheritChildren(id);
   }
-  /** Terminal windows stop local work they started. Work handed over by Main, remote children
+  /** Terminal windows stop ordinary local work they started. Desktop tasks, work handed over by Main, remote children
    * and all RPC window children outlive the session and transfer to Main. */
   private inheritChildren(id: string) {
     const owner = this.history.records.get(id);
     if (!owner?.connected) return;
     for (const child of this.history.records.values()) {
-      if (child.parentId !== id || !survivesWindow(child) || !owner.window && !child.machine && !child.returnToMain) continue;
+      if (child.parentId !== id || !survivesWindow(child) || !owner.window && !child.computer && !child.machine && !child.returnToMain) continue;
       this.returnToMain(child, id);
     }
   }
@@ -671,8 +569,9 @@ export class Children {
   private async cutOffUnder(id: string) {
     const cut = [...this.history.records.values()].filter(run => run.parentId === id && run.cutOff);
     if (!cut.length) return;
-    const ids = cut.map(run => run.id).join(', ');
-    await this.toWindow(id, `Pi restarted while your subagents ${ids} were working, so they stopped. tell resumes one where it left off if you still need its result.`);
+    const ids = cut.filter(run => !run.computer).map(run => run.id).join(', ');
+    const notice = ids && `Pi restarted while your subagents ${ids} were working, so they stopped. tell resumes one where it left off if you still need its result.`;
+    await this.toWindow(id, [notice, ...cut.filter(run => run.computer).map(run => desktopInterrupted(run.id))].filter(Boolean).join('\n'));
   }
   /** A report or message for a window in its own Pi: to it while it is open, else to the main chat, saying whose it was. */
   private async toWindow(id: string, text: string, count?: number, eventId?: string) {
@@ -876,7 +775,7 @@ export class Children {
       }
     }
     if (info.cutOff) {
-      // Aborted by Pi closing, not by anyone's choice: no report now, the next start resumes it.
+      // Save the interruption. Startup notifies the owner instead of auto-resuming desktop work.
       if (info.state === 'stopped' && transition(info, 'interrupted')) { info.report = CUT_OFF; this.save(info); return; }
       delete info.cutOff; // It finished on its own while Pi was closing.
     }
@@ -1017,13 +916,13 @@ export class Children {
     return `Handed ${ids.join(', ')} to connected window ${id}.`;
   }
   /** `caller` is the agent sending a manager message: undefined for the main agent, else the parent subagent's ID. */
-  async tell(id: string, message: string, source: 'manager' | 'user' = 'manager', caller?: string) {
+  async tell(id: string, message: string, source: 'manager' | 'user' = 'manager', caller?: string, signal?: AbortSignal) {
     if (this.deleting.has(id)) throw new Error(`${id} is being deleted by the user.`);
     const live = this.running.get(id), run = this.history.records.get(id);
     if (run?.machine && this.remote) {
       if (caller && caller !== run.parentId) throw new Error('You can only guide your own children.');
       if (!isActiveRun(run) && caller !== run.parentId) throw new Error(`Only its parent can resume ${id}.`);
-      return this.remote.call(run.machine, { action: 'tell', id, message, source, context: await this.remoteContext() });
+      return this.remote.call(run.machine, { action: 'tell', id, message, source, context: await this.remoteContext() }, signal);
     }
     if (run) requireLocal(run);
     if (!live && run && placement(run) === 'window') {
@@ -1032,7 +931,8 @@ export class Children {
       this.windowSender(id)(source === 'manager' ? `[Main agent guidance]\n${trimmed}` : trimmed);
       return 'Message sent to the connected window.';
     }
-    if (!live && source === 'manager' && run) return this.track(this.resume(id, message, { caller }));
+    if (live?.info.computer) this.checkComputer();
+    if (!live && source === 'manager' && run) return this.track(this.resume(id, message, { caller, signal }));
     if (live && !['running', 'waiting', 'paused'].includes(live.info.state)) throw new Error(`${id} is finishing. Its report will arrive on its own${live.info.connected || source === 'user' ? '' : '; tell it again after that to resume it'}.`);
     if (!live) throw new Error(`No running subagent ${id}.`);
     const text = live.info.connected && source === 'manager' ? `[Main agent guidance]\n${message.trim()}` : message.trim(); if (!message.trim()) throw new Error('Message is empty.');
@@ -1121,7 +1021,7 @@ export class Children {
     return work;
   }
   /** Reopens a finished child from its saved transcript, same ID, parent and model, and gives it a new message. */
-  private async resume(id: string, message: string, { caller, from = 'manager' }: { caller?: string; from?: Guidance['from'] } = {}) {
+  private async resume(id: string, message: string, { caller, from = 'manager', signal }: { caller?: string; from?: Guidance['from']; signal?: AbortSignal } = {}) {
     if (this.deleting.has(id)) throw new Error(`${id} is being deleted by the user.`);
     const run = this.history.records.get(id), text = message.trim();
     if (!run) throw new Error(`No subagent ${id}.`);
@@ -1131,6 +1031,10 @@ export class Children {
       return this.remote.call(run.machine, { action: 'resume', id, message, context: await this.remoteContext() });
     }
     requireLocal(run);
+    if (run.computer) {
+      this.checkComputer();
+      signal = signal ? AbortSignal.any([this.deferring.signal, signal]) : this.deferring.signal;
+    }
     if (run.connected) throw new Error(`${id} was a connected conversation with the user. It has ended and its handoff was delivered, so it cannot be resumed. Spawn a new subagent instead.`);
     if (!['completed', 'failed', 'stopped', 'interrupted'].includes(run.state) || this.resuming.has(id)) throw new Error(`${id} is still finishing. Its report will arrive on its own.`);
     if (run.parentId !== caller) {
@@ -1151,16 +1055,19 @@ export class Children {
     let reserved = true;
     try {
       // No thinking level: the session restores the one it ran with.
-      const session = await this.open({ id, directory: run.cwd, depth: run.depth, connected: false, model, sessionManager: manager });
+      const session = await this.open({ id, directory: run.cwd, depth: run.depth, connected: false, computer: run.computer, signal, model, sessionManager: manager });
       // stop() cannot see this child until it is registered, so a parent stopped meanwhile must cancel it here.
       const parent = run.parentId ? this.parentRun(run.parentId) : undefined;
-      if (this.closing || run.parentId && (!parent || !['running', 'waiting', 'paused'].includes(parent.state))) {
-        await this.shutdown(session); this.dispose(session); throw new Error('Parent or profile is stopping.');
+      if (signal?.aborted || this.closing || run.parentId && (!parent || !['running', 'waiting', 'paused'].includes(parent.state))) {
+        await this.shutdown(session); this.dispose(session);
+        signal?.throwIfAborted();
+        throw new Error('Parent or profile is stopping.');
       }
       // The finished record stays untouched (and resumable) unless the new one is saved.
       const { ended: _ended, cutOff: _cutOff, pausedOnClose: _pausedOnClose, ...rest } = run;
-      const cut = [...this.history.records.values()].filter(r => r.parentId === id && r.cutOff).map(r => r.id);
-      const prompt = cutOffChildren(text, cut);
+      const cut = [...this.history.records.values()].filter(r => r.parentId === id && r.cutOff);
+      const prompt = [cutOffChildren(text, cut.filter(r => !r.computer).map(r => r.id)),
+        ...cut.filter(r => r.computer).map(r => desktopInterrupted(r.id))].join('\n\n');
       const guidance: Guidance = { text: prompt, date: Date.now(), state: 'queued', from };
       const info: RunInfo = { ...rest, state: 'running', started: Date.now(), parentSession: this.options.parentSession ?? run.parentSession, guidance: [...run.guidance, guidance] };
       try {
@@ -1198,9 +1105,14 @@ export class Children {
       if (window && placement(window) === 'window') continue;
       if (run.parentId) {
         // Its parent was not cut off (it was paused, say) or could not be resumed: nobody else will mention it.
-        if (!this.history.records.get(run.parentId)?.cutOff && !this.running.has(run.parentId)) { orphans.push(`${run.id} (under ${run.parentId})`); drop(run); }
+        if (!this.history.records.get(run.parentId)?.cutOff && !this.running.has(run.parentId)) {
+          if (run.computer) lines.push(`Desktop task ${id} was cut off. Only its parent ${run.parentId} can resume it explicitly with tell.`);
+          else orphans.push(`${run.id} (under ${run.parentId})`);
+          drop(run);
+        }
         continue;
       }
+      if (run.computer) { lines.push(desktopInterrupted(id)); drop(run); continue; }
       try { await this.track(this.resume(id, RESTARTED)); resumed.push(id); }
       catch (error) {
         const still = current(id);

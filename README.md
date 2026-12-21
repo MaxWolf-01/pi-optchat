@@ -87,7 +87,7 @@ Compression and subagents make extra model requests with your provider credentia
 
 ## Settings
 
-`/optchat settings` opens this profile's settings. Each row shows its value and default, the selected row says what it does and when a change applies, and a change is saved right away to the profile's `config.json`. Defaults follow Victor's recipe, except Subagent levels, Previous exchange, Summary size tolerance and Turn refresh threshold.
+`/optchat settings` opens this profile's settings. Each row shows its value and default, the selected row says what it does and when a change applies, and a change is saved right away to the profile's `config.json`. Defaults follow Victor's recipe, except Subagent levels, Previous exchange, Computer use, Summary size tolerance and Turn refresh threshold.
 
 | Setting | Default | What it does |
 | --- | --- | --- |
@@ -98,6 +98,7 @@ Compression and subagents make extra model requests with your provider credentia
 | Group subagent reports | off | Off: each subagent reports as soon as it finishes (the recipe). On: the subagents started by one spawn report together, in one message once the last of them finishes. Applies to the next spawn. |
 | Previous exchange | on | Replays your last request and answer in full with the next turn. Off is the recipe. |
 | Previous exchange limit | 16 KB | A larger last exchange is left out. |
+| Computer use | off | Gives Main, connected windows and delegating subagents the `computer` tool when Cua Driver is available locally. |
 | Memory search | off | Gives the agent, and subagents started or resumed after the change, a `search` tool over your original messages. Off is the recipe: zoom and date only. Applies from the next turn. |
 | Summary size tolerance | 640 bytes | The compactor is always asked for 512-byte lines; a longer line up to this size is kept instead of retried. 512 is the recipe's strict rule. |
 | Turn refresh threshold | 30% | Once the current turn's verbatim messages pass this share of the model's context window, they move into memory and the turn goes on with a fresh window (see [Good to know](#good-to-know)). Type 30, 30% or 0.3. 0% is off, as in the recipe. Applies from the next call. |
@@ -123,6 +124,14 @@ Ask in plain words, for example: "Spawn an agent to investigate this repository 
 - **Restarts**: agents cut off by a close, crash or `/reload` resume when the profile next opens in interactive Pi, and the main agent is told which. Ones you stopped or paused stay stopped.
 
 More (MCP inheritance, per-task models, report formats, the "agents at work" status line, resume rules): [docs/subagents.md](docs/subagents.md).
+
+### Computer use
+
+Computer use is **off by default**. Enable it in `/optchat settings` (`computerUse: true`) and leave Pi’s built-in MCP extension enabled. Install the standalone [Cua Driver](https://github.com/trycua/cua) (tested with 0.82.1). On macOS, `cua-driver permissions status` checks Accessibility and Screen Recording; use `cua-driver permissions grant` to set them up. OptChat prefers CuaDriver.app in `/Applications` or `~/Applications`, then `~/.local/bin` and `PATH`. It checks readiness in the background at startup, then on subsequent turns (after 30 seconds if unavailable, one minute if ready). Delegating agents see the tool on the next turn after a successful check. OptChat opts out of Cua Driver telemetry for its readiness checks and MCP processes without changing your global preferences. No edits to `mcp.json` are needed. The `optchat_cua` server name is reserved for these tasks.
+
+Main, local connected windows and subagents below the delegation depth limit can delegate work in **your real local apps**. Screenshots and accessibility data can reach the computer agent’s model and its saved transcript. Each `computer` call takes one task with the same fields as a `spawn` task, including optional `cwd` (defaults to the current directory; `~` works). It gets the usual subagent file and shell tools, skills, extensions and `AGENTS.md`, plus Cua’s `apps`, `computer` and `browser` (isolated Chrome via CDP, when allowed by the driver policy). It cannot delegate. Actions run sequentially. Cua screenshots keep their native size so pixels match click coordinates; very large images may exceed your provider’s limits. Other tool images still use the normal resizing limits. Only one computer task can hold the desktop per OS user, even across profiles. Interrupt pauses it; Stop releases the desktop. `tell` resumes the same kind of agent. Desktop tasks never resume automatically after a restart.
+
+Turn **Computer use** off in `/optchat settings` (`computerUse: false`) to disable launches and resumes. In the profile's `config.json`, optional `computer` uses the same `{ provider, model, thinking }` shape as `subagent` and defaults to that choice. On Windows/Linux, OptChat inherits the driver’s environment and defaults unless you explicitly set `computerPermissionMode` (`standard`, `bounded` or `unrestricted`). OptChat passes an explicit preference as `CUA_DRIVER_PERMISSION_MODE` to the MCP process. Driver requirements still apply (e.g. a reviewed manifest for bounded mode). On macOS the shared CuaDriver.app daemon fixes its policy at startup: the profile cannot change it. OptChat closes its own MCP connection, never the shared daemon.
 
 ## Agents, usage and activity inspector
 
@@ -262,7 +271,8 @@ OptChat keeps the recipe's numbers: 512-byte lines, binary merges, the 128,000 �
 | Large messages | Returned whole, middle cut by the 30,000-character cap | `zoom(id, 1)` pages at 25,000 characters | Nothing cut out |
 | Long turns | No limit; a long turn can run out of window | Turn refresh at 30% of the window | Turns kept going past ~100K tokens (#146) |
 | Profiles, inspector, usage, import, connected windows | Not there | Added | |
-| Computer use, always-on hosting | In the recipe | Not done | |
+| Computer use | In the recipe | Opt-in | Local Cua Driver agent |
+| Always-on hosting | In the recipe | Not done | |
 
 ## Development
 

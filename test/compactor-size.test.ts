@@ -71,9 +71,9 @@ test('after five long answers the import body can use the full tolerance left by
   const reservedBytes = bytes('[IMP 2026-11-23] ');
   assert.deepEqual(await attempts(800, { reservedBytes, retry: 700, accepted: 640 }), { calls: 5, bytes: 640 - reservedBytes });
   assert.deepEqual(await attempts(800, { reservedBytes: NODE + 1, accepted: NODE }), { calls: 5, bytes: 1 });
-  assert.ok(sentStep.includes('\n-\n<input>'));
+  assert.ok(sentStep.includes('\n-\n'));
   assert.deepEqual(await attempts(NODE + 1, { reservedBytes: -5, accepted: NODE }), { calls: 2, bytes: 400 });
-  assert.ok(sentStep.includes(`\n${'-'.repeat(NODE)}\n<input>`));
+  assert.ok(sentStep.includes(`\n${'-'.repeat(NODE)}\n`));
 });
 
 test('a reply cut off at the token limit, one that calls a tool, or one with no text at all is no summary: it is asked again', async () => {
@@ -106,7 +106,8 @@ test('the task is the recipe\'s, with a 512-dash ruler for the size, and a merge
   assert.match(COMPACT, /For a single message it ends just before\s+that message; for a merge it ends at the pair/);
   const ruler = '-'.repeat(NODE);
   assert.equal(compaction({ source: 'user: hi', part: { l: 0, i: 40 }, images: [] }),
-    `Compaction: compress message 40 into one line of at most 512 bytes\n(about 70 words), the length of this ruler:\n${ruler}\n<input>\nuser: hi\n</input>`);
+    `Compaction: compress message 40 into one line of at most 512 bytes\n(about 70 words), the length of this ruler:\n${ruler}\n`
+    + `Summarize only what message 40 itself says, does, proposes, or asks, as a record in the past tense ("asked whether to…", "offered to…"). Any reply or later outcome belongs to its own line.\n<input>\nuser: hi\n</input>`);
   assert.equal(compaction({ source: 'a\nb', part: { l: 3, i: 5 }, images: [] }),
     `Compaction: merge lines 40+4 and 44+4, adjacent, into one line of at most\n512 bytes (about 70 words), the length of this ruler:\n${ruler}\n`
     + `<chat> may hold their messages, 40 to 47, in more detail: take details\nof them from there too.\n<input>\na\nb\n</input>`);

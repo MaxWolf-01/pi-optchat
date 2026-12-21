@@ -30,9 +30,13 @@ export const SETTINGS = {
   refreshAt: { kind: 'percent', label: 'Turn refresh threshold', default: 0.3, min: 0, max: 0.9,
     description: 'When a turn fills this share of the context window, it moves into memory and continues in a fresh window. 0%: off (Victor\'s recipe). OPTCHAT_REFRESH_AT overrides it.',
     applies: 'Applies from the next call and to new or resumed subagents.' },
-  computerUse: { kind: 'toggle', label: 'Computer use', default: false,
-    description: 'Let Main, windows and delegating subagents start local desktop tasks when Cua Driver is ready.',
+  computerUse: { kind: 'toggle', label: 'Computer use',
+    get default() { const value = process.env.OPTCHAT_COMPUTER_USE_DEFAULT; return value === '1' || value === 'true'; },
+    description: 'Let Main, windows and delegating subagents start desktop tasks when Cua Driver is ready.',
     applies: 'Applies from the next turn and to new or resumed computer tasks.' },
+  computerLocal: { kind: 'toggle', label: 'Allow on this computer', default: true,
+    description: 'When Computer use is on, allow access to this desktop. Turn this off to use only enabled remote desktops.',
+    applies: 'Applies from the next turn and to new or resumed local computer tasks.' },
 } as const;
 
 export type SettingKey = keyof typeof SETTINGS;
@@ -66,4 +70,7 @@ export function readSettings(value: Record<string, unknown>): Settings {
     return [key, raw];
   })) as Settings;
 }
-export const DEFAULT_SETTINGS = readSettings({});
+export const DEFAULT_SETTINGS = {
+  ...readSettings({}),
+  get computerUse() { return SETTINGS.computerUse.default; },
+};

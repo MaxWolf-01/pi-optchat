@@ -36,7 +36,7 @@ test('Linux and Windows use doctor --json and fail closed on errors or a timeout
   for (const os of ['linux', 'win32']) {
     const result = await probeComputer({ ...host, os, check: async (_, args) => {
       assert.deepEqual(args, ['doctor', '--json']);
-      return { ok: true };
+      return { ok: true, probes: [{ label: 'display server', status: 'ok' }] };
     } });
     assert.equal(result.ready, true);
     assert.equal(result.binary, join(host.home, '.local', 'bin', os === 'win32' ? 'cua-driver.exe' : 'cua-driver'));
@@ -45,6 +45,14 @@ test('Linux and Windows use doctor --json and fail closed on errors or a timeout
     const slow = await probeComputer({ ...host, os, check: async () => { throw new Error('timeout'); } });
     assert.equal(slow.ready, false);
     assert.equal(slow.issue, 'timeout');
+  }
+});
+
+test('Linux requires a successful display probe even when doctor reports overall success', async () => {
+  for (const probes of [undefined, [], [{ label: 'display server', status: 'warn' }]]) {
+    const status = await probeComputer({ ...host, os: 'linux', check: async () => ({ ok: true, probes }) });
+    assert.equal(status.ready, false);
+    assert.match(status.issue ?? '', /DISPLAY/);
   }
 });
 

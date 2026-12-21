@@ -8,7 +8,7 @@ import type { AgentMessage } from '@earendil-works/pi-agent-core';
 import type { Api, Model } from '@earendil-works/pi-ai';
 import { batchPeers, windowHandoff, cutOffChildren, RESTARTED } from './prompts.ts';
 import type { probeComputer } from './computer.ts';
-import { computerAvailability, computerTool, requireComputer, openComputerSession } from './computer-session.ts';
+import { computerAvailability, computerTool, requireComputer, openComputerSession, type ComputerTask } from './computer-session.ts';
 import { abortable, HOME_SPAWN, modelsTool, openSubagentSession, SPAWN, type ChildSession, type Task } from './child-session.ts';
 import { memoryTools } from './tools.ts';
 import { completeWindowTool } from './window-tools.ts';
@@ -58,18 +58,20 @@ export interface LiveRun {
   completeQueued?: boolean;
 }
 /** `parent`: its parent agent was stopped, or ended while it still worked. `pi`: Pi closed or reloaded while it was paused (working runs are cut off and resumed instead); a paused child whose parent still works gets `parent`, since close() stops that parent, which marks its descendants first. */
-type StopCause = 'user' | 'parent' | 'pi';
+type StopCause = 'user' | 'parent' | 'pi' | 'desktop';
 // Said plainly: the aborted request's own error names no cause and reads as a failure.
 const STOPPED: Record<StopCause, string> = {
   user: 'Stopped by the user. They ended it on purpose, so it did not fail: do not redo or delegate this task again unless they ask. Its chat is kept, so tell resumes it where it stopped.',
+  desktop: 'Stopped because the desktop lost its Home connection or computer use was disabled. It will not resume automatically.',
   parent: 'Stopped because its parent agent stopped or ended. Its chat is kept, so tell resumes it where it stopped.',
   pi: 'Stopped because Pi closed or reloaded while it waited for the user. It is not resumed on its own; its chat is kept, so tell resumes it where it stopped.',
 };
 const stoppedReport = (cause: StopCause, text = '') => `${STOPPED[cause]}${text ? `\n\nIts last message before the stop:\n${text}` : ''}`;
 interface Options { parentSession?: string; usage?: UsageLedger; createSession?: typeof createAgentSession;
   now?: () => number;
-  /** Only the local profile owner may launch desktop tasks. Workers inherit settings, not this capability. */
+  /** A worker may use its desktop only for the lifetime of a live Home grant. */
   allowComputer?: boolean;
+  desktopSignal?: AbortSignal;
   probeComputer?: typeof probeComputer;
   /** The profile's folder where the children's answers keep the subscription's limits (limits.ts): the headers of each, and the refusal one ends in. */
   limits?: string;
@@ -292,18 +294,58 @@ export class Children {
     return (await this.launch(tasks, cwd, signal, parentId, { connected })).ids;
   }
   refreshComputer() {
+    this.remote?.refreshComputers();
     this.desktopReady = computerAvailability(this.options.probeComputer, this.deferring.signal);
     return this.computerReady;
   }
   get computerReady() {
-    return !!this.options.allowComputer && this.settings.computerUse && new Set(this.options.builtins?.()).has('mcp') && this.desktopReady();
+    const { computerUse, computerLocal } = this.settings;
+    return !!this.options.allowComputer && computerUse && computerLocal && new Set(this.options.builtins?.()).has('mcp') && this.desktopReady();
   }
-  async computer(task: Task, cwd: string, signal?: AbortSignal, parentId?: string) {
+  get computerPolicy() {
+    const { computerUse, computer, computerPermissionMode } = this.settings;
+    return computerUse ? { computer, computerPermissionMode } : undefined;
+  }
+  get computerMachines() { return this.settings.computerUse ? this.remote?.computers ?? [] : []; }
+  private desktopStartup(signal?: AbortSignal) {
     this.checkComputer();
-    const paused = [...this.running.values()].find(({ info }) => info.computer && info.state === 'paused');
-    if (paused) throw new Error(`Desktop in use by paused run ${paused.info.id}; tell ${paused.info.id} or stop it.`);
-    const startup = signal ? AbortSignal.any([this.deferring.signal, signal]) : this.deferring.signal;
-    return (await this.launch([task], cwd, startup, parentId, { computer: true })).ids[0];
+    const signals = [this.deferring.signal];
+    if (this.options.desktopSignal) signals.push(this.options.desktopSignal);
+    if (signal) signals.push(signal);
+    return AbortSignal.any(signals);
+  }
+  private async launchView(signal?: AbortSignal) {
+    this.settling++;
+    try { return await this.memory.launch(signal); } finally { this.settling--; }
+  }
+  private delegatingParent(id?: string) {
+    if (!id) return;
+    const parent = this.parentRun(id);
+    if (parent?.state !== 'running') throw new Error('The parent is no longer running.');
+    if (parent.computer) throw new Error('Computer tasks cannot delegate.');
+    return parent;
+  }
+  async computer({ machine, ...task }: ComputerTask, cwd: string, signal?: AbortSignal, parentId?: string, root?: ResolvedRoot) {
+    if (machine !== undefined && machine !== '@local') {
+      const remote = this.remote;
+      const targets = this.computerMachines;
+      if (!remote || !targets.includes(machine)) throw new Error(`Computer use is not ready on ${machine}. Ready remote desktops: ${targets.join(', ') || 'none'}.`);
+      const id = randomUUID().slice(0, 8);
+      if (this.history.records.has(id)) throw new Error('Run ID collision. Retry computer.');
+      const context = this.context(await this.launchView(signal));
+      if (parentId && !this.delegatingParent(parentId)?.connected) throw new Error('Only Main and connected windows can target a machine.');
+      return remote.call(machine, { action: 'computer', task, id, parent: parentId, context }, signal);
+    }
+    try {
+      const startup = this.desktopStartup(signal);
+      const paused = [...this.running.values()].find(({ info }) => info.computer && info.state === 'paused');
+      if (paused) throw new Error(`Desktop in use by paused run ${paused.info.id}; tell ${paused.info.id} or stop it.`);
+      return (await this.launch([task], cwd, startup, parentId, { computer: true, root })).ids[0];
+    } catch (error) {
+      const targets = !parentId || this.parentRun(parentId)?.connected ? this.computerMachines : [];
+      if (!targets.length || signal?.aborted) throw error;
+      throw new Error(`Local desktop: ${error instanceof Error ? error.message : String(error)} Ready remote desktops (machine): ${targets.join(', ')}.`);
+    }
   }
   private adoption(ids: string[], caller?: string, homeOwner?: string) {
     return new Adoption(this.history, ids, caller, id => {
@@ -320,11 +362,8 @@ export class Children {
       if (parentId && !this.parentRun(parentId)?.connected) throw new Error('Only Main and connected windows can target a machine.');
       const ids = tasks.map(() => randomUUID().slice(0, 8));
       if (new Set(ids).size !== ids.length || ids.some(id => this.history.records.has(id))) throw new Error('Run ID collision. Retry spawn.');
-      this.settling++;
-      try {
-        const context = this.context(await this.memory.launch(signal));
-        return remote.call(machine, { action: 'spawn', ids, tasks, parent: parentId, adopt, context }, signal);
-      } finally { this.settling--; }
+      const context = this.context(await this.launchView(signal));
+      return remote.call(machine, { action: 'spawn', ids, tasks, parent: parentId, adopt, context }, signal);
     }
     const root = target;
     if (adopt) {
@@ -353,12 +392,8 @@ export class Children {
       runs.push({ ...task, model, thinking: task.thinking ?? profile.thinking });
     }
     if (this.closing) throw new Error('Profile is closing.');
-    this.settling++;
-    let view: string;
-    try { view = root ? root.context.view : await this.memory.launch(signal); } finally { this.settling--; }
-    const parent = parentId ? this.parentRun(parentId) : undefined;
-    if (parentId && (!parent || parent.state !== 'running')) throw new Error('The parent is no longer running.');
-    if (parent?.computer) throw new Error('Computer tasks cannot delegate.');
+    const view = root ? root.context.view : await this.launchView(signal);
+    const parent = this.delegatingParent(parentId);
     const depth = parent ? level(parent) + 1 : 1;
     const cancelled = () => this.closing || !!parent && (this.parentRun(parent.id)?.state !== 'running' || level(parent) + 1 !== depth);
     const { subagentLevels, maxAgents, groupReports } = this.settings;
@@ -431,7 +466,9 @@ export class Children {
     } finally { this.launching -= reserved; }
   }
   private checkComputer() {
-    requireComputer(this.options.allowComputer && this.settings.computerUse, this.options.builtins?.());
+    const { computerUse, computerLocal } = this.settings;
+    if (!computerLocal) throw new Error('Local computer use is turned off for this profile.');
+    requireComputer(this.options.allowComputer && computerUse, this.options.builtins?.());
   }
   /** New and resumed sessions have the same capabilities. Desktop tasks cannot delegate. */
   private async open(o: ChildSession & { computer?: boolean }) {
@@ -452,7 +489,8 @@ export class Children {
       peerOrWindow: connected ? completeWindowTool(async target => this.completeSelfWindow(id, target), true) : this.peersTool(id),
       computer: pi => {
         const sync = computerTool(pi, (task, cwd, signal) => this.computer(task, cwd, signal, id));
-        return () => sync(this.computerReady && level(this.parentRun(id) ?? o) < this.settings.subagentLevels);
+        return () => level(this.parentRun(id) ?? o) < this.settings.subagentLevels
+          ? sync(this.computerReady, connected ? this.computerMachines : undefined) : sync(false);
       },
       waitForSibling: async signal => {
         const live = this.running.get(id), primed = live?.primed;
@@ -954,7 +992,7 @@ export class Children {
     return 'Message queued for the next tool boundary.';
   }
   /** The user's message to a finished subagent from another app (pi-optchat/files' attachAgent): it resumes as a tell from the main agent would, but the message is the user's. */
-  resumeByUser(id: string, message: string) { return this.track(this.resume(id, message, { from: 'user' })); }
+  resumeByUser(id: string, message: string, signal?: AbortSignal) { return this.track(this.resume(id, message, { from: 'user', signal })); }
   /**
    * The user's Ctrl+C, never destructive: aborts the current step. With guidance queued, the run continues at once with it;
    * with none, it pauses until the next message (from the user or a tell). Only stop() ends a run.
@@ -1028,13 +1066,10 @@ export class Children {
     if (!text) throw new Error('Message is empty.');
     if (run.machine && this.remote && from === 'user') {
       if (run.parentId) throw new Error(`Only ${id}'s parent ${run.parentId} can resume it.`);
-      return this.remote.call(run.machine, { action: 'resume', id, message, context: await this.remoteContext() });
+      return this.remote.call(run.machine, { action: 'resume', id, message, context: await this.remoteContext() }, signal);
     }
     requireLocal(run);
-    if (run.computer) {
-      this.checkComputer();
-      signal = signal ? AbortSignal.any([this.deferring.signal, signal]) : this.deferring.signal;
-    }
+    if (run.computer) signal = this.desktopStartup(signal);
     if (run.connected) throw new Error(`${id} was a connected conversation with the user. It has ended and its handoff was delivered, so it cannot be resumed. Spawn a new subagent instead.`);
     if (!['completed', 'failed', 'stopped', 'interrupted'].includes(run.state) || this.resuming.has(id)) throw new Error(`${id} is still finishing. Its report will arrive on its own.`);
     if (run.parentId !== caller) {

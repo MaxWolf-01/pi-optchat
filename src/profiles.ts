@@ -33,6 +33,7 @@ export const defaults: ProfileConfig = {
   compactor: { provider: 'anthropic', model: 'claude-sonnet-5-5', thinking: 'medium' },
   subagent: { provider: 'anthropic', model: 'claude-opus-5-5', thinking: 'high' },
   ...DEFAULT_SETTINGS,
+  get computerUse() { return DEFAULT_SETTINGS.computerUse; },
 };
 const PROFILE_NAME = /^[a-z0-9][a-z0-9_-]{0,63}$/;
 /** `home` is OptChat's data directory, `dataHome()` unless a host passes its own. */
@@ -69,7 +70,8 @@ export function createProfile(name: string, home = dataHome()) {
   // profile overwritten or removed by this attempt's cleanup.
   mkdirSync(dir, { mode: 0o700 });
   try {
-    saveConfig(dir, defaults);
+    // An unset choice follows the host. Never turn a launch default into a profile preference.
+    saveConfig(dir, { ...defaults, computerUse: undefined });
     atomicWrite(join(dir, 'AGENTS.md'), `# ${name}\n\nThis is the ${name} profile.\nAdd your personal instructions here.\n`);
   } catch (error) {
     try { rmSync(dir, { recursive: true, force: true, maxRetries: 3 }); }
@@ -77,12 +79,13 @@ export function createProfile(name: string, home = dataHome()) {
     throw error;
   }
 }
-export function saveConfig(dir: string, config: ProfileConfig) { atomicWrite(join(dir, 'config.json'), JSON.stringify(config, null, 2) + '\n'); }
+export function saveConfig(dir: string, config: Omit<ProfileConfig, 'computerUse'> & { computerUse?: boolean }) { atomicWrite(join(dir, 'config.json'), JSON.stringify(config, null, 2) + '\n'); }
 /** Saves a change and applies it to `config`, the object a running Pi reads its settings from; throws if it can't be written. */
 export function applyConfig(dir: string, config: ProfileConfig, patch: ConfigPatch | Partial<ProfileConfig>) {
-  const update = changes(patch);
-  saveConfig(dir, { ...config, ...update });
-  Object.assign(config, update);
+  // Patch the saved keys, not the effective settings: even the first automatic main-model save
+  // must leave an inherited computerUse unset.
+  patchConfigFile(dir, patch);
+  Object.assign(config, changes(patch));
 }
 export function isModelChoice(value: unknown): value is ModelChoice {
   return record(value) && typeof value.provider === 'string' && value.provider.length > 0
@@ -126,8 +129,8 @@ export function checkPatch(patch: unknown): asserts patch is ConfigPatch {
     if (problem) throw new Error(problem);
   }
 }
-/** A change to config.json while no Pi holds the profile (call only under its lock). Keys this copy doesn't know stay as they are. */
-export function patchConfigFile(dir: string, patch: ConfigPatch) {
+/** Change config.json under the profile lock. Keys this copy doesn't know stay as they are. */
+export function patchConfigFile(dir: string, patch: ConfigPatch | Partial<ProfileConfig>) {
   const raw: unknown = JSON.parse(readFileSync(join(dir, 'config.json'), 'utf8'));
   if (!record(raw)) throw new Error(`Invalid profile config: ${dir}/config.json`);
   const next = { ...raw, ...changes(patch) }, config = parseConfig(dir, next);

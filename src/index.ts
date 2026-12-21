@@ -314,7 +314,7 @@ export default function optchat(pi: ExtensionAPI) {
       reports.recover(memory);
       rememberProfile(name);
       active = { name, session: sessionId, dir, config, memory, inbox, reports, children, usage, unlock }; fault = undefined; idle = () => ctx.isIdle();
-      syncComputer(children.computerReady);
+      syncComputer(children.computerReady, children.computerMachines);
       await restoreMain(ctx, active);
       if (ctx.mode === 'tui') unmountNavigation = mountNavigation(ctx, children, memory, shortcut, page => { void inspect(ctx, page); });
       // A one-shot run (`pi -p`, JSON) exits after its own prompt, which would end every conversation connected to it.
@@ -531,7 +531,7 @@ export default function optchat(pi: ExtensionAPI) {
   pi.on('before_agent_start', async (event, ctx) => {
     if (active || rpcWindow) windowTools(ctx, event.systemPromptOptions.appendSystemPrompt, !!rpcWindow);
     if (rpcWindow) { await rpcWindow.beforeRun(event, syncSpawn, syncComputer); return; }
-    const desktop = syncComputer(!!active?.children.computerReady);
+    const desktop = syncComputer(!!active?.children.computerReady, active?.children.computerMachines);
     if (!active) return; // Plain Pi run: leave Pi's own prompt untouched.
     const a = active;
     flush(); run = []; logged = 0; keep = 0; view = undefined; runStarted = true; wake = event.messageType === 'custom';
@@ -670,8 +670,12 @@ export default function optchat(pi: ExtensionAPI) {
     const tools = pi.getActiveTools();
     if (tools.includes('search') !== memorySearch) pi.setActiveTools(memorySearch ? [...tools, 'search'] : tools.filter(name => name !== 'search'));
   };
-  const syncComputer = computerTool(pi, (task, cwd, signal) => rpcWindow
-    ? rpcWindow.delegate('computer', JSON.stringify(task), signal) : required().children.computer(task, cwd, signal));
+  const syncComputer = computerTool(pi, (task, cwd, signal) => {
+    if (!rpcWindow) return required().children.computer(task, cwd, signal);
+    const { machine, ...local } = task;
+    return machine === undefined || machine === '@local' ? rpcWindow.delegate('computer', JSON.stringify(local), signal)
+      : rpcWindow.delegate('computer-machine', JSON.stringify(task), signal);
+  });
   const windowTools = registerWindowTools(pi, id => required().children.queueWindowCompletion(id));
   const syncSpawn = registerSpawn(pi, { label: 'Spawn background agents',
     description: 'Start background subagents, returning IDs immediately. Use only when the user asks. Give each task the cwd of the project it works on, so the subagent starts there with that project\'s AGENTS.md. Leave a task\'s model unset for the profile\'s default; name one only when the user asks, with an id from models(). Each receives the current memory view and read-only zoom/date. Whether children may delegate further, and how many agents may run at once, is set per profile. Completion reports arrive automatically; never poll or sleep waiting for them.',
@@ -718,7 +722,8 @@ export default function optchat(pi: ExtensionAPI) {
     const a = required();
     for (const role of ['compactor', 'subagent', 'computer'] as const) if (patch[role]) checkModel(ctx, role, patch[role]);
     applyConfig(a.dir, a.config, patch);
-    if ('computerUse' in patch || 'computerPermissionMode' in patch) a.children.refreshComputer();
+    if ('computerUse' in patch || 'computerLocal' in patch) a.children.refreshComputer();
+    else if ('computer' in patch || 'computerPermissionMode' in patch) a.children.remote?.refreshComputers();
   };
   /** Another app's import, through the profile socket: what /optchat import does, with the app's choices instead of the pickers. */
   const importFromApp = async (ctx: ExtensionContext, action: ImportAction, text: string) => {

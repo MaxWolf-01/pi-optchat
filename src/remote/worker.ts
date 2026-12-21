@@ -3,6 +3,7 @@ import { homedir } from 'node:os';
 import type { Socket } from 'node:net';
 import { join } from 'node:path';
 import type { AssistantMessage } from '@earendil-works/pi-ai';
+import type { probeComputer } from '../computer.ts';
 import type { ModelRegistry } from '@earendil-works/pi-coding-agent';
 import { isActiveRun, type RunInfo } from '../run-record.ts';
 import { Children, taskDirectory } from '../agents.ts';
@@ -17,7 +18,7 @@ import { atomicWrite } from '../store.ts';
 import { streamTranscript } from './transcripts.ts';
 import { reportReceipt } from '../pending-reports.ts';
 import { Outbox } from './outbox.ts';
-import { REMOTE_PROTOCOL, contextHash, drain, listen, receive, runDigest, send, type Context, type Operation, type Reply, type Result, type Request, type ToHome, type ToWorker } from './protocol.ts';
+import { REMOTE_PROTOCOL, contextHash, drain, listen, receive, runDigest, send, usesDesktop, type Context, type DesktopPolicy, type Operation, type Reply, type Result, type Request, type ToHome, type ToWorker } from './protocol.ts';
 
 // Home retries within minutes. Keep a full day of receipts, including uncertain operations across worker restarts.
 const DAY = 86_400_000;
@@ -64,7 +65,7 @@ async function execute(dir: string, { opId, operation }: Request, perform: (op: 
 
 export const OFFLINE = 'The main agent may be offline. Continue independently where possible. Your updates and final report will be delivered on reconnect; do not wait for a prompt reply.';
 
-type WorkerOptions = { builtins?: () => Iterable<string>; noticeMs?: number; shutdown?: () => void; idleMs?: number };
+type WorkerOptions = { probeComputer?: typeof probeComputer; builtins?: () => Iterable<string>; noticeMs?: number; shutdown?: () => void; idleMs?: number };
 
 /** A worker owns only its workspace. Its Pi RPC process and children outlive any number of app connections. */
 export async function serveWorker(dir: string, cwd: string, registry: ModelRegistry, warn: (text: string) => void,
@@ -82,7 +83,7 @@ export async function serveWorker(dir: string, cwd: string, registry: ModelRegis
 }
 
 function openWorker(dir: string, cwd: string, registry: ModelRegistry, warn: (text: string) => void,
-  { builtins, noticeMs = 180_000, shutdown, idleMs = 600_000 }: WorkerOptions) {
+  { builtins, probeComputer, noticeMs = 180_000, shutdown, idleMs = 600_000 }: WorkerOptions) {
   pruneReceipts(dir, warn);
   let link: Socket | undefined, timer: NodeJS.Timeout | undefined, closing = false;
   const publish = (frame: ToHome) => { if (link) send(link, frame); };
@@ -106,14 +107,34 @@ function openWorker(dir: string, cwd: string, registry: ModelRegistry, warn: (te
   const usage = new UsageLedger(dir);
   const account = (message: AssistantMessage) => usage.compression(message, 'compactor', context?.session ?? '');
   const parent = (id: string) => children.history.records.get(id)?.homeWindow;
+  let desktop: { policy: DesktopPolicy; controller: AbortController } | undefined;
   const children: Children = new Children(memory, registry, () => context?.choice ?? defaults.subagent, () => context?.instructions ?? '',
     async (text, { count, quiet, once } = {}) => outbox.record({ text, count, quiet, id: once ? reportReceipt({ text }) : undefined }), warn, dir, {
       summarizeHandoff: createHandoffSummarizer(registry, compactor, account, undefined, dir),
       get parentSession() { return context?.session; },
-      builtins, settings: () => context?.settings ?? defaults,
+      builtins, probeComputer,
+      get allowComputer() { return !!desktop; },
+      get desktopSignal() { return desktop?.controller.signal; },
+      // computerLocal is Home's preference. This machine is authorized by the live grant instead.
+      settings: () => ({ ...(context?.settings ?? defaults), computerUse: !!desktop, computerLocal: true,
+        computer: desktop?.policy.computer, computerPermissionMode: desktop?.policy.computerPermissionMode }),
       hold: (key, texts, id, member) => outbox.hold(key, texts.length && member ? { id, parent: parent(member), text: texts.join('\n\n'), count: texts.length } : undefined),
       rootReport: (id, report, batch) => outbox.record({ ...report, parent: parent(id) }, batch),
     });
+  // Never inherit desktop access from context.json. A new Home, even on the same workspace,
+  // needs its own grant. Abort in-flight MCP startup as well as running and paused sessions.
+  function setDesktop(policy?: DesktopPolicy) {
+    if (policy) {
+      if (desktop) desktop.policy = policy;
+      else {
+        desktop = { policy, controller: new AbortController() };
+        children.refreshComputer();
+      }
+    } else if (desktop) {
+      desktop.controller.abort(); desktop = undefined;
+      for (const id of children.ids) if (children.live(id)?.info.computer) void children.stop(id, 'desktop').catch(error => warn(String(error)));
+    }
+  }
   children.recoverWorkerReports();
   children.history.onSave = run => { if (link) send(link, { kind: 'run', run: projection(run) }); };
   children.history.onRemove = id => publish({ kind: 'deleted', id });
@@ -137,7 +158,10 @@ function openWorker(dir: string, cwd: string, registry: ModelRegistry, warn: (te
     holds++; checkExit();
     return () => { holds--; checkExit(); };
   }
-  const idle = () => !children.active && outbox.empty;
+  // A cancelled launch can finish without ever saving a run. Home still needs the idle edge
+  // after the command to know there's no outstanding work on this link.
+  let commands = 0;
+  const idle = () => !commands && !children.active && outbox.empty;
   let lastIdle = idle();
   function activity() {
     checkExit();
@@ -152,9 +176,15 @@ function openWorker(dir: string, cwd: string, registry: ModelRegistry, warn: (te
       for (const run of children.working) if (!run.connected && !run.parentId && run.state !== 'stopping') void children.tell(run.id, OFFLINE).catch(error => warn(String(error)));
     }, noticeMs).unref();
   }
-  async function perform(op: Operation, directory: string) {
+  async function perform(op: Operation, directory: string, signal?: AbortSignal) {
+    signal?.throwIfAborted();
     if ('context' in op && op.context) seed(op.context);
     switch (op.action) {
+      case 'computer': {
+        if (!context) throw new Error('Missing worker context.');
+        if (!/^[a-f0-9]{8}$/.test(op.id) || children.history.records.has(op.id)) throw new Error('Invalid or duplicate remote run ID.');
+        return children.computer(op.task, directory, signal, undefined, { context, ids: [op.id], parent: op.parent });
+      }
       case 'spawn': {
         const effective = op.context ?? context;
         if (!effective) throw new Error('Missing worker context.');
@@ -174,9 +204,9 @@ function openWorker(dir: string, cwd: string, registry: ModelRegistry, warn: (te
         }
         return result;
       }
-      case 'tell': return children.tell(op.id, op.message, op.source);
+      case 'tell': return children.tell(op.id, op.message, op.source, undefined, signal);
       case 'interrupt': return children.interrupt(op.id, 'started');
-      case 'resume': return children.resumeByUser(op.id, op.message);
+      case 'resume': return children.resumeByUser(op.id, op.message, signal);
       // A synchronous refusal wins; don't serialize unrelated work behind a tool ignoring its abort.
       case 'stop': {
         const stopping = children.stop(op.id);
@@ -199,6 +229,7 @@ function openWorker(dir: string, cwd: string, registry: ModelRegistry, warn: (te
     .catch(error => warn(`Could not resume remote agents: ${String(error)}`)).finally(keepAlive());
   function accept(socket: Socket) {
     let directory = cwd;
+    const cancellable = new Map<string, AbortController>();
     receive<ToWorker>(socket, async frame => {
       if (closing) { socket.destroy(); return; }
       if (frame.kind === 'hello') {
@@ -207,8 +238,8 @@ function openWorker(dir: string, cwd: string, registry: ModelRegistry, warn: (te
         directory = frame.cwd === undefined ? cwd : taskDirectory(homedir(), frame.cwd);
         // Liveness probes and failed handshakes are not a Home connection.
         socket.once('close', keepAlive());
-        socket.once('close', () => { if (socket === link) { link = undefined; disconnected(); } });
-        link?.destroy(); link = socket; clearTimeout(timer); timer = undefined;
+        socket.once('close', () => { if (socket === link) { link = undefined; setDesktop(); disconnected(); } });
+        setDesktop(); link?.destroy(); link = socket; clearTimeout(timer); timer = undefined;
         syncing = true;
         try {
           // Queue run IDs in priority order (active/transferable first), then look up and project fresh
@@ -234,10 +265,12 @@ function openWorker(dir: string, cwd: string, registry: ModelRegistry, warn: (te
           }
         } finally { if (link === socket) syncing = false; }
         lastIdle = idle();
-        publish({ kind: 'ready', ids: [...children.history.records.keys()], idle: lastIdle, contextHash: currentContextHash });
+        publish({ kind: 'ready', computer: true, ids: [...children.history.records.keys()], idle: lastIdle, contextHash: currentContextHash });
         outbox.replay(); return;
       }
       if (link !== socket) throw new Error('Worker handshake required.');
+      if (frame.kind === 'desktop') { setDesktop(frame.policy); return; }
+      if (frame.kind === 'cancel-computer') { cancellable.get(frame.opId)?.abort(); return; }
       if (frame.kind === 'ack') { outbox.ack(frame.seq); return; }
       if (frame.kind === 'pull') { void streamTranscript(socket, frame.id, () => children.history.records.get(frame.id)); return; }
       if (frame.kind === 'release') {
@@ -250,13 +283,21 @@ function openWorker(dir: string, cwd: string, registry: ModelRegistry, warn: (te
         return;
       }
       if (frame.kind !== 'request') throw new Error('Unknown worker request.');
+      const request = usesDesktop(frame.operation, children.history.records) ? new AbortController() : undefined;
+      if (request) cancellable.set(frame.opId, request);
+      const signal = request && AbortSignal.any([request.signal, desktop?.controller.signal ?? AbortSignal.abort()]);
       const run = async () => {
-        const reply = await execute(dir, frame, op => perform(op, directory));
-        send(socket, { ...reply, contextHash: currentContextHash }); activity(); disconnected();
+        const reply = await execute(dir, frame, operation => perform(operation, directory, signal));
+        cancellable.delete(frame.opId);
+        send(socket, { ...reply, contextHash: currentContextHash }); disconnected();
       };
       const fail = (error: unknown) => { warn(String(error)); socket.destroy(); };
       if (frame.operation.action === 'zoom') void run().catch(fail);
-      else queue = queue.then(run).catch(fail).finally(keepAlive());
+      else {
+        const release = keepAlive();
+        commands++; activity();
+        queue = queue.then(run).catch(fail).finally(() => { commands--; release(); activity(); });
+      }
     }, warn);
   }
   const prune = setInterval(() => pruneReceipts(dir, warn), DAY).unref();

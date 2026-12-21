@@ -114,7 +114,7 @@ class ModelStep extends Container {
 
 /** Saves a change to the profile config and applies it in memory; returns the reason if it couldn't be written. */
 function update(o: Options, patch: Partial<ProfileConfig>) {
-  try { applyConfig(o.dir, o.config, patch); if ('computerUse' in patch) o.refreshComputer?.(); }
+  try { applyConfig(o.dir, o.config, patch); if ('computerUse' in patch || 'computerLocal' in patch) o.refreshComputer?.(); }
   catch (error) { return `Could not save: ${error instanceof Error ? error.message : String(error)}`; }
   return undefined;
 }

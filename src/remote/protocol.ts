@@ -5,23 +5,28 @@ import type { Task } from '../agents.ts';
 import type { PageRequest } from '../core/tools.ts';
 import type { Report } from '../pending-reports.ts';
 import type { ChildReport } from '../report-batch.ts';
-import { bindSocket, profileSocket, type ModelChoice } from '../profiles.ts';
+import { bindSocket, profileSocket, type ModelChoice, type ProfileConfig } from '../profiles.ts';
 import type { RunInfo } from '../run-record.ts';
 import type { Settings } from '../settings.ts';
 
 import { REMOTE_PROTOCOL, type Announcement, type CatalogEvent } from './catalog.ts';
 export { REMOTE_PROTOCOL, type Announcement, type CatalogEvent };
 
-export type Context = { view: string; generation?: string; instructions: string; choice: ModelChoice; settings: Settings & { compactor?: ModelChoice }; session: string };
+export type DesktopPolicy = Pick<ProfileConfig, 'computer' | 'computerPermissionMode'>;
+export type Context = { view: string; generation?: string; instructions: string; choice: ModelChoice; settings: Settings & DesktopPolicy & { compactor?: ModelChoice }; session: string };
 export type Root = { ids: string[]; parent?: string; context?: Context };
 export type ResolvedRoot = { ids: string[]; parent?: string; context: Context };
 export type Operation =
+  | { action: 'computer'; task: Task; id: string; parent?: string; context?: Context }
   | ({ action: 'spawn'; tasks: Task[]; adopt?: string[] } & Root)
   | ({ action: 'adopt'; ids: string[]; context?: Context } & ({ homeWindow: string } | { window: string; message: string }))
   | { action: 'tell'; id: string; message: string; source: 'manager' | 'user'; context?: Context }
   | { action: 'resume'; id: string; message: string; context?: Context }
   | { action: 'stop' | 'delete' | 'interrupt'; id: string }
   | { action: 'zoom'; id: string; page: PageRequest };
+/** Only work that can start or continue a desktop needs a live, non-replayable request. */
+export const usesDesktop = (op: Operation, records: ReadonlyMap<string, RunInfo>) => op.action === 'computer'
+  || (op.action === 'tell' || op.action === 'resume') && records.get(op.id)?.computer === true;
 export type Request = { kind: 'request'; opId: string; operation: Operation };
 /** An adoption notice may contain results the worker detached before Main could notify its window. */
 export type Result = { text: string; held?: ChildReport[] };
@@ -29,10 +34,11 @@ export type Reply = { kind: 'reply'; opId: string; contextHash?: string } & (Res
 export type Event = Report & { seq: number; id: string; parent?: string; user?: boolean };
 export type Transcript = { kind: 'transcript'; id: string; data?: string; error?: string };
 export type ToWorker = Request | { kind: 'pull'; id: string }
+  | { kind: 'desktop'; policy?: DesktopPolicy } | { kind: 'cancel-computer'; opId: string }
   | { kind: 'hello'; version: typeof REMOTE_PROTOCOL; cwd?: string; context?: Context; known?: Record<string, string> }
   | { kind: 'ack'; seq: number } | { kind: 'release'; id: string; window: string; rollback?: boolean };
 export type ToHome = Reply | Transcript | { kind: 'event'; event: Event } | { kind: 'run'; run: RunInfo }
-  | { kind: 'deleted'; id: string } | { kind: 'ready'; ids: string[]; idle: boolean; contextHash?: string } | { kind: 'idle'; idle: boolean };
+  | { kind: 'deleted'; id: string } | { kind: 'ready'; computer?: boolean; ids: string[]; idle: boolean; contextHash?: string } | { kind: 'idle'; idle: boolean };
 
 export function contextHash(context: Context): string {
   return createHash('sha256').update(JSON.stringify(context)).digest('hex');

@@ -66,6 +66,11 @@ export async function probeComputer({ os, home, path, executable, check }: Compu
   try {
     if (!mac) {
       const report = await check(binary, ['doctor', '--json'], signal);
+      // Doctor treats a headless Linux session as a warning, even though it cannot drive windows.
+      if (os === 'linux' && !(record(report) && Array.isArray(report.probes)
+        && report.probes.some(p => record(p) && p.label === 'display server' && p.status === 'ok'))) {
+        return { ...found, ready: false, issue: 'Cua Driver needs a working display server. Check DISPLAY or WAYLAND_DISPLAY in this session.' };
+      }
       if (record(report) && report.ok === true) return { ...found, ready: true };
       return { ...found, ready: false, issue: 'Run cua-driver doctor to check this desktop.' };
     }

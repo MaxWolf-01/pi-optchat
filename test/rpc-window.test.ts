@@ -12,7 +12,8 @@ import { Memory } from '../src/memory.ts';
 import { serveWindows } from '../src/window-bridge.ts';
 import { fakeDriver, probeDriver } from './fixtures/cua.ts';
 import { record } from '../src/core/cache.ts';
-import { RemoteHome } from '../src/remote/home.ts';
+import { serveWorker } from '../src/remote/worker.ts';
+import { RemoteHome, serveHome } from '../src/remote/home.ts';
 import { createProfile, loadConfig, lockProfile, profilePath, profileSocket, saveConfig } from '../src/profiles.ts';
 import { textContent } from '../src/transcript.ts';
 import { ROLE_STATUS, type Role } from '../src/rpc-window.ts';
@@ -567,6 +568,48 @@ test('an RPC window delegates computer through its owner, then hands the live ta
   } finally { held.resolve('done'); await window.close(); await close(); await f.close(); }
 });
 
+test('an RPC window targets a remote computer through Home; the worker window can use that same desktop', async () => {
+  const held = Promise.withResolvers<string>();
+  const f = await desktopOwner();
+  f.config.computerLocal = false;
+  // A standalone Pi joining an app-owned profile may read a different host default.
+  saveConfig(f.dir, { ...f.config, computerUse: undefined });
+  const closeWindows = await serveWindows(f.dir, f.children, () => true, async () => {});
+  const closeHome = await serveHome(f.dir, f.children, () => true, assert.fail);
+  const workspace = mkdtempSync(join(root, 'desktop-'));
+  fakeDriver(workspace);
+  const runtime = await ModelRuntime.create({ authPath: join(workspace, 'auth.json'), modelsPath: null, modelsStorePath: join(workspace, 'models.json'), refreshOnCreate: false });
+  runtime.registerProvider('fixture', fixtureProvider([], request => request.endsWith('desktop work') ? held.promise : undefined));
+  const worker = await serveWorker(workspace, workspace, new ModelRegistry(runtime), assert.fail, { builtins: () => ['mcp'], probeComputer: probeDriver });
+  const catalog = createConnection(profileSocket(f.dir, 'remote'));
+  const home = createConnection(profileSocket(f.dir, 'remote')), satellite = createConnection(profileSocket(workspace, 'remote'));
+  const window = await rpc(f.name, 'join');
+  try {
+    catalog.write('{"kind":"machines","machines":["lab"],"computers":["lab"]}\n');
+    home.write('{"kind":"link","machine":"lab"}\n');
+    home.pipe(satellite).pipe(home);
+    await until(() => worker.children.computerReady);
+    assert.match(await window.ask('CALL computer {"task":"desktop work","machine":"lab"}') ?? '', /Started:/);
+    assert.match(window.sent[0].system, /Remote desktops.*lab/);
+    const [child] = f.children.history.list().filter(run => run.computer);
+    const role = window.role(); assert.ok(role?.role === 'window');
+    assert.equal(child.parentId, role.id);
+    assert.equal(child.cwd, workspace);
+    held.resolve('verified remote');
+    await until(() => window.sent.some(s => s.last.startsWith(`[${child.id}] verified remote`)));
+    const remote = await rpc('display', undefined, 'rpc', true, undefined, { workerWindow: workspace });
+    try {
+      assert.match(await remote.ask('CALL computer {"task":"wrong desktop","machine":"other"}') ?? '', /only use their own desktop/);
+      const task = { task: 'worker window desktop', cwd: workspace };
+      assert.match(await remote.ask(`CALL computer ${JSON.stringify(task)}`) ?? '', /Started:/);
+      await until(() => remote.sent.some(s => s.last.includes('] Reply:') && s.last.includes(task.task)));
+    } finally { await remote.close(); }
+  } finally {
+    held.resolve('done'); await window.close(); catalog.destroy(); home.destroy(); satellite.destroy();
+    await worker.close(); await closeHome(); await closeWindows(); await f.close();
+  }
+});
+
 test('a restarted parent gets a desktop interruption notice, never an automatic desktop resume', async () => {
   const held = Promise.withResolvers<string>();
   const f = await desktopOwner(request => request.endsWith('coordinate') ? 'CALL computer {"task":"desktop work"}'
@@ -660,10 +703,14 @@ test('turning computer use off during MCP startup prevents the pending task from
   } finally { await f.close(); }
 });
 
-test('Main and both kinds of connected windows advertise remote spawn only while machines are attached', async t => {
+test('Main and both kinds of connected windows adapt spawn and computer when machines change', async t => {
   let machines: string[] = [];
   t.mock.getter(RemoteHome.prototype, 'machines', () => machines);
-  const name = profile(), owner = await rpc(name), window = await rpc(name);
+  t.mock.getter(RemoteHome.prototype, 'computers', () => machines);
+  t.mock.getter(Children.prototype, 'computerReady', () => false);
+  const name = profile();
+  await updateConfig(profilePath(name), { computerUse: true });
+  const owner = await rpc(name), window = await rpc(name);
   const terminal = await connectWindow(profilePath(name), () => {}, () => {});
   try {
     const turns = [
@@ -688,7 +735,11 @@ test('Main and both kinds of connected windows advertise remote spawn only while
         const spawn = getCurrentTools(messages).find(tool => tool.name === 'spawn');
         assert.ok(spawn && record(spawn.parameters) && record(spawn.parameters.properties), `no spawn in ${chat} on turn ${turn}`);
         assert.equal(Object.hasOwn(spawn.parameters.properties, 'machine'), !!names.length, `${chat} schema on turn ${turn}`);
+        const desktop = getCurrentTools(messages).find(tool => tool.name === 'computer');
+        if (names.length) assert.ok(desktop && record(desktop.parameters) && record(desktop.parameters.properties) && desktop.parameters.properties.machine);
+        else assert.equal(desktop, undefined);
         const prompt = getCurrentSystemPrompt(messages);
+        assert.equal(prompt.includes('Only remote desktops'), !!names.length, `${chat} desktop on turn ${turn}`);
         assert.equal(prompt.includes('Remote machines attached'), !!names.length, `${chat} prompt on turn ${turn}`);
         assert.equal(prompt.includes('orchestrate its own subagents'), nested, `${chat} nesting on turn ${turn}`);
         assert.equal(prompt.includes('report back on reconnect'), !!names.length && !nested, `${chat} single level on turn ${turn}`);

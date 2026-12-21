@@ -13,7 +13,8 @@ import { alive, CUT_OFF } from '../src/runs.ts';
 import { lockDesktop } from '../src/computer.ts';
 import { runDigest } from '../src/remote/protocol.ts';
 import { Memory } from '../src/memory.ts';
-import { createProfile, defaults, loadConfig, profilePath, saveConfig, type ProfileConfig } from '../src/profiles.ts';
+import { applyConfig, createProfile, defaults, loadConfig, profilePath, saveConfig, type ProfileConfig } from '../src/profiles.ts';
+import { DEFAULT_SETTINGS } from '../src/settings.ts';
 import { settingsPage } from '../src/settings-page.ts';
 import { updateConfig } from '../src/files.ts';
 import { COMPACT, SEARCH_DOC } from '../src/core/prompts.ts';
@@ -57,6 +58,37 @@ async function children(dir: string, settings?: () => Partial<ProfileConfig>) {
     { settings, createSession: options => createAgentSession({ ...options, modelRuntime: runtime }) });
   return { children: made, releases, close: async () => { for (const release of releases.values()) release(); await made.close(); await memory.close(); } };
 }
+
+test('computer use follows the host across unrelated writes until the profile makes an explicit choice', async () => {
+  const home = mkdtempSync(join(tmpdir(), 'optchat-host-')), dir = profilePath('demo', home);
+  const previous = process.env.OPTCHAT_COMPUTER_USE_DEFAULT;
+  try {
+    process.env.OPTCHAT_COMPUTER_USE_DEFAULT = '1';
+    createProfile('demo', home);
+    const config = loadConfig(dir);
+    assert.equal(DEFAULT_SETTINGS.computerUse, true);
+    assert.equal(defaults.computerUse, true);
+    assert.equal(config.computerUse, true);
+    assert.equal(config.computerLocal, true);
+    applyConfig(dir, config, { main: model });
+    await updateConfig(dir, { computerLocal: false });
+    delete process.env.OPTCHAT_COMPUTER_USE_DEFAULT;
+    assert.equal(defaults.computerUse, false);
+    assert.equal(loadConfig(dir).computerUse, false);
+    assert.equal(loadConfig(dir).computerLocal, false);
+    process.env.OPTCHAT_COMPUTER_USE_DEFAULT = 'true';
+    assert.equal(loadConfig(dir).computerUse, true);
+    await updateConfig(dir, { computerUse: false });
+    assert.equal(loadConfig(dir).computerUse, false);
+    applyConfig(dir, loadConfig(dir), { computerUse: true });
+    process.env.OPTCHAT_COMPUTER_USE_DEFAULT = '0';
+    assert.equal(loadConfig(dir).computerUse, true);
+  } finally {
+    if (previous === undefined) delete process.env.OPTCHAT_COMPUTER_USE_DEFAULT;
+    else process.env.OPTCHAT_COMPUTER_USE_DEFAULT = previous;
+    removeDir(home);
+  }
+});
 
 test('a config.json from before settings existed loads with the defaults, and settings round-trip', async () => {
   const dir = mkdtempSync(join(tmpdir(), 'optchat-config-'));
@@ -218,6 +250,7 @@ test('the settings page saves a valid number and explains an invalid one', () =>
   const dir = mkdtempSync(join(tmpdir(), 'optchat-page-'));
   try {
     const config: ProfileConfig = { ...defaults, compactor: { provider: 'anthropic', model: 'claude-haiku-4-5', thinking: 'low' } };
+    saveConfig(dir, config);
     const page = settingsPage(plain, { profile: 'demo', config, models: [{ name: 'anthropic/claude-sonnet-5-5', thinking: ['low', 'medium'] }], dir }, () => {});
     const type = (...keys: string[]) => { for (const key of keys) page.handleInput(key); };
     assert.match(page.render(100).join('\n'), /Subagent levels\s+3  default\n/);
@@ -333,6 +366,7 @@ test('the thinking step offers only levels the model takes, so Sonnet 5.5 has no
   const dir = mkdtempSync(join(tmpdir(), 'optchat-page-'));
   try {
     const config: ProfileConfig = { ...defaults };
+    saveConfig(dir, config);
     const page = settingsPage(plain, { profile: 'demo', config, dir,
       models: [{ name: 'anthropic/claude-sonnet-5-5', thinking: ['low', 'medium', 'high'] }] }, () => {});
     page.handleInput('\r'); // open Compactor model

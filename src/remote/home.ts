@@ -7,13 +7,15 @@ import { atomicWrite } from '../store.ts';
 import type { Children } from '../agents.ts';
 import { isActiveRun, isRun } from '../run-record.ts';
 import { TranscriptPulls } from './transcripts.ts';
-import { MAX_FRAME, REMOTE_PROTOCOL, contextHash, listen, receive, runDigest, send, type Announcement, type Operation, type Reply, type Result, type Request, type ToHome } from './protocol.ts';
+import { MAX_FRAME, REMOTE_PROTOCOL, contextHash, listen, receive, runDigest, send, usesDesktop, type Announcement, type Operation, type Reply, type Result, type Request, type ToHome } from './protocol.ts';
 
 type Pending = { machine: string; request: Request; route: (socket?: Socket) => void; finish: (reply: Reply) => void };
 type Link = {
   socket: Socket;
   pulls: TranscriptPulls;
   announcedIdle?: boolean;
+  computer?: boolean;
+  grant?: string;
   tracksContext?: boolean;
   ackedContextHash?: string;
   /** Context-carrying ops currently in flight on this link (opId -> true if full context was sent). */
@@ -21,7 +23,7 @@ type Link = {
 };
 
 const MAX_HELLO_BYTES = MAX_FRAME - 65_536;
-const tracksContact = (operation: Operation) => operation.action === 'spawn' || operation.action === 'adopt' || operation.action === 'tell' || operation.action === 'resume';
+const tracksContact = (operation: Operation) => operation.action === 'spawn' || operation.action === 'computer' || operation.action === 'adopt' || operation.action === 'tell' || operation.action === 'resume';
 function omitContext(operation: Operation): Operation {
   if (!('context' in operation) || !operation.context) return operation;
   const { context: _, ...rest } = operation;
@@ -30,7 +32,7 @@ function omitContext(operation: Operation): Operation {
 
 /** Local app announcements outlive individual links. A reconnect reissues unanswered requests with the same opId. */
 export class RemoteHome {
-  private readonly catalogs = new Map<Socket, string[]>();
+  private readonly catalogs = new Map<Socket, Extract<Announcement, { kind: 'machines' }>>();
   private readonly links = new Map<string, Link>();
   private readonly pending = new Map<string, Pending>();
   private closing = false;
@@ -62,7 +64,26 @@ export class RemoteHome {
     atomicWrite(this.contactsFile, JSON.stringify([...next]));
     this.contacts = next;
   }
-  get machines() { return [...new Set([...this.catalogs.values()].flat().concat([...this.links.keys()]))]; }
+  get machines() { return [...new Set([...this.catalogs.values()].flatMap(c => c.machines).concat([...this.links.keys()]))]; }
+  get computers() {
+    return [...new Set([...this.catalogs.values()].flatMap(({ machines, computers }) =>
+      machines.filter(name => computers?.includes(name) && this.links.get(name)?.computer !== false)))];
+  }
+  /** A live grant is separate from persisted Context: even a worker with a warm replica needs Home. */
+  refreshComputers() {
+    const computers = this.children.computerMachines;
+    // A withdrawn target may never finish connecting. Recheck queued launches now.
+    for (const pending of this.pending.values()) {
+      if (!computers.includes(pending.machine) && usesDesktop(pending.request.operation, this.children.history.records)) pending.route();
+    }
+    for (const [machine, link] of this.links) if (link.computer) {
+      const policy = computers.includes(machine) ? this.children.computerPolicy : undefined;
+      const grant = JSON.stringify(policy);
+      if (link.grant === grant) continue;
+      link.grant = grant;
+      send(link.socket, { kind: 'desktop', policy });
+    }
+  }
   private needsLink(machine: string) {
     return this.draining.has(machine) || this.links.get(machine)?.pulls.busy || [...this.pending.values()].some(p => p.machine === machine)
       || this.children.ids.some(id => this.children.history.records.get(id)?.machine === machine);
@@ -77,7 +98,7 @@ export class RemoteHome {
     if (!useMemory && !catalog && link?.announcedIdle === !needed) return;
     const kind = !link ? 'connect' : needed ? 'busy' : 'idle';
     if (link) link.announcedIdle = !needed;
-    for (const [client, names] of this.catalogs) if ((!catalog || client === catalog) && names.includes(machine)) send(client, { kind, machine, useMemory });
+    for (const [client, { machines: names }] of this.catalogs) if ((!catalog || client === catalog) && names.includes(machine)) send(client, { kind, machine, useMemory });
   }
   private route(machine: string, socket?: Socket) {
     for (const p of this.pending.values()) if (p.machine === machine) p.route(socket);
@@ -86,7 +107,8 @@ export class RemoteHome {
   accept(socket: Socket, warn: (text: string) => void) {
     let machine: string | undefined;
     socket.on('close', () => {
-      this.catalogs.delete(socket); this.ready.delete(socket);
+      if (this.catalogs.delete(socket)) this.refreshComputers();
+      this.ready.delete(socket);
       if (machine && this.links.get(machine)?.socket === socket) {
         if (this.links.get(machine)?.pulls.busy) this.draining.add(machine);
         this.links.delete(machine);
@@ -95,7 +117,8 @@ export class RemoteHome {
     });
     receive<ToHome | Announcement>(socket, async frame => {
       if (frame.kind === 'machines' && !machine) {
-        this.catalogs.set(socket, frame.machines);
+        this.catalogs.set(socket, frame);
+        this.refreshComputers();
         for (const name of frame.machines) this.update(name, { catalog: socket });
         return;
       }
@@ -147,6 +170,8 @@ export class RemoteHome {
           for (const run of this.children.history.records.values()) if (run.machine === machine && isActiveRun(run) && !known.has(run.id)) this.children.forget(machine, run.id);
           link.tracksContext = typeof frame.contextHash === 'string';
           link.ackedContextHash = link.tracksContext && frame.contextHash ? frame.contextHash : undefined;
+          link.computer = frame.computer === true;
+          if (link.computer) this.refreshComputers();
           this.ready.add(socket);
           pulls.next();
           this.route(machine, socket);
@@ -204,6 +229,7 @@ export class RemoteHome {
     signal?.throwIfAborted();
     if (this.closing || !this.available()) throw new Error('Profile is importing or closing.');
     if (operation.action === 'spawn' && !this.machines.includes(machine)) throw new Error(`Unknown machine: ${machine}. Available: ${this.machines.sort().join(', ') || 'none'}.`);
+    const desktop = usesDesktop(operation, this.children.history.records);
     const opId = randomUUID(), request: Request = { kind: 'request', opId, operation };
     const { promise, resolve, reject } = Promise.withResolvers<Result>();
     const cancel = () => reject(signal?.reason);
@@ -212,6 +238,11 @@ export class RemoteHome {
     const opContextHash = 'context' in operation && operation.context ? contextHash(operation.context) : undefined;
     let timeout: NodeJS.Timeout | undefined, waitingForLink = false, sent = false, replied = false, sentOn: Socket | undefined;
     const route = (socket?: Socket) => {
+      if (desktop) {
+        if (this.links.get(machine)?.computer === false) return reject(new Error(`${machine} runs an older worker. Update pi-optchat and restart the worker for computer use.`));
+        if (!this.children.computerMachines.includes(machine)) return reject(new Error(`Computer use is not ready on ${machine}.`));
+        if (sent) return reject(new Error(`Desktop connection to ${machine} was lost. Check its agents before retrying.`));
+      }
       if (!socket && waitingForLink) return; // A failed handshake doesn't buy another offline budget.
       waitingForLink = !socket;
       clearTimeout(timeout);
@@ -264,6 +295,7 @@ export class RemoteHome {
       return await promise;
     } finally {
       clearTimeout(timeout); clearInterval(retry); signal?.removeEventListener('abort', cancel);
+      if (desktop && !replied && sentOn) send(sentOn, { kind: 'cancel-computer', opId });
       if (!replied && opContextHash && sentOn) {
         const link = this.links.get(machine);
         if (link?.socket === sentOn) {

@@ -2,7 +2,8 @@ import { chmodSync } from 'node:fs';
 import { createServer, type Socket } from 'node:net';
 import { Type } from 'typebox';
 import { Value } from 'typebox/value';
-import { HOME_SPAWN, taskSchema } from './child-session.ts';
+import { HOME_COMPUTER } from './computer-session.ts';
+import { HOME_SPAWN } from './child-session.ts';
 import { INTERRUPTED, type Children } from './agents.ts';
 import { PAGE } from './core/memory.ts';
 import type { AgentMessage } from '@earendil-works/pi-agent-core';
@@ -18,8 +19,7 @@ import type { AssistantMessage, UserMessage } from '@earendil-works/pi-ai';
 const errorText = (error: unknown) => error instanceof Error ? error.message : String(error);
 /** What a registered window may still ask: its agent and conversation are its own, its subagents run here. The reply to
  * `register` lists them, so a window knows what an older owner can't do. */
-const REMOTE_ACTIONS: readonly Action[] = ['handoff', 'tell-main', 'spawn', 'tell', 'models', 'completing'];
-const COMPUTER_TASK = taskSchema('computer');
+const REMOTE_ACTIONS: readonly Action[] = ['handoff', 'tell-main', 'spawn', 'tell', 'models', 'completing', 'computer', 'computer-ready'];
 const ZOOM = Type.Object({ id: Type.String({ pattern: '^[\\w-]+$' }), page: Type.Object({
   offset: Type.Optional(Type.Integer({ minimum: 0 })), limit: Type.Optional(Type.Integer({ minimum: 1, maximum: PAGE })),
 }) });
@@ -50,7 +50,7 @@ export async function serveWindows(directory: string, children: Children, availa
     importer?: (action: ImportAction, selection: string) => Promise<void>;
     generateTitle?: ReturnType<typeof createWindowTitler>;
   } = {}) {
-  const actions: readonly Action[] = worker ? REMOTE_ACTIONS : [...REMOTE_ACTIONS, 'spawn-machine', 'machines', 'computer', 'computer-ready'];
+  const actions: readonly Action[] = worker ? REMOTE_ACTIONS : [...REMOTE_ACTIONS, 'spawn-machine', 'machines', 'computer-machine'];
   // `zoom` runs on its own socket; `handoff-meta` advertises undelivered/unread fields on handoff frames.
   const capabilities = [...actions, 'zoom', 'handoff-meta', 'cancel'].join(' ');
   const path = profileSocket(directory, 'windows'); checkSocketPath(path);
@@ -88,7 +88,7 @@ export async function serveWindows(directory: string, children: Children, availa
     const send = wire(socket, frame => {
       if (frame.kind === 'cancel') { cancellable.get(frame.id)?.abort(); return; }
       if (frame.kind !== 'request') { socket.destroy(); return; }
-      const request = frame.action === 'computer' || frame.action === 'tell' ? new AbortController() : undefined;
+      const request = frame.action === 'computer' || frame.action === 'computer-machine' || frame.action === 'tell' ? new AbortController() : undefined;
       if (request) cancellable.set(frame.id, request);
       const signal = request ? AbortSignal.any([controller.signal, request.signal]) : controller.signal;
       queue = queue.then(async () => {
@@ -174,13 +174,15 @@ export async function serveWindows(directory: string, children: Children, availa
             if (remote && !actions.includes(frame.action)) throw new Error('This window runs its own agent');
             if (!remote && frame.action !== 'tell-main' && actions.includes(frame.action)) throw new Error(`Only a window running its own agent asks for ${frame.action}`);
             if (frame.action === 'computer-ready') {
-              send({ kind: 'reply', id: frame.id, text: String(children.computerReady) }); return;
+              send({ kind: 'reply', id: frame.id, text: frame.text === 'targets'
+                ? JSON.stringify({ local: children.computerReady, machines: children.computerMachines }) : String(children.computerReady) }); return;
             }
-            if (frame.action === 'computer') {
+            if (frame.action === 'computer' || frame.action === 'computer-machine') {
               ready();
               let task: unknown;
               try { task = JSON.parse(frame.text ?? ''); } catch { task = undefined; }
-              if (!Value.Check(COMPUTER_TASK, task) || !frame.cwd) throw new Error('A task and a working directory are required');
+              if (!Value.Check(HOME_COMPUTER, task) || !frame.cwd) throw new Error('A task and a working directory are required');
+              if ((frame.action === 'computer-machine') !== (task.machine !== undefined)) throw new Error('Remote desktop tasks require computer-machine and a machine name');
               send({ kind: 'reply', id: frame.id, text: await children.computer(task, frame.cwd, signal, child) }); return;
             }
             if (frame.action === 'spawn' || frame.action === 'spawn-machine') {

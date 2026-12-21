@@ -1,14 +1,15 @@
 import { existsSync, readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
+import { Type, type Static } from 'typebox';
 import * as sdk from '@earendil-works/pi-coding-agent';
 import { record } from './core/cache.ts';
 import { result } from './core/tools.ts';
-import { startChild, taskSchema, type ChildContext, type Task } from './child-session.ts';
+import { startChild, taskSchema, type ChildContext } from './child-session.ts';
 import { shrinkToolImages } from './images.ts';
 import { DRIVER_ENV, lockDesktop, probeComputer } from './computer.ts';
 import type { ProfileConfig } from './profiles.ts';
-import { COMPUTER, COMPUTER_HINT } from './prompts.ts';
+import { COMPUTER, computerHint } from './prompts.ts';
 
 /** One background check per profile owner, shared by all its delegating sessions. */
 export function computerAvailability(probe = probeComputer, signal?: AbortSignal) {
@@ -27,23 +28,31 @@ export function computerAvailability(probe = probeComputer, signal?: AbortSignal
   };
 }
 
-/** Don't register a desktop tool at all in sessions without a ready local desktop. */
+const LOCAL = taskSchema('computer');
+export const HOME_COMPUTER = Type.Object({ ...LOCAL.properties, machine: Type.Optional(Type.String({ minLength: 1,
+  description: 'Remote desktop; cwd is resolved there, defaulting to the worker directory. Omit for local.' })) });
+export type ComputerTask = Static<typeof HOME_COMPUTER>;
+
+/** Like spawn, the schema changes only when the first remote target arrives or the last leaves. */
 export function computerTool(pi: Pick<sdk.ExtensionAPI, 'registerTool' | 'getActiveTools' | 'setActiveTools'>,
-  launch: (task: Task, cwd: string, signal?: AbortSignal) => Promise<string>) {
-  let registered = false;
-  return (ready: boolean) => {
-    const active = ready && pi.getActiveTools().includes('spawn');
-    if (active && !registered) {
-      pi.registerTool({ name: 'computer', label: 'Computer use', parameters: taskSchema('computer'), defaultActive: false,
-        description: 'Delegate one local task to a subagent with desktop, browser, file and shell tools. Returns its ID immediately; tell steers or resumes it, zoom(id) reads its chat, and its report arrives automatically.',
+  launch: (task: ComputerTask, cwd: string, signal?: AbortSignal) => Promise<string>) {
+  let registered: typeof LOCAL | undefined;
+  return (local: boolean, machines: string[] = []) => {
+    const tools = pi.getActiveTools();
+    const active = (local || machines.length > 0) && tools.includes('spawn');
+    const parameters = machines.length ? HOME_COMPUTER : LOCAL;
+    if (active && registered !== parameters) {
+      pi.registerTool({ name: 'computer', label: 'Computer use', parameters, defaultActive: false,
+        description: 'Delegate one task to a subagent with desktop, browser, file and shell tools. Returns its ID immediately; tell steers or resumes it, zoom(id) reads its chat, and its report arrives automatically.',
         execute: async (_id, args, signal, _update, ctx) => result(`Started: ${await launch(args, ctx.cwd, signal)}. Its report will arrive automatically.`),
       });
-      registered = true;
+      registered = parameters;
+      // Pi's registry refresh can reactivate allowlisted tools that were disabled for this turn.
+      pi.setActiveTools(tools);
     }
     if (!registered) return '';
-    const tools = pi.getActiveTools();
     if (tools.includes('computer') !== active) pi.setActiveTools(active ? [...tools, 'computer'] : tools.filter(name => name !== 'computer'));
-    return active && pi.getActiveTools().includes('computer') ? COMPUTER_HINT : '';
+    return active && pi.getActiveTools().includes('computer') ? computerHint(local, machines) : '';
   };
 }
 
@@ -99,7 +108,8 @@ export async function openComputerSession(o: ChildContext, profile: string, mode
       async ready(session) {
         await awaitDesktop(session, o.signal);
         o.signal?.throwIfAborted();
-        if (!o.settings().computerUse) throw new Error('Local computer use is disabled.');
+        const { computerUse, computerLocal } = o.settings();
+        if (!computerUse || !computerLocal) throw new Error('Local computer use is disabled.');
       },
     });
   } catch (error) { await release(); throw error; }

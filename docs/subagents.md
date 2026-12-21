@@ -11,7 +11,7 @@ The view stays the same between requests so the model can reuse its prompt cache
 
 ### Desktop tasks
 
-With [Computer use](../README.md#computer-use) enabled and Cua Driver ready, Main, local connected windows and subagents that can still delegate can use `computer` for one local task. It takes the same task fields as `spawn`, including `cwd`. The child has its usual tools, project instructions and extensions plus desktop and browser control. It can't delegate, be adopted, or list peers. Its parent can steer it with `tell` and read its transcript with `zoom`. A connected window that ends passes its live desktop task to Main.
+With [Computer use](../README.md#computer-use) enabled and Cua Driver ready, Main, connected windows and subagents that can still delegate can use `computer` for one desktop task. It takes the same task fields as `spawn`, including `cwd`. The child has its usual tools, project instructions and extensions plus desktop and browser control. It can't delegate, be adopted, or list peers. Its parent can steer it with `tell` and read its transcript with `zoom`. A connected window that ends passes its live desktop task to Main.
 
 ### MCP servers
 
@@ -131,6 +131,8 @@ Subagent transcripts aren't in the summary tree, so subagents use Pi's own compa
 
 When a [machine bridge](remote-agents.md) attaches machines to the profile, Main and connected windows on Home see their names and a `machine` parameter on `spawn`. Both appear or disappear on the next turn, without restarting Pi. The choice applies to the entire batch. An unknown machine or unsupported window owner errors rather than starting the work locally. Set `cwd` for the **remote** filesystem; the worker's launch directory is the default.
 
-Remote subagents keep working when Home goes offline and report back on reconnect. With nesting enabled, a remote subagent can receive reports and start follow-up work on the same machine without waiting for Home.
+With Computer use enabled, Main and connected windows on Home can also pass `machine` to `computer` when the bridge advertises ready desktops. Subagents use only their own machine’s desktop. This works even without a local driver. On a worker, agents and connected windows can use only that machine’s desktop. Losing the link stops its desktop tasks, including paused ones; reconnecting does not replay the request.
+
+Other remote subagents keep working when Home goes offline and report back on reconnect. With nesting enabled, a remote subagent can receive reports and start follow-up work on the same machine without waiting for Home.
 
 Each worker enforces the profile's agent limit independently, including its nested subagents. Descendants stay on that machine; `peers` and `adopt` don't cross machines. For remote adoption specify the same machine as the agents being adopted. Home can `tell`, stop, delete and read pages of their chats over the link. Active remote work blocks importing into the profile, not closing Home.

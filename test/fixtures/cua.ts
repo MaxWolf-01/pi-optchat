@@ -6,6 +6,7 @@ export function fakeDriver(dir: string, { image, stall = false, browser = true }
   // The SDK starts `node mcp` in this directory. A delayed tools/list includes a tool the agent must never see.
   writeFileSync(join(dir, 'mcp'), `
     const fs = require('node:fs');
+    fs.writeFileSync('permission-mode', process.env.CUA_DRIVER_PERMISSION_MODE ?? 'unset');
     fs.writeFileSync('telemetry', process.env.CUA_DRIVER_RS_TELEMETRY_ENABLED ?? 'unset');
     fs.writeFileSync('pid.tmp', String(process.pid));
     fs.renameSync('pid.tmp', 'pid');

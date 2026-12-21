@@ -9,6 +9,7 @@ import { basename, join } from 'node:path';
 import { test, type TestContext } from 'node:test';
 import { setTimeout as delay } from 'node:timers/promises';
 import { random, seed as traceSeed, soak } from './fixtures/reliability.ts';
+import { fakeDriver, probeDriver } from './fixtures/cua.ts';
 import { fixtureProvider, type Sent } from './fixtures/rpc-provider.ts';
 import { AgentSession, ModelRegistry, ModelRuntime } from '@earendil-works/pi-coding-agent';
 import { Children } from '../src/agents.ts';
@@ -35,20 +36,27 @@ async function setup(t: TestContext, maxAgents = 4, groupReports = false, worksp
   const dir = mkdtempSync(join(tmpdir(), 'home-'));
   const runtime = await ModelRuntime.create({ authPath: join(dir, 'auth.json'), modelsPath: null, modelsStorePath: join(dir, 'models-cache.json'), refreshOnCreate: false });
   const calls: Sent[] = [], release = new Map<string, () => void>();
-  runtime.registerProvider('fixture', fixtureProvider(calls, request => {
+  const provider = fixtureProvider(calls, request => {
     const task = request.startsWith('Ending:') && request.includes('hold summary') ? 'hold summary' : request.split('Your task:\n').at(-1)!;
+    if (task === 'drive here') return 'CALL computer {"task":"hold nested"}';
     if (task === 'fail after turn starts') return Promise.reject(new Error('fixture provider failed'));
     if (task.startsWith('hold')) return new Promise<string>(resolve => release.set(task, () => resolve(`finished ${task}`)));
-  }));
+  });
+  runtime.registerProvider('fixture', provider);
+  runtime.registerProvider('desktop', provider);
   const registry = new ModelRegistry(runtime), warnings: string[] = [], warn = (text: string) => warnings.push(text);
   let memory = new Memory(dir, async () => 'summary');
   const reports = new PendingReports(dir);
   memory.append('user', 'first frozen view');
   const choice = { provider: 'fixture', model: 'fixture', thinking: 'off' as const };
+  const config = { computerUse: false, computerLocal: true, computer: { ...choice, provider: 'desktop' }, computerPermissionMode: 'bounded' as const };
+  const probeLocal = t.mock.fn(async () => ({ installed: false, ready: false, os: 'linux', issue: 'No local driver.' }));
   const openHome = (parentSession = 'main') => new Children(memory, registry, () => choice, () => '',
-    async (text, options) => { reports.record(text, memory, options); }, warn, dir, { usage: new UsageLedger(dir), parentSession, settings: () => ({ maxAgents, subagentLevels: 3, groupReports, compactor: { provider: 'fixture', model: 'fixture', thinking: 'off' } }) });
+    async (text, options) => { reports.record(text, memory, options); }, warn, dir, { usage: new UsageLedger(dir), parentSession,
+      allowComputer: true, builtins: () => ['mcp'], probeComputer: probeLocal,
+      settings: () => ({ ...config, maxAgents, subagentLevels: 3, groupReports, compactor: { provider: 'fixture', model: 'fixture', thinking: 'off' } }) });
   let home = openHome(), close = await serveHome(dir, home, () => true, warn, 500);
-  const open = (shutdown?: () => void) => serveWorker(workspace, workspace, registry, warn, { noticeMs: maxAgents === 1 ? 60 : undefined, shutdown, idleMs: 200 });
+  const open = (shutdown?: () => void) => serveWorker(workspace, workspace, registry, warn, { builtins: () => ['mcp'], probeComputer: probeDriver, noticeMs: maxAgents === 1 ? 60 : undefined, shutdown, idleMs: 200 });
   let worker = await open();
   const catalog = createConnection(profileSocket(dir, 'remote')), connects: string[] = [];
   const idle: string[] = [], busy: string[] = [], uses: string[] = [];
@@ -80,7 +88,7 @@ async function setup(t: TestContext, maxAgents = 4, groupReports = false, worksp
     };
     return { messages, spawn };
   };
-  return { dir, workspace, registry, choice, get home() { return home; }, window, get children() { return worker.children; }, calls, release, bridge, start, connects, idle, busy, uses, get memory() { return memory; }, reports,
+  return { dir, workspace, registry, choice, config, catalog, probeLocal, get home() { return home; }, window, get children() { return worker.children; }, calls, release, bridge, start, connects, idle, busy, uses, get memory() { return memory; }, reports,
     async restartHome(session?: string) {
       await close(); await home.close(); await memory.close();
       memory = new Memory(memoryDirectory(dir), async () => 'summary');
@@ -88,6 +96,127 @@ async function setup(t: TestContext, maxAgents = 4, groupReports = false, worksp
     },
     async restart(shutdown?: () => void) { await worker.close(); worker = await open(shutdown); } };
 }
+
+async function desktop(t: TestContext) {
+  const f = await setup(t);
+  fakeDriver(f.workspace);
+  f.config.computerUse = true;
+  send(f.catalog, { kind: 'machines', machines: ['lab', 'headless'], computers: ['lab', 'unknown'] });
+  await until(() => f.home.computerMachines.includes('lab'));
+  assert.deepEqual(f.home.computerMachines, ['lab']);
+  return f;
+}
+
+test('remote desktop needs both the catalog and a capable worker, never falling back to a normal spawn', async t => {
+  const f = await desktop(t);
+  for (const machine of [undefined, '@local']) await assert.rejects(f.home.computer({ task: 'local', machine }, f.dir), /No local driver.*lab/);
+  await assert.rejects(f.home.computer({ task: 'remote', machine: 'headless' }, f.dir), /not ready.*headless/);
+  f.config.computerLocal = false;
+  const before = f.probeLocal.mock.callCount();
+  assert.equal(f.home.refreshComputer(), false);
+  for (const machine of [undefined, '@local']) await assert.rejects(f.home.computer({ task: 'local', machine }, f.dir), /turned off for this profile.*lab/);
+  assert.equal(f.probeLocal.mock.callCount(), before);
+  const start = f.home.computer({ task: 'remote', machine: 'lab' }, f.dir);
+  await until(() => f.connects.length);
+  f.bridge(frame => { if (frame.kind === 'ready') delete frame.computer; return false; });
+  await assert.rejects(start, /older worker/);
+  assert.deepEqual(f.home.computerMachines, []);
+  assert.equal(f.children.history.records.size, 0);
+});
+
+test('desktop stops on Home disconnect; unrelated remote work survives, and only an explicit tell resumes it', async t => {
+  const f = await desktop(t);
+  f.config.computerLocal = false;
+  const disconnect = f.bridge();
+  const ordinary = await f.start('hold ordinary');
+  const id = await f.home.computer({ task: 'hold remote', machine: 'lab' }, f.dir);
+  await until(() => f.release.has('hold remote'));
+  const run = f.home.history.records.get(id)!;
+  assert.equal(run.cwd, f.workspace);
+  assert.equal(run.computer, true);
+  assert.equal(run.model, 'desktop/fixture');
+  if (process.platform !== 'darwin') assert.equal(readFileSync(join(f.workspace, 'permission-mode'), 'utf8'), 'bounded');
+  assert.equal(run.machine, 'lab');
+  assert.ok(f.children.live(id)?.session.getActiveToolNames().includes('mcp__optchat_cua__computer'));
+  await assert.rejects(f.home.computer({ task: 'second', machine: 'lab' }, f.dir), new RegExp(id));
+  disconnect();
+  await until(() => !f.children.live(id));
+  assert.equal(f.children.history.records.get(id)?.state, 'stopped');
+  assert.ok(f.children.live(ordinary));
+  await assert.rejects(f.children.computer({ task: 'offline' }, f.workspace), /disabled/);
+  f.bridge();
+  await until(() => f.reports.ready.some(report => report.text.includes('Home connection')));
+  assert.equal(f.home.history.records.get(id)?.state, 'stopped');
+  await f.home.tell(id, 'hold resumed');
+  await until(() => f.release.has('hold resumed'));
+  send(f.catalog, { kind: 'machines', machines: ['lab'] });
+  await until(() => !f.children.live(id));
+  await assert.rejects(f.home.tell(id, 'try again'), /not ready/);
+});
+
+test('a Home subagent cannot send a desktop task to another machine', async t => {
+  const f = await desktop(t);
+  const [id] = await f.home.spawn([{ task: 'hold parent' }], f.dir);
+  await until(() => f.release.has('hold parent'));
+  assert.ok(!f.home.live(id)?.session.getActiveToolNames().includes('computer'));
+  await assert.rejects(f.home.computer({ task: 'wrong desktop', machine: 'lab' }, f.dir, undefined, id), /Only Main and connected windows/);
+  assert.equal(f.connects.length, 0);
+});
+
+test('withdrawing computer use cancels a desktop request still waiting for the first link', { timeout: 5000 }, async t => {
+  const f = await desktop(t);
+  for (const disable of ['profile', 'machine']) {
+    f.config.computerUse = true;
+    const before = f.connects.length;
+    const pending = assert.rejects(f.home.computer({ task: 'not started', machine: 'lab' }, f.dir), /not ready/);
+    await until(() => f.connects.length > before);
+    if (disable === 'profile') { f.config.computerUse = false; f.home.refreshComputer(); }
+    else send(f.catalog, { kind: 'machines', machines: ['lab'] });
+    await pending;
+  }
+});
+
+test('worker subagents can use their own desktop only while Home grants it', async t => {
+  const f = await desktop(t);
+  f.bridge();
+  await until(() => f.children.computerReady);
+  const parent = await f.start('drive here');
+  await until(() => f.release.has('hold nested'));
+  const [child] = f.children.history.descendants(parent);
+  assert.ok(child.computer);
+  f.config.computerUse = false;
+  f.home.refreshComputer();
+  await until(() => !f.children.live(child.id));
+  assert.equal(f.children.computerReady, false);
+  await until(() => !f.children.active);
+});
+
+test('cancelling a desktop launch releases the worker queue without dropping Home', async t => {
+  const f = await desktop(t);
+  fakeDriver(f.workspace, { stall: true });
+  f.bridge();
+  await until(() => f.idle.length);
+  const initialIdle = f.idle.length;
+  const abort = new AbortController();
+  const start = assert.rejects(f.home.computer({ machine: 'lab', task: 'never run' }, f.dir, abort.signal), /aborted/i);
+  await until(() => existsSync(join(f.workspace, 'pid')));
+  abort.abort(); await start;
+  await until(() => f.idle.length > initialIdle);
+  await f.start('ordinary task');
+  assert.equal(f.children.history.records.size, 1);
+  assert.ok(f.children.computerReady);
+});
+
+test('losing Home during MCP startup cancels the pending launch', async t => {
+  const f = await desktop(t);
+  fakeDriver(f.workspace, { stall: true });
+  const disconnect = f.bridge();
+  const start = assert.rejects(f.home.computer({ machine: 'lab', task: 'never run' }, f.dir), /connection.*lost/);
+  await until(() => existsSync(join(f.workspace, 'pid')));
+  disconnect(); await start;
+  await until(() => !f.children.active);
+  assert.equal(f.calls.length, 0);
+});
 
 test('the catalog is lazy on first use, then reconnects known workers on Home restart', async t => {
   const f = await setup(t);

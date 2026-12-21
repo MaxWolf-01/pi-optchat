@@ -16,8 +16,8 @@ import { WINDOW, WINDOW_STEERABLE, windowHandoff } from './prompts.ts';
 import { placeView } from './core/messages.ts';
 import { connectWindow, isStringList } from './window-client.ts';
 import { HANDOFF_TIMEOUT, handoffText } from './handoff.ts';
-import { queueWindow, readRun, runMessages, unqueueWindow, type FinishReason, type RemoteHandoff, type RemoteWindow } from './runs.ts';
-import { COMPLETED_TYPE, HANDOFF_TYPE, MAIN_GUIDANCE, REPORT_TYPE, runTranscript, textContent } from './transcript.ts';
+import { isActiveRun, queuedWindows, queueWindow, readRun, runMessages, unqueueWindow, type FinishReason, type RemoteHandoff, type RemoteWindow } from './runs.ts';
+import { COMPLETED_TYPE, HANDOFF_TYPE, MAIN_GUIDANCE, REPORT_TYPE, runTranscript, textContent, WINDOW_TYPE } from './transcript.ts';
 
 /**
  * What this Pi is to its profile, for RPC hosts: `setStatus` with this key carries it as JSON (see `Role`).
@@ -56,36 +56,92 @@ async function windowMemory(dir: string, worker: boolean) {
   };
 }
 
+/** True if the owner or offline queue already recorded this window ID as ending or ended. */
+function windowEnded(dir: string, id: string) {
+  try {
+    const run = readRun(dir, id);
+    if (!isActiveRun(run) || !!run.handoff || !!run.window?.completing) return true;
+  } catch {}
+  return queuedWindows(dir).some(w => w.id === id && (w.reason !== undefined || !!w.completing));
+}
+
 /**
  * A connected window whose agent runs here, in its own Pi process: an RPC host's second session on a profile another Pi owns.
  * Pi's own agent loop answers, so the host shows everything and its tools, approvals and MCP stay its own. Memory is read from disk
  * each run and never written; the profile's owner keeps this conversation's record and gets its handoff over the window socket.
  * With no owner to reach, the window queues itself in the profile directory for the next one (see `queueWindow`).
  */
-export async function openRemoteWindow(pi: ExtensionAPI, ctx: ExtensionContext, profile: string, { requireOwner = false, workspace }: { requireOwner?: boolean; workspace?: string } = {}) {
+export async function openRemoteWindow(pi: ExtensionAPI, ctx: ExtensionContext, profile: string, { requireOwner = false, workspace, persistent = false }: { requireOwner?: boolean; workspace?: string; persistent?: boolean } = {}) {
   if (workspace) checkWorkspace(workspace);
-  const dir = workspace ?? profilePath(profile), id = randomUUID().slice(0, 8);
+  const dir = workspace ?? profilePath(profile);
+  if (!existsSync(dir)) throw new Error(workspace ? `Worker workspace ${dir} does not exist.` : `Profile ${profile} does not exist.`);
   // A session that goes on after /complete, now or resumed later, is a new conversation: what came before is not this window's.
   // Its branch only: a marker on a branch the user left behind ends nothing here.
-  const ended = ctx.sessionManager.getBranch().findLast(entry => entry.type === 'custom' && entry.customType === COMPLETED_TYPE);
-  const after = ended ? Date.parse(ended.timestamp) : undefined;
-  if (!existsSync(dir)) throw new Error(workspace ? `Worker workspace ${dir} does not exist.` : `Profile ${profile} does not exist.`);
+  const branch = ctx.sessionManager.getBranch();
+  const endedAt = branch.findLastIndex(entry => entry.type === 'custom' && entry.customType === COMPLETED_TYPE);
+  const ended = endedAt >= 0 ? branch[endedAt] : undefined;
+  let after = ended ? Date.parse(ended.timestamp) : undefined;
+  const activeBranch = endedAt >= 0 ? branch.slice(endedAt + 1) : branch;
+  let id = randomUUID().slice(0, 8), task: string | undefined, recorded = false;
+  if (persistent) {
+    const savedIndex = activeBranch.findLastIndex(entry => entry.type === 'custom' && entry.customType === WINDOW_TYPE
+      && record(entry.data) && typeof entry.data.id === 'string' && /^[a-zA-Z0-9-]+$/.test(entry.data.id));
+    if (savedIndex >= 0) {
+      const savedEntry = activeBranch[savedIndex];
+      const savedData = savedEntry.type === 'custom' && record(savedEntry.data) ? savedEntry.data : undefined;
+      const savedId = typeof savedData?.id === 'string' ? savedData.id : '';
+      const handoffStarted = activeBranch.some((entry, i) => entry.type === 'custom_message' && entry.customType === HANDOFF_TYPE
+        && (i > savedIndex || record(entry.details) && entry.details.window === savedId));
+      if (handoffStarted || windowEnded(dir, savedId)) {
+        // Never resurrect a conversation whose /complete or explicit end already ran, even if Pi died before writing COMPLETED_TYPE.
+        const lastTs = activeBranch.reduce((max, entry) => {
+          const ts = entry.type === 'message' ? entry.message.timestamp : Date.parse(entry.timestamp);
+          return Number.isFinite(ts) ? Math.max(max, ts) : max;
+        }, 0);
+        if (lastTs > 0) {
+          const now = Date.now();
+          // Bounded step past a same-millisecond entry; never spin on clock-skewed future timestamps.
+          if (lastTs >= now && lastTs - now < 50) await new Promise(resolve => setTimeout(resolve, lastTs - now + 2));
+          after = Date.now();
+        }
+      } else {
+        id = savedId;
+        if (typeof savedData?.after === 'number' && Number.isFinite(savedData.after)) {
+          after = after !== undefined ? Math.max(after, savedData.after) : savedData.after;
+        }
+        const firstUser = activeBranch.slice(savedIndex + 1).find(entry => entry.type === 'message' && entry.message.role === 'user');
+        task = typeof savedData?.task === 'string' && savedData.task ? savedData.task
+          : firstUser?.type === 'message' && firstUser.message.role === 'user' ? textContent(firstUser.message.content)
+          : typeof savedData?.task === 'string' ? savedData.task : undefined;
+        recorded = true;
+      }
+    }
+  }
   const memory = await windowMemory(dir, !!workspace);
   let config = memory.settings();
   const owner = workspace ? 'worker' : 'main window';
   type Connection = Awaited<ReturnType<typeof connectWindow>>;
-  let connection: Connection | undefined, registered = false, queued = false, completed = false, closed = false;
+  let connection: Connection | undefined, registered = false, queued = false, completed = false, closed = false, permanentError = false;
   /** What the owner takes from a registered window (see REMOTE_ACTIONS): an older one starts no agents for it. */
   let owns: string[] = [];
   /** Set by /complete: reports and guidance still on their way go into the handoff, not into its handoff turn; the owner sends later reports to the main chat. */
   let late: string[] | undefined;
   /** Messages handed to `pi.sendMessage(..., { deliverAs: 'steer' })` (main-agent guidance and child subagent reports); checked on `/complete` so any that never reached the session stay in the handoff as undelivered/unread. */
   const steered: string[] = [];
-  /** The first request, once there is one: until then there is nothing to register or hand off. */
-  let task: string | undefined;
+  /** Reports flushed immediately on reconnect wait until `openRemoteWindow` has returned and `index.ts` has bound `rpcWindow`. */
+  let ready = false;
+  const early: string[] = [];
   /** The view goes before the request of the run it was read for, and stays there while it doesn't change, so the rest stays cached. */
   let view: string | undefined, anchor: number | undefined, anchoring = false, handingOff = false;
   const shown = new Map<string, string>();
+  const deliver = (text: string) => {
+    if (closed) return;
+    if (late) late.push(text);
+    else {
+      steered.push(text);
+      pi.sendMessage({ customType: REPORT_TYPE, content: text, display: true, details: { window: id } }, { triggerTurn: true, deliverAs: 'steer' });
+    }
+  };
   /** Sent only when it changes: the reconnect timer asks every few seconds. */
   const publish = () => {
     if (closed) return; // Pi's context is gone with the session.
@@ -102,16 +158,21 @@ export async function openRemoteWindow(pi: ExtensionAPI, ctx: ExtensionContext, 
     try {
       // Its subagents' reports and messages, which its agent takes as the main agent takes reports.
       opened = await connectWindow(dir, event => {
-        if (event.name !== 'message' || closed) return;
-        if (late) late.push(event.text);
-        else {
-          steered.push(event.text);
-          pi.sendMessage({ customType: REPORT_TYPE, content: event.text, display: true, details: { window: id } }, { triggerTurn: true, deliverAs: 'steer' });
+        if (event.name === 'finished') {
+          if (!closed) {
+            if (!completed) { completed = true; pi.appendEntry(COMPLETED_TYPE, { window: id }); }
+            clearInterval(reconnect); connection?.close(); publish();
+          }
+          return;
         }
+        if (event.name !== 'message' || closed) return;
+        if (!ready) { early.push(event.text); return; }
+        deliver(event.text);
       }, () => {
         if (!opened || connection !== opened) return;
         connection = undefined; registered = false; publish();
       }, 2000);
+      if (closed) { opened.close(); return; }
       connection = opened;
     } catch (error) {
       if (required && workspace) throw new Error(`Cannot reach the worker in ${dir}. Start it before opening a window.`, { cause: error });
@@ -121,7 +182,7 @@ export async function openRemoteWindow(pi: ExtensionAPI, ctx: ExtensionContext, 
   const self = (): RemoteWindow => {
     const model = ctx.model, session = ctx.sessionManager.getSessionFile();
     return { id, task: task ?? '', cwd: ctx.cwd, model: model ? `${model.provider}/${model.id}` : 'unknown', thinking: pi.getThinkingLevel(), pid: process.pid,
-      ...(session ? { session } : {}), ...(after === undefined ? {} : { after }), receives: true, ...(late ? { completing: true } : {}) };
+      ...(session ? { session } : {}), ...(after === undefined ? {} : { after }), receives: true, ...(persistent ? { persistent: true } : {}), ...(late ? { completing: true } : {}) };
   };
   /**
    * Connects, and registers with the owner once there is a request; without one reachable, queues itself so a kill can't lose the
@@ -132,7 +193,7 @@ export async function openRemoteWindow(pi: ExtensionAPI, ctx: ExtensionContext, 
   const register = ({ quiet = false } = {}) => syncing ??= (async () => {
     try {
       await connect();
-      if (task === undefined || completed) return;
+      if (closed || task === undefined || completed || permanentError) return;
       if (connection && !registered) {
         try {
           const withCompleting = !!late;
@@ -140,9 +201,18 @@ export async function openRemoteWindow(pi: ExtensionAPI, ctx: ExtensionContext, 
           registered = true;
           notifiedCompleting = withCompleting;
           if (queued) { unqueueWindow(dir, id); queued = false; }
-        } catch (error) { if (!quiet) ctx.ui.notify(`OptChat could not register this window with the ${owner}: ${error instanceof Error ? error.message : String(error)}`, 'warning'); }
+        } catch (error) {
+          const message = error instanceof Error ? error.message : String(error);
+          if (/is already ending or ended/.test(message)) {
+            if (!completed) { completed = true; pi.appendEntry(COMPLETED_TYPE, { window: id }); }
+            permanentError = true; clearInterval(reconnect); connection?.close();
+          } else if (/is already a run/.test(message)) {
+            permanentError = true; clearInterval(reconnect);
+          }
+          if (!quiet) ctx.ui.notify(`OptChat could not register this window with the ${owner}: ${message}`, 'warning');
+        }
       }
-      if (!registered && !queued) { queueWindow(dir, self()); queued = true; }
+      if (!registered && !queued && !closed && !permanentError) { queueWindow(dir, self()); queued = true; }
     } finally { syncing = undefined; publish(); }
   })();
   // An owner that opens or restarts later gets this window too, so its socket can tell it when the window dies.
@@ -178,9 +248,18 @@ export async function openRemoteWindow(pi: ExtensionAPI, ctx: ExtensionContext, 
     const tools = pi.getActiveTools().filter(name => name !== 'search' && name !== 'tell_main');
     pi.setActiveTools([...tools, 'tell_main', ...search ? ['search'] : []]);
   };
-  try { await connect(requireOwner); } catch (error) { clearInterval(reconnect); throw error; }
+  try {
+    await connect(requireOwner);
+    // A reclaimed persistent conversation registers immediately so queued subagent reports flush without waiting for a prompt.
+    if (task !== undefined) await register({ quiet: true });
+  } catch (error) { clearInterval(reconnect); throw error; }
   syncTools(config.memorySearch);
   publish();
+  setImmediate(() => {
+    ready = true;
+    if (closed || !early.length) return;
+    deliver(early.splice(0).join('\n\n'));
+  });
 
   /** A spawn waits for memory to settle, which can take minutes; timing out would drop this window's connection. */
   const delegate = async (action: 'spawn' | 'spawn-machine' | 'computer' | 'computer-machine' | 'tell' | 'models', text?: string, signal?: AbortSignal) => {
@@ -222,6 +301,7 @@ export async function openRemoteWindow(pi: ExtensionAPI, ctx: ExtensionContext, 
     },
     async beforeRun(event: BeforeAgentStartEvent, syncSpawn: ReturnType<typeof registerSpawn>, syncComputer: (local: boolean, machines?: string[]) => string) {
       task ??= event.messageType === 'user' ? event.prompt : textContent(event.message.content);
+      if (persistent && !recorded) { pi.appendEntry(WINDOW_TYPE, { id, task, ...(after !== undefined ? { after } : {}) }); recorded = true; }
       if (!handingOff) {
         config = memory.settings();
         const fresh = await memory.view();
@@ -287,8 +367,11 @@ export async function openRemoteWindow(pi: ExtensionAPI, ctx: ExtensionContext, 
       if (connection && registered && !notifiedCompleting && owns.includes('completing')) {
         notifiedCompleting = true;
         await connection.request('completing').catch(() => {});
+      } else if (task !== undefined && !registered) {
+        queueWindow(dir, self()); queued = true;
       }
       if (!command.isIdle()) { command.abort(); await command.waitForIdle(); }
+      if (closed) return;
       // Any guidance or subagent report steered into Pi's queue that never reached the session (aborted before the next tool
       // boundary) joins whatever arrived on the wire after `/complete` started. Both go through the same undelivered/unread path.
       const missed: string[] = [];
@@ -311,6 +394,7 @@ export async function openRemoteWindow(pi: ExtensionAPI, ctx: ExtensionContext, 
       const unread = snapshot.filter(item => !item.startsWith(MAIN_GUIDANCE));
       if (task !== undefined) try { text = await writeHandoff(command, undelivered, unread); }
       catch (error) { command.ui.notify(`This window could not write its handoff, so the ${owner}'s compactor writes it: ${error instanceof Error ? error.message : String(error)}`, 'warning'); }
+      if (closed) return;
       // Anything else that arrived on the wire while writeHandoff ran is added here so both the window's summary and the owner's fallback carry it.
       const all = [...missed, ...late];
       const finalUndelivered = all.filter(item => item.startsWith(MAIN_GUIDANCE));
@@ -322,11 +406,17 @@ export async function openRemoteWindow(pi: ExtensionAPI, ctx: ExtensionContext, 
         : workspace ? 'Completed. The handoff is saved on this machine for delivery to the main agent.'
         : queued ? 'Completed. No main window is open; the handoff waits in the profile for the next one.' : 'Completed. The main agent has the handoff.', 'info');
     },
-    /** Pi is closing this session: the owner hands it off from the transcript once the connection drops. */
+    /** Pi is closing this session: non-persistent windows (and any window mid-/complete) hand off from the transcript once the connection drops; persistent idle/active windows suspend. */
     async close() {
       closed = true; clearInterval(reconnect);
       pi.setActiveTools(pi.getActiveTools().filter(name => name !== 'tell_main')); // A host may reuse the session as the owner.
-      if (!completed) await end('disconnected'); else connection?.close();
+      if (!completed && (!persistent || late)) await end('disconnected');
+      else {
+        if (!completed && persistent && connection && registered && owns.includes('suspend')) {
+          await connection.request('suspend', undefined, undefined, { timeout: 500 }).catch(() => {});
+        }
+        connection?.close();
+      }
     },
   };
 

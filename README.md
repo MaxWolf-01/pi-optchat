@@ -194,6 +194,7 @@ Each profile is locked to one Pi process. Open the same profile in a second term
 - Your first message starts a subagent in the second window's working directory; later messages continue it. The window looks like a normal Pi chat: messages you send while it works queue under the spinner, Esc interrupts, Alt+Up takes the last queued one back.
 - The subagent runs inside the original process, which stays the only writer of memory.
 - `/tell-main <message>` messages the main agent. `/complete` ends the conversation and the window's agent writes a handoff for the main agent (the compactor if it can't); closing the window also produces one, marked **interrupted**.
+- RPC hosts that manage their own window lifecycle can pass `--optchat-persist-window` alongside `--session <file>` so closing the process suspends the conversation (and queues incoming subagent reports) instead of handing off; reopening the same `--session` reclaims the window, and `/complete` or `endWindow(directory, id)` from `pi-optchat/files` ends it.
 - Text only. The connection is a local socket restricted to your OS user (on Windows a named pipe, without that restriction; see [Windows](#windows)); no daemon or server.
 
 To open an existing background agent instead, pick it from the menu, or pass its ID:

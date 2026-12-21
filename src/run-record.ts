@@ -34,17 +34,24 @@ export interface RunInfo {
   connected?: boolean;
   /** A connected window whose agent runs in its own Pi process (an RPC host's second session on a busy profile): `pid` is that
    * process, `session` its live Pi session file, copied when the window ends. The record is all this process has of it. `after`: a window
-   * that went on after /complete shares that session with the conversations before it, so only its messages from then on are its. */
-  window?: { pid: number; session?: string; after?: number };
+   * that went on after /complete shares that session with the conversations before it, so only its messages from then on are its.
+   * `persistent`: disconnects suspend the window instead of ending it until `/complete` or an explicit `endWindow`.
+   * `completing`: `/complete` has already started, so a disconnect or restart ends it instead of suspending. */
+  window?: { pid: number; session?: string; after?: number; persistent?: boolean; completing?: boolean };
+  /** Reports held while a persistent RPC window is suspended, flushed when it reconnects or folded into `handoff.unread` if ended. */
+  queuedReports?: QueuedWindowReport[];
   /** `unread`: reports its subagents sent while it was paused, which it never read; its handoff includes them. */
   handoff?: { reason: FinishReason; text?: string; delivered?: boolean; unread?: string[] };
   /** Working when Pi closed or crashed: the next start resumes it (see `Children.resumeCutOff`). */
   cutOff?: boolean;
+  /** Connected window has already been notified about this cut-off child, so later reconnects stay quiet while `cutOff` still lets it transfer on end. */
+  cutOffNotified?: boolean;
   /** Paused at shutdown: still belongs to an ending window's transferable work, but never auto-resume it. */
   pausedOnClose?: boolean;
   /** `from` is missing on runs saved before senders were recorded. `sent`: what Pi queued, when it rewrote `text` (a `/skill:` line becomes the skill itself). */
   guidance: Guidance[];
 }
+export type QueuedWindowReport = { text: string; id?: string };
 export type Guidance = { text: string; date: number; state: 'queued' | 'delivered' | 'undelivered'; from?: 'user' | 'manager'; sent?: string };
 export function isRun(value: unknown): value is RunInfo {
   return record(value) && ['id', 'task', 'cwd', 'model', 'thinking', 'parentSession'].every(k => typeof value[k] === 'string')
@@ -63,9 +70,14 @@ export function isRun(value: unknown): value is RunInfo {
     && (value.computer === undefined || typeof value.computer === 'boolean')
     && (value.connected === undefined || typeof value.connected === 'boolean')
     && (value.cutOff === undefined || typeof value.cutOff === 'boolean')
+    && (value.cutOffNotified === undefined || typeof value.cutOffNotified === 'boolean')
     && (value.pausedOnClose === undefined || typeof value.pausedOnClose === 'boolean')
     && (value.window === undefined || record(value.window) && typeof value.window.pid === 'number' && (value.window.session === undefined || typeof value.window.session === 'string')
-      && (value.window.after === undefined || typeof value.window.after === 'number'))
+      && (value.window.after === undefined || typeof value.window.after === 'number')
+      && (value.window.persistent === undefined || typeof value.window.persistent === 'boolean')
+      && (value.window.completing === undefined || typeof value.window.completing === 'boolean'))
+    && (value.queuedReports === undefined || Array.isArray(value.queuedReports) && value.queuedReports.every(r => record(r) && typeof r.text === 'string'
+      && (r.id === undefined || typeof r.id === 'string')))
     && (value.handoff === undefined || record(value.handoff) && isFinishReason(value.handoff.reason)
       && (value.handoff.text === undefined || typeof value.handoff.text === 'string')
       && (value.handoff.delivered === undefined || typeof value.handoff.delivered === 'boolean')

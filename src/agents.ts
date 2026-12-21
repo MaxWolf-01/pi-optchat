@@ -116,7 +116,7 @@ const finalAnswer = (run: RunInfo, deleted = false) => `${reportHead(run)} ${run
 export class Children {
   private readonly running = new Map<string, LiveRun>();
   /** Windows in their own Pi that are connected now, by run ID: see connectWindow(). */
-  private readonly windows = new Map<string, { send: (text: string) => boolean; receives: boolean }>();
+  private readonly windows = new Map<string, { send: (text: string) => boolean; receives: boolean; close?: () => void }>();
   /** Remote windows currently writing their /complete handoff, so tell refuses them even if they reconnect. */
   private readonly completingWindows = new Set<string>();
   readonly history: RunHistory;
@@ -587,17 +587,33 @@ export class Children {
    * which says false once the window can't take them. `receives`: whether the window handles incoming `message` events (absent on
    * pi-optchat 0.12.2 and earlier). Returns the close.
    */
-  connectWindow(id: string, send: (text: string) => boolean, { receives = true } = {}) {
-    const entry = { send, receives };
+  connectWindow(id: string, send: (text: string) => boolean, { receives = true, close }: { receives?: boolean; close?: () => void } = {}) {
+    const entry = { send, receives, close };
     this.windows.set(id, entry);
     this.changed();
-    void this.cutOffUnder(id).catch(error => this.warn(`Could not tell window ${id} about its stopped subagents: ${String(error)}`));
+    // Queue on a microtask so `serveWindows` replies to `register` before flushing held reports onto the socket.
+    queueMicrotask(() => {
+      if (this.windows.get(id) !== entry) return;
+      void this.flushWindow(id, entry).catch(error => this.warn(`Could not deliver queued updates to window ${id}: ${String(error)}`));
+    });
     return () => { if (this.windows.get(id) === entry) { this.windows.delete(id); this.changed(); } };
+  }
+  private isSuspendedPersistent(run: RunInfo) {
+    return !!run.window?.persistent && !run.window.completing && !this.completingWindows.has(run.id) && !run.handoff && isActiveRun(run);
+  }
+  shouldSuspendRemote(id: string) {
+    const run = this.history.records.get(id);
+    return !!run && this.isSuspendedPersistent(run);
   }
   /** /complete stops taking messages before the handoff turn, which can take minutes. */
   markCompleting(id: string) {
     if (this.windows.delete(id)) this.changed();
     this.completingWindows.add(id);
+    const run = this.history.records.get(id);
+    if (run?.window && !run.window.completing) {
+      run.window = { ...run.window, completing: true };
+      this.save(run);
+    }
     this.inheritChildren(id);
   }
   /** Terminal windows stop ordinary local work they started. Desktop tasks, work handed over by Main, remote children
@@ -613,24 +629,66 @@ export class Children {
   private returnToMain(child: RunInfo, id: string, rollback = this.remote?.adopting(child.id, id)) {
     delete child.returnToMain;
     delete child.parentId;
+    delete child.cutOffNotified;
     if (!rollback) child.inheritedFrom = id;
     if (child.machine) child.pendingRelease = id;
     this.save(child);
     if (child.machine) this.remote?.release(child.machine, child.id, id, rollback);
     this.live(child.id)?.batch?.journal(this.options.hold);
   }
+  private drainQueuedReports(run: RunInfo, send: (text: string) => boolean) {
+    const queue = run.queuedReports;
+    if (!queue?.length) return true;
+    // Batch held reports into one frame per bounded chunk so reconnect delivers them FIFO in a single turn across OSes.
+    const limit = 256_000;
+    let sent = 0;
+    while (sent < queue.length) {
+      let end = sent + 1, size = queue[sent].text.length;
+      while (end < queue.length && size + 2 + queue[end].text.length <= limit) {
+        size += 2 + queue[end].text.length;
+        end++;
+      }
+      if (!send(queue.slice(sent, end).map(r => r.text).join('\n\n'))) break;
+      sent = end;
+    }
+    if (sent > 0) {
+      queue.splice(0, sent);
+      if (!queue.length) delete run.queuedReports;
+      this.save(run);
+    }
+    return !run.queuedReports?.length;
+  }
+  private async flushWindow(id: string, entry: { send: (text: string) => boolean }) {
+    const run = this.history.records.get(id);
+    if (!run || this.windows.get(id) !== entry) return;
+    this.drainQueuedReports(run, text => this.windows.get(id) === entry && entry.send(text));
+    if (this.windows.get(id) === entry) await this.cutOffUnder(id);
+  }
   /** A window that survived the owner restart can still resume its own cut-off children. */
   private async cutOffUnder(id: string) {
-    const cut = [...this.history.records.values()].filter(run => run.parentId === id && run.cutOff);
+    const cut = [...this.history.records.values()].filter(run => run.parentId === id && run.cutOff && !run.cutOffNotified);
     if (!cut.length) return;
     const ids = cut.filter(run => !run.computer).map(run => run.id).join(', ');
     const notice = ids && `Pi restarted while your subagents ${ids} were working, so they stopped. tell resumes one where it left off if you still need its result.`;
-    await this.toWindow(id, [notice, ...cut.filter(run => run.computer).map(run => desktopInterrupted(run.id))].filter(Boolean).join('\n'));
+    const text = [notice, ...cut.filter(run => run.computer).map(run => desktopInterrupted(run.id))].filter(Boolean).join('\n');
+    const window = this.history.records.get(id);
+    if (window && placement(window) === 'window' && this.windows.get(id)?.send(text)) {
+      for (const run of cut) { run.cutOffNotified = true; this.save(run); }
+    }
   }
-  /** A report or message for a window in its own Pi: to it while it is open, else to the main chat, saying whose it was. */
+  /** A report or message for a window in its own Pi: to it while it is open, queued while persistent & suspended, else to the main chat, saying whose it was. */
   private async toWindow(id: string, text: string, count?: number, eventId?: string) {
     const window = this.history.records.get(id);
-    if (window && placement(window) === 'window' && this.windows.get(id)?.send(text)) return;
+    if (window && placement(window) === 'window') {
+      const target = this.windows.get(id);
+      if (target && this.drainQueuedReports(window, target.send) && target.send(text)) return;
+      if (this.isSuspendedPersistent(window)) {
+        if (eventId && window.queuedReports?.some(r => r.id === eventId)) return;
+        (window.queuedReports ??= []).push({ text, ...(eventId ? { id: eventId } : {}) });
+        this.save(window);
+        return;
+      }
+    }
     await this.report(`${text}\n\n(For connected window ${id}, which has ended, so it reaches you instead.)`, { count, ...(eventId && { id: eventId }) });
   }
   /** A mid-run message to a child's parent: false if that parent is no longer running. */
@@ -831,10 +889,10 @@ export class Children {
     if (info.cutOff) {
       // Save the interruption. Startup notifies the owner instead of auto-resuming desktop work.
       if (info.state === 'stopped' && transition(info, 'interrupted')) { info.report = CUT_OFF; this.save(info); return; }
-      delete info.cutOff; // It finished on its own while Pi was closing.
+      delete info.cutOff; delete info.cutOffNotified; // It finished on its own while Pi was closing.
     }
     // Its cut-off children were named to it when it was resumed; having ended on its own, it no longer will resume them.
-    if (!this.closing) for (const run of this.history.descendants(info.id)) if (run.cutOff) { delete run.cutOff; this.save(run); }
+    if (!this.closing) for (const run of this.history.descendants(info.id)) if (run.cutOff) { delete run.cutOff; delete run.cutOffNotified; this.save(run); }
     if (info.connected) return; // It handed off above.
     // Said plainly, so the parent does not take the user's choice for a failure and delegate the task again.
     if (this.deleting.has(info.id)) info.report = 'Deleted by the user while it was working. The user dropped this task on purpose: do not redo it or delegate it again unless they ask.';
@@ -1115,7 +1173,7 @@ export class Children {
         throw new Error('Parent or profile is stopping.');
       }
       // The finished record stays untouched (and resumable) unless the new one is saved.
-      const { ended: _ended, cutOff: _cutOff, pausedOnClose: _pausedOnClose, ...rest } = run;
+      const { ended: _ended, cutOff: _cutOff, cutOffNotified: _cutOffNotified, pausedOnClose: _pausedOnClose, ...rest } = run;
       const cut = [...this.history.records.values()].filter(r => r.parentId === id && r.cutOff);
       const prompt = [cutOffChildren(text, cut.filter(r => !r.computer).map(r => r.id)),
         ...cut.filter(r => r.computer).map(r => desktopInterrupted(r.id))].join('\n\n');
@@ -1147,7 +1205,7 @@ export class Children {
     const resumed: string[] = [], lines: string[] = [], orphans: string[] = [];
     // Always the current record: a `tell` during startup may have resumed the run and replaced it meanwhile.
     const current = (id: string) => { const run = this.history.records.get(id); return run?.cutOff ? run : undefined; };
-    const drop = (run: RunInfo) => { delete run.cutOff; this.save(run); };
+    const drop = (run: RunInfo) => { delete run.cutOff; delete run.cutOffNotified; this.save(run); };
     for (const id of cut) {
       const run = current(id);
       if (!run) continue;
@@ -1190,24 +1248,32 @@ export class Children {
    * (see `RunInfo.window`). Its agent loop, tools and transcript stay there; this process keeps its record and delivers its handoff.
    */
   private registerWindow(window: RemoteWindow) {
-    const { id, task, cwd, model, thinking, title, pid, session, after, completing } = window, known = this.history.records.get(id);
-    if (known && placement(known) !== 'window') throw new Error(`${id} is already a run in this profile`);
-    const where = { pid, session, after };
-    this.save(known ? { ...known, window: where } : { id, task, cwd, model, thinking, ...(title ? { title } : {}), parentSession: this.options.parentSession ?? '',
+    const { id, task, cwd, model, thinking, title, pid, session, after, completing, persistent } = window, known = this.history.records.get(id);
+    if (known && (placement(known) !== 'window' || (known.window?.completing || this.completingWindows.has(id)) && !completing)) {
+      throw new Error(`${id} is already ${known.handoff || known.window?.completing || this.completingWindows.has(id) ? 'ending or ended' : 'a run'} in this profile`);
+    }
+    const where = { pid, session, after, ...(persistent ? { persistent: true } : {}), ...(completing ? { completing: true } : {}) };
+    this.save(known ? { ...known, cwd, model, thinking, window: where } : { id, task, cwd, model, thinking, ...(title ? { title } : {}), parentSession: this.options.parentSession ?? '',
       depth: 1, started: Date.now(), state: 'running', guidance: [], connected: true, window: where });
     if (completing) this.markCompleting(id);
     return !known;
   }
-  async adopt(window: RemoteWindow, { announce = true } = {}) {
+  private announceWindow(window: RemoteWindow) {
     const { id, cwd, task } = window;
     const opening = parseSkillBlocks(task)?.body ?? task;
     const byAgent = AGENT_OPENED_WINDOW.test(opening);
-    if (this.registerWindow(window) && announce) await this.report(formatWindowOpened({
+    return this.report(formatWindowOpened({
       agent: id, by: byAgent ? 'agent' : 'user', cwd, task: byAgent ? opening : task, external: true,
     }), { quiet: true });
   }
+  async adopt(window: RemoteWindow, { announce = true } = {}) {
+    if (this.registerWindow(window) && announce) await this.announceWindow(window);
+  }
   private prepareRemoteEnd(run: RunInfo, reason: FinishReason, written?: RemoteHandoff) {
-    run.handoff = { reason, ...(written?.unread?.length ? { unread: written.unread } : {}) }; run.ended = Date.now();
+    const held = run.queuedReports?.map(r => r.text) ?? [];
+    delete run.queuedReports;
+    const unread = [...held, ...(written?.unread ?? [])];
+    run.handoff = { reason, ...(unread.length ? { unread } : {}) }; run.ended = Date.now();
     if (written?.undelivered?.length) {
       const now = Date.now();
       run.guidance.push(...written.undelivered.map(text => ({ text, date: now, state: 'undelivered' as const, from: 'manager' as const })));
@@ -1215,6 +1281,36 @@ export class Children {
     transition(run, reason === 'complete' ? 'completed' : 'interrupted');
     this.save(run);
     this.inheritChildren(run.id);
+  }
+  /** Explicitly ends a connected RPC window (live or suspended), committing its interrupted ending and transcript copy
+   * immediately and returning the background handoff delivery promise (undefined when already ended or never registered). */
+  endWindow(id: string): Promise<void> | undefined {
+    let run = this.history.records.get(id);
+    if (run) requireLocal(run);
+    const queued = queuedWindows(this.profileDirectory).find(w => w.id === id);
+    if (!run) {
+      if (!queued) return undefined;
+      this.registerWindow(queued);
+      run = this.history.records.get(id);
+      if (!run) return undefined;
+    }
+    if (!run.window) throw new Error(`${id} is not a connected window.`);
+    if (run.handoff || !isActiveRun(run)) return undefined;
+    // A live /complete owns the ending. Its socket close still interrupts it if the writer dies.
+    if (this.completingWindows.has(id) && !queued?.reason) return undefined;
+    this.completingWindows.delete(id);
+    const open = this.windows.get(id);
+    this.windows.delete(id);
+    open?.close?.();
+    const reason = queued?.reason ?? 'disconnected';
+    this.prepareRemoteEnd(run, reason, queued);
+    this.keepTranscript(run);
+    unqueueWindow(this.profileDirectory, id);
+    const work = this.deliverHandoff(run, undefined, queued?.text)
+      .catch(error => this.warn(`Could not deliver handoff for window ${id}: ${String(error)}`))
+      .finally(() => { this.completions.delete(work); this.changed(); });
+    this.completions.add(work);
+    return work;
   }
   /** A window in its own process has ended. `written`: the handoff it wrote itself (/complete), plus any guidance/reports it never read; without text the compactor writes it from the window's transcript. */
   async endRemote(id: string, reason: FinishReason, written?: RemoteHandoff) {
@@ -1238,10 +1334,20 @@ export class Children {
     // Windows that found no owner queued themselves; one still running without a reason is left for later.
     // Register and transfer synchronously, before startup's concurrent resumeCutOff() scans for roots.
     const pending: { id: string; run: RunInfo; written: RemoteHandoff }[] = [];
+    const suspendedNew: RemoteWindow[] = [];
     for (const window of queuedWindows(this.profileDirectory)) {
       if (!window.reason && alive(window.pid)) continue;
-      const { reason = 'disconnected' } = window, known = this.history.records.get(window.id);
+      const known = this.history.records.get(window.id);
       if (known && placement(known) === 'machine') continue;
+      // A persistent window that closed or crashed without `/complete` or an explicit end is suspended, not ended.
+      if (window.persistent && !window.reason && !window.completing) {
+        try {
+          if (!known) { this.registerWindow(window); suspendedNew.push(window); }
+          unqueueWindow(this.profileDirectory, window.id);
+        } catch (error) { this.warn(`Could not recover suspended window ${window.id}: ${String(error)}`); }
+        continue;
+      }
+      const { reason = 'disconnected' } = window;
       try {
         if (!known || known.window && !known.handoff?.delivered) {
           if (!known || isActiveRun(known)) this.registerWindow(window);
@@ -1265,6 +1371,10 @@ export class Children {
       transition(run, run.handoff.reason === 'complete' ? 'completed' : 'interrupted'); this.save(run);
     }
     const recovery = (async () => {
+      for (const window of suspendedNew) {
+        try { await this.announceWindow(window); }
+        catch (error) { this.warn(`Could not announce suspended window ${window.id}: ${String(error)}`); }
+      }
       for (const { id, run, written } of pending) {
         try {
           await this.deliverHandoff(run, undefined, written.text);

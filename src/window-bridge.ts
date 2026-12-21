@@ -19,7 +19,7 @@ import type { AssistantMessage, UserMessage } from '@earendil-works/pi-ai';
 const errorText = (error: unknown) => error instanceof Error ? error.message : String(error);
 /** What a registered window may still ask: its agent and conversation are its own, its subagents run here. The reply to
  * `register` lists them, so a window knows what an older owner can't do. */
-const REMOTE_ACTIONS: readonly Action[] = ['handoff', 'tell-main', 'spawn', 'tell', 'models', 'completing', 'computer', 'computer-ready'];
+const REMOTE_ACTIONS: readonly Action[] = ['handoff', 'tell-main', 'spawn', 'tell', 'models', 'completing', 'suspend', 'computer', 'computer-ready'];
 const ZOOM = Type.Object({ id: Type.String({ pattern: '^[\\w-]+$' }), page: Type.Object({
   offset: Type.Optional(Type.Integer({ minimum: 0 })), limit: Type.Optional(Type.Integer({ minimum: 1, maximum: PAGE })),
 }) });
@@ -127,6 +127,13 @@ export async function serveWindows(directory: string, children: Children, availa
             // An RPC host's go-ahead for what interactive Pi does at every start (see index.ts).
             ready();
             await children.resumeCutOff();
+          } else if (frame.action === 'end-window') {
+            if (child) throw new Error('This connection cannot end another window');
+            ready();
+            const id = frame.text?.trim();
+            if (!id || !/^[a-zA-Z0-9-]+$/.test(id)) throw new Error('An exact window ID is required');
+            const delivery = children.endWindow(id);
+            if (delivery) track(delivery);
           } else if (isImportAction(frame.action)) {
             // Not `ready()`: that refuses while an import is pending or running, which is what a pause, resume or discard is for. The importer has the import's own guards.
             if (!importer) throw new Error('This Pi takes no imports');
@@ -159,7 +166,11 @@ export async function serveWindows(directory: string, children: Children, availa
             // Its subagents' reports and main-agent guidance: the window's agent gets them as it would a report (rpc-window.ts).
             // Cut to fit a frame: the head names the agent, whose whole chat zoom reads. A window already in /complete takes neither.
             if (!window.completing) {
-              disconnect = children.connectWindow(child, text => { send({ kind: 'event', name: 'message', text: shorten(text, ANSWER_LIMIT) }); return !socket.destroyed; }, { receives: !!window.receives });
+              disconnect = children.connectWindow(
+                child,
+                text => { send({ kind: 'event', name: 'message', text: shorten(text, ANSWER_LIMIT) }); return !socket.destroyed; },
+                { receives: !!window.receives, close: () => { send({ kind: 'event', name: 'finished', text: 'Conversation ended.' }); socket.end(); } },
+              );
             }
             send({ kind: 'reply', id: frame.id, text: capabilities }); return;
           } else if (frame.action === 'start') {
@@ -205,6 +216,8 @@ export async function serveWindows(directory: string, children: Children, availa
             }
             // /complete has begun: from now on its subagents report to the main chat, and tell refuses guidance.
             if (frame.action === 'completing') { disconnect?.(); children.markCompleting(child); send({ kind: 'reply', id: frame.id }); return; }
+            // Clean close of a persistent window: detach before the socket drops so concurrent subagent reports queue instead of hitting a half-closed socket.
+            if (frame.action === 'suspend') { disconnect?.(); send({ kind: 'reply', id: frame.id }); return; }
             if (frame.action === 'machines') { send({ kind: 'reply', id: frame.id, text: JSON.stringify(children.remote?.machines ?? []) }); return; }
             if (frame.action === 'models') { send({ kind: 'reply', id: frame.id, text: children.models(frame.text || undefined) }); return; }
             if (frame.action === 'handoff') {
@@ -328,8 +341,9 @@ export async function serveWindows(directory: string, children: Children, availa
     const connection = ended.then(async () => {
       clearInterval(timer); controller.abort(); connections.delete(socket);
       await queue; disconnect?.();
-      // A window running its own agent outlives this owner: it hands off to whoever owns the profile when it ends.
-      if (child && remote) { if (!closing) await children.endRemote(child, 'disconnected'); }
+      // A window running its own agent outlives this owner: it hands off to whoever owns the profile when it ends,
+      // unless it opted into persistence (where disconnects suspend it until /complete or an explicit end-window).
+      if (child && remote) { if (!closing && !children.shouldSuspendRemote(child)) await children.endRemote(child, 'disconnected'); }
       else if (child && !attached) await children.finish(child, closing ? 'owner-stopped' : 'disconnected');
     });
     track(connection);

@@ -138,6 +138,7 @@ export default function optchat(pi: ExtensionAPI) {
   pi.registerFlag('optchat-worker', { description: 'Serve remote agents in this dedicated workspace (RPC only)', type: 'string' });
   pi.registerFlag('optchat-profile', { description: 'OptChat profile (required for noninteractive sessions without a saved binding)', type: 'string' });
   pi.registerFlag('optchat-connect', { description: 'pi -p or RPC on a profile open in another Pi: auto (join it if busy, default), join (only join), off (error if busy)', type: 'string', default: 'auto' });
+  pi.registerFlag('optchat-persist-window', { description: 'Keep an RPC connected window open across disconnects until /complete or an explicit end', type: 'boolean', default: false });
   pi.registerFlag('optchat-agent', { description: 'Open an existing background agent by exact ID in this terminal (TUI only; requires a running profile owner)', type: 'string' });
   /** `pi -p` joins with its prompt, an RPC session as a window running its own agent. JSON output carries Pi's own events, which a joined reply would bypass. */
   const connectFor = (ctx: ExtensionContext) => {
@@ -357,7 +358,7 @@ export default function optchat(pi: ExtensionAPI) {
   const joinBusy = async (name: string, ctx: ExtensionContext, options: Parameters<typeof openRemoteWindow>[3] = {}) => {
     if (ctx.mode !== 'rpc') { joined = await joinProfile(name); return; }
     const old = rpcWindow; rpcWindow = undefined; await old?.close();
-    rpcWindow = await openRemoteWindow(pi, ctx, name, options); fault = undefined;
+    rpcWindow = await openRemoteWindow(pi, ctx, name, { persistent: pi.getFlag('optchat-persist-window') === true, ...options }); fault = undefined;
   };
   /** Opens `name` here, or joins it where --optchat-connect says to; a busy profile it may not join throws ProfileBusyError. */
   const openOrJoin = async (name: string, ctx: ExtensionContext) => {

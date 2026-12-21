@@ -18,6 +18,8 @@ export const MAIN_GUIDANCE = '[Main agent guidance]\n';
 export const REPORT_TYPE = 'optchat-report';
 /** The closing message that asks a remote window for its handoff (`windowHandoff`). */
 export const HANDOFF_TYPE = 'optchat-handoff-request';
+/** Records a persistent RPC window's durable run ID and opening task in its Pi session, so reopens keep the same conversation identity. */
+export const WINDOW_TYPE = 'optchat-window';
 /** Marks where a remote window's conversation completed in its Pi session (see `RunInfo.window.after`). */
 export const COMPLETED_TYPE = 'optchat-window-completed';
 

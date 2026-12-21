@@ -41,14 +41,16 @@ export function alive(pid: number) {
 }
 /** What a connected window in its own process tells the owner about itself (see `RunInfo.window`).
  * `receives`: the window handles incoming `message` events from the owner (absent on pi-optchat 0.12.2 and earlier).
- * `completing`: `/complete` is already writing its handoff, so the owner must not send it guidance or reports. */
-export type RemoteWindow = Pick<RunInfo, 'id' | 'task' | 'cwd' | 'model' | 'thinking' | 'title'> & NonNullable<RunInfo['window']> & { receives?: boolean; completing?: boolean };
+ * `completing`: `/complete` is already writing its handoff, so the owner must not send it guidance or reports.
+ * `persistent`: disconnects suspend the window instead of ending it until `/complete` or an explicit `endWindow`. */
+export type RemoteWindow = Pick<RunInfo, 'id' | 'task' | 'cwd' | 'model' | 'thinking' | 'title'> & NonNullable<RunInfo['window']> & { receives?: boolean };
 export function isRemoteWindow(value: unknown): value is RemoteWindow {
   return record(value) && ['id', 'task', 'cwd', 'model', 'thinking'].every(k => typeof value[k] === 'string') && /^[a-zA-Z0-9-]+$/.test(String(value.id))
     && Number.isSafeInteger(value.pid) && (value.title === undefined || typeof value.title === 'string')
     && (value.session === undefined || typeof value.session === 'string' && value.session.endsWith('.jsonl'))
     && (value.after === undefined || typeof value.after === 'number')
     && (value.receives === undefined || typeof value.receives === 'boolean')
+    && (value.persistent === undefined || typeof value.persistent === 'boolean')
     && (value.completing === undefined || typeof value.completing === 'boolean');
 }
 /** Only the run's own conversation (see `RunInfo.window`). Once a window ends, only read the copy: Pi can reuse the live file. */
@@ -165,7 +167,9 @@ export class RunHistory {
       if (placement(run) === 'machine') continue;
       try {
         // A window in its own process outlives the owner that registered it: it hands off when it ends, to whoever owns the profile then.
-        if (isActiveRun(run) && !(run.window && alive(run.window.pid))) {
+        // A persistent window stays open across process stops until `/complete` or an explicit `endWindow`, unless `/complete` was already under way.
+        const keepOpen = !!run.window && (alive(run.window.pid) || !!run.window.persistent && !run.window.completing);
+        if (isActiveRun(run) && !keepOpen) {
           if (run.connected) run.handoff ??= { reason: 'owner-stopped' };
           else markForRestart(run);
           transition(run, 'interrupted'); run.ended = Date.now();

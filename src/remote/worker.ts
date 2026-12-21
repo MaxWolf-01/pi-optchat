@@ -36,7 +36,7 @@ function pruneReceipts(dir: string, warn: (message: string) => void) {
 /** Home needs pending guidance, not the history already in the transcript. A single oversized task,
  * report or handoff must not prevent the snapshot reaching ready (and the outbox replay after it). */
 function projection(run: RunInfo): RunInfo {
-  const projected = { ...run, pendingReport: undefined, guidance: run.guidance.filter(g => g.state !== 'delivered') };
+  const projected = { ...run, pendingReport: undefined, queuedReports: undefined, cutOffNotified: undefined, guidance: run.guidance.filter(g => g.state !== 'delivered') };
   // Running paths are reservations; old terminal records may also name files Pi never wrote.
   if (projected.sessionFile && (isActiveRun(run) || !existsSync(projected.sessionFile))) delete projected.sessionFile;
   if (Buffer.byteLength(JSON.stringify(projected)) < 3_900_000) return projected;

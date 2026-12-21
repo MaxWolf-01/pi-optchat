@@ -2,8 +2,8 @@ import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
 import { once } from 'node:events';
-import { existsSync, mkdtempSync, readFileSync, rmSync, statSync, utimesSync, writeFileSync } from 'node:fs';
-import { createConnection } from 'node:net';
+import { existsSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, utimesSync, writeFileSync } from 'node:fs';
+import { createConnection, Socket } from 'node:net';
 import { homedir, tmpdir } from 'node:os';
 import { basename, join } from 'node:path';
 import { test, type TestContext } from 'node:test';
@@ -15,6 +15,7 @@ import { Children } from '../src/agents.ts';
 import { REMOTE_PROTOCOL, applyMemoryDelta, attachAgent, memoryDelta, memoryDirectory, memoryManifest, profileSocket, readRuns } from '../src/files.ts';
 import { Memory } from '../src/memory.ts';
 import { PendingReports } from '../src/pending-reports.ts';
+import { TranscriptPulls } from '../src/remote/transcripts.ts';
 import { serveHome } from '../src/remote/home.ts';
 import { MAX_FRAME, receive, send, type CatalogEvent, type ToHome, type ToWorker } from '../src/remote/protocol.ts';
 import { OFFLINE, serveWorker } from '../src/remote/worker.ts';
@@ -636,10 +637,13 @@ test('finished runs zoom offline across Home restarts; resume refreshes the copy
   const f = await setup(t); f.bridge();
   const id = await f.start('first task'), copy = join(f.dir, 'runs', 'remote', `${id}.jsonl`);
   await until(() => f.home.history.records.get(id)?.sessionFile === copy);
+  const orphan = `${copy}.${randomUUID()}.part`;
+  writeFileSync(orphan, 'interrupted download');
   const first = new UsageLedger(f.dir).entries;
   assert.equal(first.length, 1);
   assert.equal(first[0].role, 'subagent'); assert.equal(first[0].session, 'main'); assert.equal(first[0].runId, id);
   await f.restartHome('next session');
+  assert.equal(existsSync(orphan), false);
   const [zoom] = memoryTools(() => f.memory, (id, page, signal) => f.home.page(id, page, signal));
   const chat = async () => textContent((await zoom.execute('', { id }, AbortSignal.timeout(1000))).content);
   assert.match(await chat(), /talk\|Reply: .*first task/s);
@@ -665,9 +669,53 @@ test('finished runs zoom offline across Home restarts; resume refreshes the copy
   assert.equal(existsSync(copy), false); assert.equal(readRuns(f.dir).length, 0);
 });
 
+test('transcript pulls stage bytes on disk, discard failed and superseded copies, and drain to the next pull', async t => {
+  const f = await setup(t), socket = new Socket(), warnings: string[] = [];
+  t.mock.method(socket, 'write', () => true);
+  const pulls = new TranscriptPulls(socket, f.home, message => warnings.push(message));
+  const dir = join(f.dir, 'runs', 'remote'), parts = () => readdirSync(dir).filter(name => name.endsWith('.part'));
+  const start = (id: string) => {
+    const run = f.home.project('lab', { id, task: id, cwd: f.workspace, model: 'fixture', thinking: 'off', state: 'completed',
+      started: 1, ended: 2, depth: 1, guidance: [], parentSession: 'main' });
+    pulls.observe(run); pulls.next();
+    return run;
+  };
+  const chunk = (id: string, text: string) => pulls.receive({ kind: 'transcript', id, data: Buffer.from(text).toString('base64') });
+  const end = (id: string, error?: string) => pulls.receive({ kind: 'transcript', id, error });
+  start('error'); start('drop');
+  const resumed = start('resume');
+  start('empty'); start('publish'); start('ok'); start('lost');
+  chunk('error', 'partial');
+  assert.equal(readFileSync(join(dir, parts()[0]), 'utf8'), 'partial');
+  assert.equal(existsSync(join(dir, 'error.jsonl')), false);
+  end('error', 'worker read failed');
+  assert.match(warnings.shift()!, /worker read failed/);
+  assert.deepEqual(parts(), []);
+  chunk('drop', 'partial'); pulls.drop('drop'); chunk('drop', 'late');
+  assert.deepEqual(parts(), []);
+  end('drop');
+  chunk('resume', 'earlier finish'); f.home.history.save({ ...resumed, ended: 3 }); end('resume');
+  chunk('empty', ''); end('empty');
+  const fail = t.mock.method(f.home, 'keepRemoteTranscript', () => { throw new Error('rename failed'); });
+  chunk('publish', 'complete'); end('publish');
+  fail.mock.restore();
+  assert.match(warnings.shift()!, /rename failed/);
+  assert.deepEqual(parts(), []);
+  chunk('ok', 'one'); chunk('ok', 'two'); end('ok');
+  assert.deepEqual(readdirSync(dir).filter(name => name.endsWith('.jsonl')), ['ok.jsonl']);
+  assert.equal(readFileSync(f.home.history.records.get('ok')!.sessionFile!, 'utf8'), 'onetwo');
+  chunk('lost', 'partial');
+  const closed = once(socket, 'close'); socket.destroy(); await closed;
+  assert.deepEqual(parts(), []);
+  assert.deepEqual(warnings, []);
+});
+
 test('reconnect catches up a large finished transcript after a broken transfer; a missing worker record does not delete it', async t => {
   const f = await setup(t), id = 'large', file = join(f.workspace, 'large.jsonl');
-  const data = JSON.stringify({ type: 'message', message: { role: 'user', content: '🌍'.repeat(1_200_000) } }) + '\n';
+  const charge = (id: string) => JSON.stringify({ type: 'usage', id, timestamp: new Date().toISOString(), usage: emptyUsage() });
+  const data = [charge('first'), JSON.stringify({ type: 'message', id: 'big', timestamp: new Date().toISOString(),
+    message: { role: 'toolResult', content: [{ type: 'text', text: '🌍'.repeat(1_200_000) }],
+      timestamp: Date.now(), usage: emptyUsage() } }), charge('last')].join('\n');
   writeFileSync(file, data);
   f.children.history.save({ id, task: 'large', cwd: f.workspace, model: 'fixture', thinking: 'off', state: 'completed',
     started: 1, ended: 2, depth: 1, guidance: [], parentSession: 'main', sessionFile: file });
@@ -680,6 +728,7 @@ test('reconnect catches up a large finished transcript after a broken transfer; 
   await until(() => f.home.history.records.get(id)?.sessionFile);
   const copy = f.home.history.records.get(id)!.sessionFile!;
   assert.equal(readFileSync(copy, 'utf8'), data);
+  assert.deepEqual(new UsageLedger(f.dir).entries.map(e => e.model), ['session overhead', 'tool usage (model unavailable)', 'session overhead']);
   disconnect(); f.children.history.records.delete(id);
   const idle = f.idle.length;
   f.bridge(); await until(() => f.idle.length > idle);

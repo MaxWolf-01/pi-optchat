@@ -4,6 +4,10 @@ import { mkdtempSync, readdirSync, readFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { crc32, deflateSync } from 'node:zlib';
+import { createAgentSession, ModelRegistry, ModelRuntime } from '@earendil-works/pi-coding-agent';
+import { Type } from 'typebox';
+import { Children } from '../src/agents.ts';
+import { fixtureProvider, type Sent } from './fixtures/rpc-provider.ts';
 import { saveImages } from '../src/images.ts';
 import { Memory } from '../src/memory.ts';
 import { PAGE, Refused, type Compression, type Compressor } from '../src/core/memory.ts';
@@ -64,6 +68,44 @@ test('a large image is shrunk to 2048 px on its long side and about 1.5 MB', () 
   assert.deepEqual([gradient.bytes.readUInt32BE(16), gradient.bytes.readUInt32BE(20)], [2048, 1536]);
   assert.match(noisy.file, /\.jpg$/);
   assert.ok(noisy.bytes.length <= 1.5 * 1024 * 1024, `${noisy.bytes.length} bytes`);
+}));
+
+for (const [mode, modelWidth] of [['Pi defaults', undefined], ['model limit, Pi auto-resize off', 1024]] as const)
+test(`a child resizes tool images once, keeping original coordinates and metadata (${mode})`, () => withMemory(async (memory, dir) => {
+  const runtime = await ModelRuntime.create({ authPath: join(dir, 'auth.json'), modelsPath: null, modelsStorePath: join(dir, 'models-cache.json'), refreshOnCreate: false });
+  const calls: Sent[] = [], provider = fixtureProvider(calls, (_, role) => role === 'user' ? 'CALL capture {}' : undefined);
+  const inputLimits = modelWidth ? { images: { resize: { maxWidth: modelWidth } } } : undefined;
+  runtime.registerProvider('fixture', { ...provider, models: provider.models?.map(model => ({ ...model, input: ['text', 'image'], inputLimits })) });
+  const small = image(png(2, 2, () => [255, 0, 0])), bad = image(Buffer.from('not a png'));
+  const wide = image(png(4096, 32, () => [255, 0, 0])), text = { type: 'text' as const, text: 'screenshot' };
+  const details = { screen: 2 }, structuredContent = { title: 'Desktop' };
+  const children = new Children(memory, new ModelRegistry(runtime), () => ({ provider: 'fixture', model: 'fixture', thinking: 'off' }), () => '',
+    async () => {}, assert.fail, dir, { createSession: options => {
+      if (modelWidth) options?.settingsManager?.setImageAutoResize(false);
+      return createAgentSession({ ...options, modelRuntime: runtime, customTools: [{ name: 'capture', label: 'Capture', description: 'Screenshot',
+        parameters: Type.Object({}), execute: async () => ({ content: [text, wide, small, bad], details, structuredContent }) }] });
+    } });
+  try {
+    const [id] = await children.spawn([{ task: 'Take a screenshot' }], dir);
+    const live = children.live(id)!;
+    let result: unknown;
+    live.session.subscribe(event => { if (event.type === 'tool_execution_end') result = event.result; });
+    await live.completion;
+    const saved = children.transcript(id)?.find(message => message.role === 'toolResult');
+    assert.ok(saved);
+    const resized = saved.content[1];
+    assert.equal(resized.type, 'image');
+    const width = modelWidth ?? 2000, bytes = Buffer.from(resized.data, 'base64');
+    assert.equal(bytes.readUInt32BE(16), width);
+    const note = saved.content[2];
+    assert.equal(note.type, 'text');
+    assert.ok(note.text.includes(`original 4096x32, displayed at ${width}x${bytes.readUInt32BE(20)}. Multiply coordinates by ${(4096 / width).toFixed(2)}`));
+    assert.deepEqual(saved.content, [text, resized, note, small, bad]);
+    assert.deepEqual(saved.details, details);
+    assert.ok(result && typeof result === 'object' && 'structuredContent' in result);
+    assert.deepEqual(result.structuredContent, structuredContent);
+    assert.ok(calls[1].messages.at(-1)?.includes(resized.data));
+  } finally { await children.close(); }
 }));
 
 /** A memory on `compress`, with one small red image kept. */

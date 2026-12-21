@@ -1,7 +1,7 @@
 import { randomUUID } from 'node:crypto';
-import { appendFileSync } from 'node:fs';
+import { appendFileSync, closeSync, openSync, readSync } from 'node:fs';
 import type { AssistantMessage } from '@earendil-works/pi-ai';
-import type { SessionEntry } from '@earendil-works/pi-coding-agent';
+import { parseSessionEntries, type FileEntry, type SessionEntry } from '@earendil-works/pi-coding-agent';
 import { appendJson } from './store.ts';
 import { loadUsage, selectUsage, usageFile, usageWarnings, validEntry, type UsageEntry, type UsageRange } from './usage-record.ts';
 export { cacheShare, emptyUsage, ranges, summarizeUsage, type UsageEntry, type UsageRange, type UsageRole } from './usage-record.ts';
@@ -32,7 +32,26 @@ export class UsageLedger {
   backfill(entries: SessionEntry[], session: string, role: 'main' | 'subagent' = 'main', runId?: string) {
     const cursorKey = `${session}:${runId ?? ''}`;
     const cursor = this.cursors.get(cursorKey) ?? 0;
-    for (const entry of entries.slice(cursor <= entries.length ? cursor : 0)) {
+    this.record(entries.slice(cursor <= entries.length ? cursor : 0), session, role, runId);
+    this.cursors.set(cursorKey, entries.length);
+  }
+  /** Backfill a completed download without loading its whole transcript (including images) into memory. */
+  backfillFile(file: string, session: string, runId: string) {
+    const buffer = Buffer.allocUnsafe(256 * 1024), decoder = new TextDecoder();
+    const fd = openSync(file, 'r');
+    let tail = '';
+    try {
+      for (let n; (n = readSync(fd, buffer)) > 0;) {
+        const chunk = decoder.decode(buffer.subarray(0, n), { stream: true }), end = chunk.lastIndexOf('\n') + 1;
+        if (!end) { tail += chunk; continue; }
+        this.record(parseSessionEntries(tail + chunk.slice(0, end)), session, 'subagent', runId);
+        tail = chunk.slice(end);
+      }
+      this.record(parseSessionEntries(tail + decoder.decode()), session, 'subagent', runId);
+    } finally { closeSync(fd); }
+  }
+  private record(entries: FileEntry[], session: string, role: 'main' | 'subagent', runId?: string) {
+    for (const entry of entries) {
       // Pi forks preserve entry IDs/timestamps. Never count inherited responses twice.
       const id = `entry:${entry.id}:${entry.timestamp}`;
       if (entry.type === 'message') {
@@ -46,7 +65,6 @@ export class UsageLedger {
         this.add({ id, date: entry.timestamp, role, session, runId, model: 'session overhead', usage: entry.usage });
       }
     }
-    this.cursors.set(cursorKey, entries.length);
   }
   select(range: UsageRange, session: string, now = Date.now()) { return selectUsage(this.entries, range, now, session); }
 }

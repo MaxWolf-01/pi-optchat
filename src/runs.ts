@@ -151,6 +151,13 @@ export class RunHistory {
   private readonly directory: string;
   constructor(profileDirectory: string) {
     this.directory = join(profileDirectory, 'runs');
+    // Home owns the profile and no links are open yet. A crash can leave interrupted downloads behind.
+    const remote = join(this.directory, 'remote');
+    if (existsSync(remote)) for (const file of readdirSync(remote)) {
+      if (!file.endsWith('.part')) continue;
+      try { rmSync(join(remote, file), { force: true, maxRetries: 3 }); }
+      catch (error) { this.warnings.push(`Could not discard remote transcript ${file}: ${String(error)}`); }
+    }
     const files = existsSync(this.directory) ? readdirSync(this.directory) : [];
     for (const run of readRuns(profileDirectory, warning => this.warnings.push(warning))) {
       this.records.set(run.id, run);

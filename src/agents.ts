@@ -9,6 +9,7 @@ import type { AgentMessage } from '@earendil-works/pi-agent-core';
 import type { Api, Model } from '@earendil-works/pi-ai';
 import { allowSearch, SEARCH_DOC, VIEW_DOC } from './core/prompts.ts';
 import { batchPeers, windowHandoff, CONNECTED, cutOffChildren, delegation, machinesHint, NO_DELEGATION, NOT_CONNECTED, RESTARTED, STEERABLE, SUBAGENT } from './prompts.ts';
+import { shrinkToolImages } from './images.ts';
 import { memoryTools } from './tools.ts';
 import { completeWindowTool } from './window-tools.ts';
 import { searchTool } from './core/tools.ts';
@@ -26,7 +27,7 @@ import { childInput, formatWindowOpened, splitChildTask } from './core/messages.
 import { alive, markForRestart, runMessages, windowEntries, placement, requireLocal, CUT_OFF, reportHead, RunHistory, isActiveRun, isRunning, isSibling, transition, savedSession, undelivered, sentText, queuedWindows, unqueueWindow, type Guidance, type RemoteHandoff, type RemoteWindow, type RunInfo, type RunState, type FinishReason } from './runs.ts';
 import { Adoption, type WindowDestination } from './adoption.ts';
 import { ReportBatch, type ChildReport, type HoldReports } from './report-batch.ts';
-import { atomicWrite } from './store.ts';
+import { atomicWrite, publishFile } from './store.ts';
 import { UsageLedger } from './usage.ts';
 import { fullChat, refreshFraction, runLabel, runTranscript, textContent } from './transcript.ts';
 import { Type, type Static } from 'typebox';
@@ -305,11 +306,12 @@ export class Children {
     if (!isDeepStrictEqual(projection, existing)) this.save(projection);
     return projection;
   }
-  keepRemoteTranscript(run: RunInfo, data: Buffer) {
-    const sessionFile = join(this.profileDirectory, 'runs', 'remote', `${run.id}.jsonl`);
-    atomicWrite(sessionFile, data);
+  remoteTranscriptFile(id: string) { return join(this.profileDirectory, 'runs', 'remote', `${id}.jsonl`); }
+  keepRemoteTranscript(run: RunInfo, part: string) {
+    const sessionFile = this.remoteTranscriptFile(run.id);
+    publishFile(part, sessionFile);
     // Publish the pointer last: if interrupted before usage is durable, the next snapshot retries both.
-    this.options.usage?.backfill(sdk.parseSessionEntries(data.toString('utf8')).filter(e => e.type !== 'session'), run.parentSession, 'subagent', run.id);
+    this.options.usage?.backfillFile(sessionFile, run.parentSession, run.id);
     this.save({ ...run, sessionFile });
   }
   forget(machine: string, id: string) { this.history.forget(machine, id); this.changed(); }
@@ -508,6 +510,7 @@ export class Children {
         if (provider) pi.registerProvider(o.model.provider, provider);
         // SDK customTools override extension tools. A connected window needs to be able to replace spawn.
         const syncSpawn = connected && delegates ? registerSpawn(pi, spawn) : undefined;
+        pi.on('tool_result', shrinkToolImages);
         if (!connected) childView(pi, o.sessionManager, this.memory, this.options.now);
         // Same multi-skill and mid-message `/skill:` expansion as the main session (for steered/resumed messages and connected windows).
         // Skip `source: 'extension'` (requeued steers, interrupt continuations, child reports, handoffs), which are already prepared.

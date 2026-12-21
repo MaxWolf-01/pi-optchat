@@ -31,7 +31,7 @@ for one (no sleep, no polling): go on, or end your turn and tell the user what
 is running. The same goes for anything slow, such as CI or a deploy: don't sit
 polling it yourself at the end of a task, start a subagent to watch it, and
 move on. A message starting "[OptChat status]" is OptChat's own note on which
-subagents are running, not the user.`;
+subagents are running and which connected windows are open, not the user.`;
 export const SUBAGENT = `You are a subagent of OptChat, an AI agent that works for one user in a
 single chat that never ends. OptChat gave you a task. Do it yourself, with
 your tools, following the user's instructions at the end of this

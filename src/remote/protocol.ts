@@ -38,7 +38,8 @@ export type ToWorker = Request | { kind: 'pull'; id: string }
   | { kind: 'hello'; version: typeof REMOTE_PROTOCOL; cwd?: string; context?: Context; known?: Record<string, string> }
   | { kind: 'ack'; seq: number } | { kind: 'release'; id: string; window: string; rollback?: boolean };
 export type ToHome = Reply | Transcript | { kind: 'event'; event: Event } | { kind: 'run'; run: RunInfo }
-  | { kind: 'deleted'; id: string } | { kind: 'ready'; computer?: boolean; ids: string[]; idle: boolean; contextHash?: string } | { kind: 'idle'; idle: boolean };
+  | { kind: 'deleted'; id: string } | { kind: 'ready'; computer?: boolean; ids: string[]; idle: boolean; contextHash?: string; windows?: string[] }
+  | { kind: 'idle'; idle: boolean; windows?: string[] };
 
 export function contextHash(context: Context): string {
   return createHash('sha256').update(JSON.stringify(context)).digest('hex');

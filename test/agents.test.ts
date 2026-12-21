@@ -1462,6 +1462,30 @@ test('a ~\\ task cwd is the home directory on Windows only', () => {
   assert.equal(taskDirectory('/base', '~/project', false), join(homedir(), 'project'));
 });
 
+test('Main sees idle terminal windows and live RPC registrations separately from their children', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'optchat-open-windows-'));
+  const { children, asked } = await busyChildren(dir, []);
+  try {
+    const [terminal] = await children.spawn([{ task: 'talk' }], dir, undefined, undefined, true);
+    await until(() => asked.length === 1);
+    await children.interrupt(terminal);
+    const id = 'remote01';
+    await children.adopt({ id, task: 'talk', cwd: dir, model: 'optchat-test/child', thinking: 'minimal', pid: process.pid });
+    assert.deepEqual(children.openWindows.map(w => w.id), [terminal], 'a saved registration is not a live socket');
+    const disconnect = children.connectWindow(id, () => true);
+    const [child] = await children.spawn([{ task: 'work' }], dir, undefined, id);
+    await until(() => asked.length === 2);
+    children.saveWindowTitle(children.history.records.get(id)!, 'New title', 'regenerate');
+    assert.deepEqual(children.working.map(run => run.id), [child]);
+    assert.deepEqual(children.openWindows.map(w => w.title ?? w.task), ['talk', 'New title']);
+    disconnect();
+    assert.deepEqual(children.openWindows.map(w => w.id), [terminal]);
+    children.connectWindow(id, () => true);
+    children.markCompleting(id);
+    assert.deepEqual(children.openWindows.map(w => w.id), [terminal]);
+  } finally { await children.close(); removeDir(dir); }
+});
+
 test('a connected window starts subagents as the main chat does: at Subagent levels 1 they start none of their own, at 2 they do', async () => {
   for (const subagentLevels of [1, 2]) {
     const dir = mkdtempSync(join(tmpdir(), 'optchat-window-levels-'));

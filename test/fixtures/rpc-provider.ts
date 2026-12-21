@@ -1,5 +1,6 @@
 import { createAssistantMessageEventStream, type AssistantMessage } from '@earendil-works/pi-ai';
 import type { ExtensionAPI, ProviderConfig } from '@earendil-works/pi-coding-agent';
+import { isAtWork } from '../../src/core/cache.ts';
 import { textContent } from '../../src/transcript.ts';
 import { emptyUsage } from '../../src/usage.ts';
 import { HANDOFF, HANDOFF_REQUEST } from '../../src/prompts.ts';
@@ -16,7 +17,8 @@ export function fixtureProvider(sent: Sent[] = [], hold?: (request: string, last
     models: [{ id: 'fixture', name: 'Fixture', reasoning: false, input: ['text'], cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 }, contextWindow: 100000, maxTokens: 1000 }],
     streamSimple(model, context, options) {
       const messages = context.messages.filter(m => m.role !== 'system'), system = JSON.stringify(context.messages.filter(m => m.role === 'system'));
-      const last = messages.at(-1), text = textContent(last && 'content' in last ? last.content : '');
+      // The status is visible in messages, but is not the request this fixture should answer.
+      const last = messages.findLast(m => !isAtWork(m)), text = textContent(last && 'content' in last ? last.content : '');
       // The view comes before the request in the same message.
       const end = text.lastIndexOf('</chat>'), request = (end >= 0 ? text.slice(end + '</chat>'.length) : text).trim();
       sent.push({ system, messages: messages.map(m => JSON.stringify(m)), last: request });

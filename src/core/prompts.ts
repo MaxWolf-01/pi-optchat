@@ -73,7 +73,7 @@ a fact OptChat must know. If told the line is too long, shorten it. Non-ASCII
 characters cost 2-4 bytes.`;
 
 /** Labels the line naming running agents, last in every main-agent request while any run (Pi: src/transcript.ts); never stored. */
-export const AT_WORK = '[OptChat status] Agents at work now: ';
+export const AT_WORK = '[OptChat status] ';
 
 export const VIEW_DOC = `The view: the whole chat between OptChat and the user, oldest first, inside
 <chat> tags, as one-line summaries. Each line is

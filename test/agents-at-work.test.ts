@@ -16,7 +16,14 @@ test('the status line names running agents by id and first task words, under a l
   assert.match(MASTER, /"\[OptChat status\]" is OptChat's own note/);
 });
 
-test('with no agents running there is no status line at all', () => {
+test('open conversations are not pending agents, and preview their own task when untitled', () => {
+  const window = { id: 'c4', task: '[Opened by Main chat agent, not the user]\n\nExplore live todos' };
+  assert.equal(atWork([], [window]), '[OptChat status] Open connected windows: c4 "Explore live todos".');
+  assert.equal(atWork([{ id: 'b2', task: 'Review' }], [{ ...window, title: 'Live todos' }]),
+    '[OptChat status] Agents at work now: b2 "Review". Open connected windows: c4 "Live todos".');
+});
+
+test('with no agents or windows there is no status line at all', () => {
   assert.equal(atWork([]), undefined);
   assert.deepEqual(buildContext([user], [user], view, 'prompt', [], atWork([])).map(m => m.role), ['system', 'user']);
 });
@@ -30,7 +37,7 @@ test('a call that follows a tool result carries no status line: the turn already
 });
 
 test('the status line goes last, and the turn\'s cache mark sits on the block before it', () => {
-  const line = atWork([{ id: 'a1', task: 'Fix it' }])!;
+  const line = atWork([], [{ id: 'c4', task: 'Explore live todos' }])!;
   assert.deepEqual(buildContext([user], [user], view, 'prompt', [], line).at(-1), { role: 'user', content: [{ type: 'text', text: line }], timestamp: 0 });
   // As Anthropic receives it, right after a tool result: the line changes between calls, so a mark on it would be written and never read.
   const payload = { messages: [

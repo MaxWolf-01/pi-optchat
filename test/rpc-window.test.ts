@@ -120,7 +120,10 @@ test('an RPC session on a busy profile joins as a connected window: its own agen
     await new Promise(resolve => setTimeout(resolve, 300));
     assert.equal(owner.sent.length, calls, 'a window\'s first message wakes no main agent turn');
     await owner.ask('Anything new?');
-    assert.match(owner.sent.at(-1)!.messages.join('\n'), /User started a connected conversation/);
+    const main = owner.sent.find(s => s.messages.at(-1)?.includes('[OptChat status]'))!;
+    assert.match(main.messages.join('\n'), /User started a connected conversation/);
+    assert.match(main.messages.at(-1)!, /Open connected windows: \w+ .*What colour/);
+    assert.ok(!logged(name).some(text => text.includes('[OptChat status]')));
     assert.equal(logged(name).filter(text => /^\[\w+\] User started a connected conversation/.test(text)).length, 1, 'logged once');
     await window.ask('And the size?');
     const moved = window.sent[1].messages, at = moved.findIndex(m => m.includes('<chat>'));
@@ -138,7 +141,9 @@ test('an RPC session on a busy profile joins as a connected window: its own agen
     const role = window.role();
     assert.equal(role?.role === 'window' && role.id, record[0].id);
     await until(() => owner.sent.some(s => s.last.includes('Connected conversation completed.')));
-    const report = owner.sent.find(s => s.last.includes('Connected conversation completed.'))!.last;
+    const handoff = owner.sent.find(s => s.last.includes('Connected conversation completed.'))!;
+    assert.doesNotMatch(handoff.messages.at(-1)!, /Open connected windows/);
+    const report = handoff.last;
     assert.match(report, /Handoff: the user asked about the colour/, 'the window wrote the handoff itself');
     const asked = window.session.sessionManager.getEntries().filter(e => e.type === 'custom_message' && e.customType === 'optchat-handoff-request');
     assert.equal(asked.length, 1, 'the handoff request is OptChat\'s own message, not a user message');
@@ -216,8 +221,10 @@ test('a terminal window\'s first message, like an RPC window\'s, reaches the mai
     await new Promise(resolve => setTimeout(resolve, 300));
     assert.ok(!owner.sent.some(s => s.messages.some(m => m.includes('User started'))), 'no main agent turn');
     await owner.ask('Anything new?');
-    assert.match(owner.sent.at(-1)!.messages.join('\n'), /User started a connected conversation in/);
-    const starts = logged(name).filter(text => text.includes('User started')).map(text => text.match(/Initial message: (.*)/)?.[1]);
+    const main = owner.sent.find(s => s.messages.at(-1)?.includes('[OptChat status]'))!;
+    assert.match(main.messages.join('\n'), /User started a connected conversation in/);
+    assert.match(main.messages.at(-1)!, /Open connected windows: .*Count the files.*List the tests/);
+    const starts = logged(name).filter(text => /^\[\w+\] User started/.test(text)).map(text => text.match(/Initial message: (.*)/)?.[1]);
     assert.deepEqual(starts, ['Count the files.', 'List the tests.'], 'after the user\'s message, in the order the windows started');
   } finally { for (const client of clients) client.close(); await owner.close(); }
 });
@@ -496,7 +503,6 @@ async function desktopOwner(hold?: Parameters<typeof fixtureProvider>[1], name =
     allowComputer: true, settings: () => config, builtins: () => ['mcp'], probeComputer: probeDriver,
     createSession: options => createAgentSession({ ...options, modelRuntime: runtime }),
   });
-  await until(() => children.computerReady);
   return { name, dir, children, reports, sent, config, close: async () => { await children.close(); await memory.close(); } };
 }
 

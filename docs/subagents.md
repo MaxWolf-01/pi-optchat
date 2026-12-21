@@ -82,16 +82,16 @@ This is read-only: a sibling can use `zoom` with a known ID even after the other
 
 ## The "agents at work" status line
 
-While any subagent runs, each new input to the main agent (your message, a report, a `tell_parent` message, the restart note, a connected window's message) ends with one status line:
+While any subagent runs or a connected conversation is open, each new input to the main agent (your message, a report, a `tell_parent` message, the restart note, a connected window's message) ends with one status line:
 
 ```
-[OptChat status] Agents at work now: 8f28e694 "Review PR #123 carefully", …
+[OptChat status] Agents at work now: 8f28e694 "Review PR #123 carefully". Open connected windows: c4e1131c "Live todo list".
 ```
 
-It lists the id and the first words of each task, so the main agent knows what is still out without asking.
+It lists IDs and short previews of titles or opening tasks. Connected windows appear separately, even when idle. Empty tabs have no conversation yet. A remote window appears only while its worker reports it open over a live link.
 
 - It is rebuilt each time and never stored.
-- It isn't repeated on the calls after a tool result within one turn, and nothing is sent while no agent runs.
+- It isn't repeated on the calls after a tool result within one turn, and nothing is sent when both lists are empty.
 - The main prompt says what the label means, so the model doesn't take it for the user.
 - It comes after the cached view and turn, with the turn's cache mark on the block before it, so it costs no cache.
 

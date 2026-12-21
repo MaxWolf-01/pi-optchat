@@ -531,7 +531,7 @@ export default function optchat(pi: ExtensionAPI) {
   pi.on('before_agent_start', async (event, ctx) => {
     if (active || rpcWindow) windowTools(ctx, event.systemPromptOptions.appendSystemPrompt, !!rpcWindow);
     if (rpcWindow) { await rpcWindow.beforeRun(event, syncSpawn, syncComputer); return; }
-    const desktop = syncComputer(!!active?.children.computerReady, active?.children.computerMachines);
+    const desktop = syncComputer(active ? await active.children.computerForTurn() : false, active?.children.computerMachines);
     if (!active) return; // Plain Pi run: leave Pi's own prompt untouched.
     const a = active;
     flush(); run = []; logged = 0; keep = 0; view = undefined; runStarted = true; wake = event.messageType === 'custom';
@@ -617,7 +617,7 @@ export default function optchat(pi: ExtensionAPI) {
         ctx.ui.notify(`OptChat moved ${Math.round(size / 4000)}k tokens of this turn into memory (${((Date.now() - began) / 1000).toFixed(1)}s).`, 'info');
       }
       // Built on every call, unlike the view, so it is never out of date; it goes last, after everything cached.
-      return { messages: buildContext(event.messages, refreshedRun(run, keep, TURN_REFRESHED), view, ctx.getSystemPrompt(), previous, atWork(a.children.working)) };
+      return { messages: buildContext(event.messages, refreshedRun(run, keep, TURN_REFRESHED), view, ctx.getSystemPrompt(), previous, atWork(a.children.working, a.children.openWindows)) };
     } catch (error) {
       // Pi catches extension errors. Explicitly abort so it cannot fall back to old context.
       ctx.abort();

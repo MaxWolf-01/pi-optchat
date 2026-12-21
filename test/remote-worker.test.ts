@@ -898,6 +898,7 @@ test('a worker window can finish offline, transfer its child to Main and sync ju
   const projected = readRuns(f.dir)[0];
   assert.ok(projected.connected && projected.machine === 'lab' && !projected.window && !projected.sessionFile);
   assert.deepEqual(f.home.ids, []); assert.equal(f.home.remoteActive, false);
+  await until(() => f.home.openWindows[0]?.id === id);
   await assert.rejects(f.home.remove(id), /connected window/);
   assert.match(await f.home.tell(id, 'news'), /sent/);
   await until(() => inbox.some(text => text.includes('news')));
@@ -905,6 +906,7 @@ test('a worker window can finish offline, transfer its child to Main and sync ju
   const child = (await window.request('spawn', JSON.stringify([{ task: 'hold survivor' }]), f.workspace))!.slice(9, 17);
   await until(() => f.release.has('hold survivor') && f.home.history.records.get(child)?.parentId === id);
   disconnect();
+  await until(() => !f.home.openWindows.length);
   await window.request('tell-main', 'progress', undefined, { from: 'agent' });
   await window.request('completing');
   await window.request('handoff', 'Finished.');

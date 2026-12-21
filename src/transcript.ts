@@ -3,6 +3,7 @@ import type { SessionEntry } from '@earendil-works/pi-coding-agent';
 import { getCurrentSystemMessage, type SystemMessage } from '@earendil-works/pi-ai';
 import { cap, flat, isView, type Memory } from './core/memory.ts';
 import { completedExchange, logMessage as log, splitChildTask, textContent as text, withView } from './core/messages.ts';
+import { parseSkillBlocks } from './skill-tokens.ts';
 import { AT_WORK } from './core/prompts.ts';
 import { record } from './core/cache.ts';
 import { DEFAULT_SETTINGS } from './settings.ts';
@@ -130,9 +131,16 @@ export function runLabel({ id, task, title }: RunLabel) {
   const preview = [...start].slice(0, 60).join('');
   return `${id} "${preview}${words.length > 6 || preview.length < start.length ? '…' : ''}"`;
 }
-/** The status line naming running agents by id and the first words of their title or task; none while nothing runs. */
-export function atWork(runs: readonly RunLabel[]) {
-  return runs.length ? AT_WORK + runs.map(runLabel).join(', ') + '.' : undefined;
+export const AGENT_OPENED_WINDOW = /^\[Opened by (?:Main chat|connected window [0-9a-f]{8}) agent, not the user\]\n\n/;
+function windowLabel({ id, task, title }: RunLabel) {
+  return runLabel({ id, task: title ?? (parseSkillBlocks(task)?.body ?? task).replace(AGENT_OPENED_WINDOW, '') });
+}
+/** Open windows may be idle. Keep them distinct from the agents whose reports are due. */
+export function atWork(runs: readonly RunLabel[], windows: readonly RunLabel[] = []) {
+  const parts = [];
+  if (runs.length) parts.push(`Agents at work now: ${runs.map(runLabel).join(', ')}.`);
+  if (windows.length) parts.push(`Open connected windows: ${windows.map(windowLabel).join(', ')}.`);
+  return parts.length ? AT_WORK + parts.join(' ') : undefined;
 }
 
 /** Keep one completed exchange plus the current run; all other history comes from the view.

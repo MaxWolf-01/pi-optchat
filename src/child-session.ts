@@ -115,7 +115,7 @@ export interface ChildContext extends ChildSession {
 
 /** Both kinds of child get Pi's usual tools, project files, skills and extensions. */
 export async function startChild(o: ChildContext, options: {
-  setup: (pi: ExtensionAPI) => () => string; customTools?: ToolDefinition[]; excludeTools: string[];
+  setup: (pi: ExtensionAPI) => () => string | Promise<string>; customTools?: ToolDefinition[]; excludeTools: string[];
   autoResize?: boolean; ready?: (session: AgentSession) => Promise<void>;
 }) {
   const { directory: cwd, model, sessionManager, connected } = o, { refreshAt, memorySearch } = o.settings();
@@ -148,9 +148,9 @@ export async function startChild(o: ChildContext, options: {
         const expanded = expandSkills(event.text, pi.getCommands(), { onError });
         return expanded ? { action: 'transform', text: expanded } : { action: 'continue' };
       });
-      pi.on('before_agent_start', event => {
+      pi.on('before_agent_start', async event => {
         event.systemPromptOptions.customPrompt = allowSearch(`${SUBAGENT}\n\n${VIEW_DOC}${memorySearch ? SEARCH_DOC : ''}`, memorySearch);
-        event.systemPromptOptions.sections.instructions = [o.instructions(), instructions(), STEERABLE, connected ? CONNECTED : NOT_CONNECTED].filter(Boolean).join('\n\n');
+        event.systemPromptOptions.sections.instructions = [o.instructions(), await instructions(), STEERABLE, connected ? CONNECTED : NOT_CONNECTED].filter(Boolean).join('\n\n');
         refreshContextFiles(event.systemPromptOptions);
       });
     }],
@@ -170,7 +170,7 @@ export async function startChild(o: ChildContext, options: {
 export function openSubagentSession(o: ChildContext, options: {
   choice: () => ModelChoice; machines: () => string[] | undefined;
   delegates: boolean; spawn: ToolDefinition<typeof SPAWN>; tell: ToolDefinition; models: ToolDefinition; peerOrWindow: ToolDefinition;
-  computer: (pi: ExtensionAPI) => () => string;
+  computer: (pi: ExtensionAPI) => () => Promise<string>;
   waitForSibling: (signal?: AbortSignal) => Promise<void>;
 }) {
   const { spawn, delegates } = options;
@@ -181,7 +181,7 @@ export function openSubagentSession(o: ChildContext, options: {
       const syncComputer = delegates ? options.computer(pi) : undefined;
       pi.on('before_provider_request', async (_event, ctx) => { await options.waitForSibling(ctx.signal); });
       pi.on('tool_result', shrinkToolImages);
-      return () => [syncSpawn?.(options.machines(), o.settings()), syncComputer?.(), delegates ? delegation(o.settings().maxAgents, options.choice()) : NO_DELEGATION].filter(Boolean).join('\n\n');
+      return async () => [syncSpawn?.(options.machines(), o.settings()), await syncComputer?.(), delegates ? delegation(o.settings().maxAgents, options.choice()) : NO_DELEGATION].filter(Boolean).join('\n\n');
     },
     customTools: [options.peerOrWindow, ...(delegates && !o.connected ? [spawn] : []), ...(delegates ? [options.tell, options.models] : [])],
     excludeTools: delegates ? [] : ['spawn', 'computer', 'tell', 'models'],

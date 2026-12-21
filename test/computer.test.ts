@@ -65,7 +65,7 @@ test('Main advertises computer only when ready and backs off between failed chec
     setActiveTools(next: string[]) { tools = next; } };
   const available = computerAvailability(() => { checks++; return probeComputer({ ...host, executable: () => checks > 1 }); });
   const update = computerTool(pi, async () => 'id');
-  const sync = (enabled: boolean) => update(enabled && available());
+  const sync = (enabled: boolean) => update(enabled && available.check());
   assert.equal(sync(false), '');
   assert.equal(checks, 0);
   assert.equal(sync(true), '');
@@ -83,6 +83,22 @@ test('Main advertises computer only when ready and backs off between failed chec
   assert.equal(sync(false), '');
   assert.deepEqual(tools, ['zoom', 'spawn']);
   assert.equal(checks, 2);
+});
+
+test('the first turn can use the startup check, but a slow probe gets just one bounded wait', async t => {
+  const slow = Promise.withResolvers<Awaited<ReturnType<typeof probeComputer>>>();
+  const deadline = new AbortController();
+  const timeout = t.mock.method(AbortSignal, 'timeout', () => deadline.signal);
+  const availability = computerAvailability(() => slow.promise);
+  assert.equal(availability.check(), false);
+  assert.ok(availability.initial);
+  deadline.abort();
+  await availability.initial;
+  assert.equal(availability.check(), false);
+  assert.equal(timeout.mock.callCount(), 1);
+  slow.resolve(await probeComputer(host));
+  await setImmediate();
+  assert.equal(availability.check(), true, 'the timeout did not cancel the background result');
 });
 
 test('desktop is held across profiles until release, recovering a stale socket', async () => {

@@ -5,7 +5,7 @@ import { Type, type Static } from 'typebox';
 import * as sdk from '@earendil-works/pi-coding-agent';
 import { record } from './core/cache.ts';
 import { result } from './core/tools.ts';
-import { startChild, taskSchema, type ChildContext } from './child-session.ts';
+import { abortable, startChild, taskSchema, type ChildContext } from './child-session.ts';
 import { shrinkToolImages } from './images.ts';
 import { DRIVER_ENV, lockDesktop, probeComputer } from './computer.ts';
 import type { ProfileConfig } from './profiles.ts';
@@ -13,19 +13,21 @@ import { COMPUTER, computerHint } from './prompts.ts';
 
 /** One background check per profile owner, shared by all its delegating sessions. */
 export function computerAvailability(probe = probeComputer, signal?: AbortSignal) {
-  let nextCheck = 0, ready = false, checking = false;
-  return () => {
+  let nextCheck = 0, ready = false, initial: Promise<void> | undefined;
+  function check() {
     if (signal?.aborted || typeof sdk.createMcpExtension !== 'function') return false;
-    if (!checking && Date.now() >= nextCheck) {
-      checking = true;
-      // A cold driver can take seconds. Never hold up a turn; use the result on the next one.
-      void probe(undefined, signal).then(status => { ready = status.ready; }, () => { ready = false; }).finally(() => {
+    if (Date.now() >= nextCheck) {
+      const first = nextCheck === 0;
+      nextCheck = Infinity;
+      const pending = probe(undefined, signal).then(status => { ready = status.ready; }, () => { ready = false; }).finally(() => {
         nextCheck = Date.now() + (ready ? 60_000 : 30_000);
-        checking = false;
       });
+      // Share one startup budget. A slow driver can still finish in the background, as do all rechecks.
+      if (first) initial = abortable(pending, AbortSignal.timeout(2_000)).finally(() => { initial = undefined; });
     }
     return ready;
-  };
+  }
+  return { check, get initial() { return initial; } };
 }
 
 const LOCAL = taskSchema('computer');

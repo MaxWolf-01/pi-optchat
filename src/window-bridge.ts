@@ -174,8 +174,9 @@ export async function serveWindows(directory: string, children: Children, availa
             if (remote && !actions.includes(frame.action)) throw new Error('This window runs its own agent');
             if (!remote && frame.action !== 'tell-main' && actions.includes(frame.action)) throw new Error(`Only a window running its own agent asks for ${frame.action}`);
             if (frame.action === 'computer-ready') {
+              const local = await children.computerForTurn();
               send({ kind: 'reply', id: frame.id, text: frame.text === 'targets'
-                ? JSON.stringify({ local: children.computerReady, machines: children.computerMachines }) : String(children.computerReady) }); return;
+                ? JSON.stringify({ local, machines: children.computerMachines }) : String(local) }); return;
             }
             if (frame.action === 'computer' || frame.action === 'computer-machine') {
               ready();

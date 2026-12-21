@@ -14,6 +14,7 @@ type Link = {
   socket: Socket;
   pulls: TranscriptPulls;
   announcedIdle?: boolean;
+  windows?: string[];
   computer?: boolean;
   grant?: string;
   tracksContext?: boolean;
@@ -65,6 +66,17 @@ export class RemoteHome {
     this.contacts = next;
   }
   get machines() { return [...new Set([...this.catalogs.values()].flatMap(c => c.machines).concat([...this.links.keys()]))]; }
+  /** A live worker reports its open windows separately from its durable run history. */
+  get openWindows() {
+    const windows = [];
+    for (const [machine, link] of this.links) if (this.ready.has(link.socket)) {
+      for (const id of link.windows ?? []) {
+        const run = this.children.history.records.get(id);
+        if (run?.machine === machine && run.connected) windows.push(run);
+      }
+    }
+    return windows;
+  }
   get computers() {
     return [...new Set([...this.catalogs.values()].flatMap(({ machines, computers }) =>
       machines.filter(name => computers?.includes(name) && this.links.get(name)?.computer !== false)))];
@@ -162,6 +174,7 @@ export class RemoteHome {
       if (this.closing || link?.socket !== socket || socket.destroyed) return;
       const { pulls } = link;
       if (frame.kind === 'idle' || frame.kind === 'ready') {
+        link.windows = frame.windows;
         if (frame.idle) this.draining.delete(machine); else this.draining.add(machine);
       }
       switch (frame.kind) {

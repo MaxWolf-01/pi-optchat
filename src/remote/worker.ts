@@ -162,18 +162,21 @@ function openWorker(dir: string, cwd: string, registry: ModelRegistry, warn: (te
   // after the command to know there's no outstanding work on this link.
   let commands = 0;
   const idle = () => !commands && !children.active && outbox.empty;
-  let lastIdle = idle();
+  const windows = () => children.openWindows.map(run => run.id);
+  let lastIdle = idle(), lastWindows: string[] = [];
   function activity() {
     checkExit();
-    const current = idle();
-    if (current !== lastIdle) { lastIdle = current; publish({ kind: 'idle', idle: current }); }
+    const current = idle(), open = windows();
+    if (current === lastIdle && open.length === lastWindows.length && open.every((id, i) => id === lastWindows[i])) return;
+    lastIdle = current; lastWindows = open;
+    publish({ kind: 'idle', idle: current, windows: open });
   }
   children.subscribe(activity);
   outbox.onChange = activity;
   function disconnected() {
     if (closing || link || !children.active || timer) return;
     timer = setTimeout(() => {
-      for (const run of children.working) if (!run.connected && !run.parentId && run.state !== 'stopping') void children.tell(run.id, OFFLINE).catch(error => warn(String(error)));
+      for (const run of children.working) if (!run.parentId && run.state !== 'stopping') void children.tell(run.id, OFFLINE).catch(error => warn(String(error)));
     }, noticeMs).unref();
   }
   async function perform(op: Operation, directory: string, signal?: AbortSignal) {
@@ -264,8 +267,8 @@ function openWorker(dir: string, cwd: string, registry: ModelRegistry, warn: (te
             if (link !== socket || !socket.writable) return;
           }
         } finally { if (link === socket) syncing = false; }
-        lastIdle = idle();
-        publish({ kind: 'ready', computer: true, ids: [...children.history.records.keys()], idle: lastIdle, contextHash: currentContextHash });
+        lastIdle = idle(); lastWindows = windows();
+        publish({ kind: 'ready', windows: lastWindows, computer: true, ids: [...children.history.records.keys()], idle: lastIdle, contextHash: currentContextHash });
         outbox.replay(); return;
       }
       if (link !== socket) throw new Error('Worker handshake required.');

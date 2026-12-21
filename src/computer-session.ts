@@ -83,6 +83,13 @@ export function requireComputer(enabled: boolean | undefined, builtins?: Iterabl
   if (!new Set(builtins).has('mcp')) throw new Error('Computer use requires Pi’s MCP extension. Check --no-mcp and your builtin settings.');
 }
 
+// macOS uses the shared app daemon; its policy is fixed at daemon startup.
+export function mcpEnvironment(os: string, mode: ProfileConfig['computerPermissionMode']) {
+  if (os === 'darwin' || !mode) return DRIVER_ENV;
+  return { ...DRIVER_ENV, CUA_DRIVER_PERMISSION_MODE: mode,
+    ...mode === 'unrestricted' && { CUA_DRIVER_DANGEROUSLY_BYPASS_APPROVALS: '1' } };
+}
+
 /** Add Cua to Pi’s existing MCP extension. Only this session owns the desktop. */
 export async function openComputerSession(o: ChildContext, profile: string, mode: ProfileConfig['computerPermissionMode'], probe = probeComputer) {
   o.signal?.throwIfAborted();
@@ -100,8 +107,7 @@ export async function openComputerSession(o: ChildContext, profile: string, mode
         // Shutdown handlers run in order: disconnect the driver before another task can claim the desktop.
         pi.on('session_shutdown', release);
         pi.registerMcpServer(SERVER, { command, args: ['mcp'], exposure: 'hidden', toolExposure: exposure,
-          // macOS uses the shared app daemon; its policy is fixed at daemon startup.
-          env: { ...DRIVER_ENV, ...mode && process.platform !== 'darwin' && { CUA_DRIVER_PERMISSION_MODE: mode } },
+          env: mcpEnvironment(process.platform, mode),
         });
         // Only Cua screenshots need native click coordinates; keep the normal limits on other tools.
         pi.on('tool_result', (event, ctx) => event.toolName.startsWith(PREFIX) ? undefined : shrinkToolImages(event, ctx));

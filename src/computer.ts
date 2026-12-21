@@ -1,18 +1,20 @@
 import { execFile } from 'node:child_process';
-import { accessSync, constants, mkdirSync, statSync } from 'node:fs';
+import { accessSync, constants, existsSync, mkdirSync, statSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { delimiter, join } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
 import { record } from './core/cache.ts';
-import { lockProfile, ProfileBusyError } from './profiles.ts';
+import { lockProfile, permissionModes, ProfileBusyError, type ProfileConfig } from './profiles.ts';
 
 // Opt out per process, without changing the user's standalone Cua Driver preferences.
 export const DRIVER_ENV = { CUA_DRIVER_RS_TELEMETRY_ENABLED: 'false' };
 
-function check(binary: string, args: string[], signal?: AbortSignal) {
+function check(binary: string, args: string[], signal?: AbortSignal, format: 'json' | 'text' = 'json') {
   return new Promise<unknown>((resolve, reject) => {
-    execFile(binary, args, { env: { ...process.env, ...DRIVER_ENV }, signal, timeout: args[0] === 'doctor' ? 15_000 : 3_000, killSignal: 'SIGKILL', windowsHide: true }, (error, stdout, stderr) => {
+    const timeout = format === 'text' ? 500 : args[0] === 'doctor' ? 15_000 : 3_000;
+    execFile(binary, args, { env: { ...process.env, ...DRIVER_ENV }, signal, timeout, killSignal: 'SIGKILL', windowsHide: true }, (error, stdout, stderr) => {
       if (error?.killed) return reject(new Error('Cua Driver check timed out.'));
+      if (format === 'text') return error ? reject(error) : resolve(stdout);
       // A missing permission can itself cause a nonzero exit. Prefer the structured response.
       if (stdout.includes('permissions_pending') || stderr.includes('permissions_pending')) return reject(new Error('permissions_pending'));
       try { resolve(JSON.parse(stdout)); }
@@ -27,6 +29,16 @@ export interface ComputerStatus {
   ready: boolean;
   binary?: string;
   permissions?: { accessibility: boolean; screenRecording: boolean };
+  /** Shared macOS daemon. A cold daemon need not prevent an MCP launch. */
+  daemon?: {
+    running: boolean;
+    pid?: number;
+    mode?: ProfileConfig['computerPermissionMode'];
+    /** Standard-mode --grant flag, not proof of browser consent. Unknown if argv is unavailable. */
+    existingProfileGrant?: boolean;
+    /** The user's com.trycua.cua-driver.plist exists, not necessarily loaded. */
+    launchAgent: boolean;
+  };
   issue?: string;
 }
 
@@ -35,8 +47,8 @@ export interface ComputerHost {
   home: string;
   path: string[];
   executable(path: string): boolean;
-  /** Run a bounded, read-only CLI check and parse its JSON. */
-  check(binary: string, args: string[], signal?: AbortSignal): Promise<unknown>;
+  /** Run a bounded, read-only CLI check. JSON by default. */
+  check(binary: string, args: string[], signal?: AbortSignal, format?: 'json' | 'text'): Promise<unknown>;
 }
 
 const defaultHost: ComputerHost = {
@@ -45,9 +57,9 @@ const defaultHost: ComputerHost = {
     try { accessSync(path, constants.X_OK); return statSync(path).isFile(); }
     catch { return false; }
   },
-  async check(binary, args, signal) {
+  async check(binary, args, signal, format) {
     for (let attempt = 0; ; attempt++) {
-      try { return await check(binary, args, signal); }
+      try { return await check(binary, args, signal, format); }
       catch (error) {
         if (attempt >= 2 || !String(error).includes('permissions_pending')) throw error;
         await delay(250, undefined, { signal });
@@ -55,6 +67,28 @@ const defaultHost: ComputerHost = {
     }
   },
 };
+
+// Cua 0.82 has no JSON status or grant listing. Optional diagnostics never decide readiness.
+async function macDaemon(binary: string, running: boolean, home: string, check: ComputerHost['check'], signal?: AbortSignal) {
+  const daemon: NonNullable<ComputerStatus['daemon']> = {
+    running, launchAgent: existsSync(join(home, 'Library/LaunchAgents/com.trycua.cua-driver.plist')),
+  };
+  if (!running) return daemon;
+  const status = await check(binary, ['status'], signal, 'text').catch(() => undefined);
+  if (typeof status !== 'string') return daemon;
+  const mode = status.match(/^ +permission mode: (\S+)/m)?.[1];
+  daemon.mode = permissionModes.find(value => value === mode);
+  const pid = status.match(/^ +pid: ([1-9]\d*)$/m)?.[1];
+  if (!pid || !Number.isSafeInteger(Number(pid))) return daemon;
+  daemon.pid = Number(pid);
+  if (daemon.mode === 'standard') {
+    const command = await check('/bin/ps', ['-ww', '-p', pid, '-o', 'command='], signal, 'text').catch(() => undefined);
+    if (typeof command === 'string' && /(?:^|\/)cua-driver serve(?:\s|$)/.test(command)) {
+      daemon.existingProfileGrant = /\s--grant(?:\s+|=)existing-profile(?:\s|$)/.test(command);
+    }
+  }
+  return daemon;
+}
 
 export async function probeComputer({ os, home, path, executable, check }: ComputerHost = defaultHost, signal?: AbortSignal): Promise<ComputerStatus> {
   const mac = os === 'darwin', name = os === 'win32' ? 'cua-driver.exe' : 'cua-driver';
@@ -76,12 +110,14 @@ export async function probeComputer({ os, home, path, executable, check }: Compu
     }
     // Unlike `call check_permissions`, status works with a cold daemon, under its own TCC identity.
     const status = await check(binary, ['permissions', 'status', '--json'], signal);
+    const daemon = record(status) && typeof status.daemon_running === 'boolean'
+      ? await macDaemon(binary, status.daemon_running, home, check, signal) : undefined;
     if (!record(status) || typeof status.accessibility !== 'boolean' || typeof status.screen_recording !== 'boolean') {
-      return { ...found, ready: false, issue: 'Could not read Cua Driver permissions.' };
+      return { ...found, daemon, ready: false, issue: 'Could not read Cua Driver permissions.' };
     }
     const permissions = { accessibility: status.accessibility, screenRecording: status.screen_recording };
-    return permissions.accessibility && permissions.screenRecording ? { ...found, ready: true, permissions }
-      : { ...found, ready: false, permissions, issue: 'Cua Driver needs Accessibility and Screen Recording. Run cua-driver permissions grant.' };
+    return permissions.accessibility && permissions.screenRecording ? { ...found, daemon, ready: true, permissions }
+      : { ...found, daemon, ready: false, permissions, issue: 'Cua Driver needs Accessibility and Screen Recording. Run cua-driver permissions grant.' };
   } catch (error) {
     return { ...found, ready: false, issue: error instanceof Error ? error.message : String(error) };
   }

@@ -1,11 +1,12 @@
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
-import { homedir } from 'node:os';
+import { mkdirSync, mkdtempSync, writeFileSync } from 'node:fs';
+import { homedir, tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { setImmediate } from 'node:timers/promises';
 import { test } from 'node:test';
 import { probeComputer, type ComputerHost, lockDesktop } from '../src/computer.ts';
-import { computerAvailability, computerTool } from '../src/computer-session.ts';
+import { computerAvailability, computerTool, mcpEnvironment } from '../src/computer-session.ts';
 import { profileSocket } from '../src/profiles.ts';
 
 const host: ComputerHost = {
@@ -20,6 +21,7 @@ test('probe prefers the Mac app and reads its own grants even when the daemon is
   const found = await probeComputer(host);
   assert.equal(found.binary, join('/Applications/CuaDriver.app/Contents/MacOS/cua-driver'));
   assert.equal(found.ready, true);
+  assert.equal(found.daemon?.running, false);
   const denied = await probeComputer({ ...host, executable: p => p.startsWith(join('/me/')),
     check: async () => ({ accessibility: true, screen_recording: false }) });
   assert.equal(denied.binary, join('/me/Applications/CuaDriver.app/Contents/MacOS/cua-driver'));
@@ -30,6 +32,47 @@ test('probe prefers the Mac app and reads its own grants even when the daemon is
   assert.equal(failed.issue, 'timeout');
   assert.equal(failed.ready, false);
   assert.equal((await probeComputer({ ...host, executable: () => false })).installed, false);
+});
+
+test('live Mac policy comes from status; only the daemon command reveals the standard-mode launch grant', async () => {
+  const home = mkdtempSync(join(tmpdir(), 'mac-'));
+  mkdirSync(join(home, 'Library/LaunchAgents'), { recursive: true });
+  writeFileSync(join(home, 'Library/LaunchAgents/com.trycua.cua-driver.plist'), '');
+  const probe = (mode: string, argv?: string) => probeComputer({ ...host, home, check: async (binary, args) => {
+    if (args[0] === 'permissions') return { accessibility: true, screen_recording: true, daemon_running: true };
+    if (args[0] === 'status') return `Cua Driver daemon is running\n  pid: 123\n  permission mode: ${mode} (built_in_default)`;
+    if (binary === '/bin/ps' && args.includes('123') && argv) return argv;
+    throw new Error('unavailable');
+  } });
+  assert.deepEqual((await probe('standard', '/Applications/CuaDriver.app/Contents/MacOS/cua-driver serve --grant existing-profile')).daemon,
+    { running: true, pid: 123, mode: 'standard', existingProfileGrant: true, launchAgent: true });
+  assert.equal((await probe('standard', 'cua-driver serve')).daemon?.existingProfileGrant, false);
+  assert.equal((await probe('standard')).daemon?.existingProfileGrant, undefined);
+  assert.equal((await probe('unrestricted')).daemon?.mode, 'unrestricted');
+  assert.equal((await probe('future')).daemon?.mode, undefined);
+});
+
+test('missing Mac diagnostics never block an otherwise usable desktop', async () => {
+  const status = await probeComputer({ ...host, check: async (_, args) => {
+    if (args[0] === 'permissions') return { accessibility: true, screen_recording: true, daemon_running: true };
+    throw new Error('timeout');
+  } });
+  assert.equal(status.ready, true);
+  assert.equal(status.daemon?.running, true);
+  assert.equal(status.daemon?.mode, undefined);
+});
+
+test('only explicit unrestricted MCP launches on Linux and Windows acknowledge the approval bypass', () => {
+  const telemetry = { CUA_DRIVER_RS_TELEMETRY_ENABLED: 'false' };
+  for (const os of ['linux', 'win32']) {
+    assert.deepEqual(mcpEnvironment(os, 'unrestricted'), { ...telemetry,
+      CUA_DRIVER_PERMISSION_MODE: 'unrestricted', CUA_DRIVER_DANGEROUSLY_BYPASS_APPROVALS: '1' });
+    for (const mode of ['standard', 'bounded'] as const) {
+      assert.deepEqual(mcpEnvironment(os, mode), { ...telemetry, CUA_DRIVER_PERMISSION_MODE: mode });
+    }
+    assert.deepEqual(mcpEnvironment(os, undefined), telemetry);
+  }
+  assert.deepEqual(mcpEnvironment('darwin', 'unrestricted'), telemetry);
 });
 
 test('Linux and Windows use doctor --json and fail closed on errors or a timeout', async () => {

@@ -14,7 +14,7 @@ const PIPE_PREFIX = '\\\\.\\pipe\\';
 export const THINKING = ['off', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max'] as const;
 export interface ModelChoice { provider: string; model: string; thinking: typeof THINKING[number] }
 export const dataHome = () => resolve(process.env.OPTCHAT_HOME ?? join(homedir(), '.optchat'));
-const permissionModes = ['standard', 'bounded', 'unrestricted'] as const;
+export const permissionModes = ['standard', 'bounded', 'unrestricted'] as const;
 type ComputerPermissionMode = typeof permissionModes[number];
 function permissionMode(value: unknown) {
   const mode = permissionModes.find(mode => mode === value);

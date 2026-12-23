@@ -6,45 +6,43 @@ import { compaction, IMPORT_GUIDANCE, pointedCompaction, summaryLimit, tooLong }
 import { cachePayload, record, splitView } from './core/cache.ts';
 import { ACCEPTED_BYTES, primeFirst, retryTransient } from './core/compactor.ts';
 
-/** A finished turn, or a running one up to its refresh, as a fork continues it: the first and the last request it sent, byte for byte, its final reply's text,
- * and its model. */
-export interface Turn { first: Record<string, unknown>; payload: Record<string, unknown>; answer: string; model: Model<Api> }
+/** A finished turn, or a running one up to its refresh, as a fork continues it: the last request it sent, byte for byte, its
+ * reply's text, and its model. */
+export interface Turn { payload: Record<string, unknown>; answer: string; model: Model<Api> }
 
 /** The last finished turn. While a turn runs, a fork waits for it to end, so a summary starts from the turn its message was in.
  * A turn that moves into memory midway (#146) waits for its own summaries, so there it counts as finished, then starts again. */
 export class Turns {
-  private last?: Turn;
+  /** Undefined before the first turn; null after a turn on a model no fork can continue. */
+  private last?: Turn | null;
   private running?: { ended: Promise<void>; end: () => void };
+  private readonly first = Promise.withResolvers<void>();
+  /** Resolves once a turn has finished: a merge waits for it (see Memory's `mergesAfter`). */
+  readonly begun = this.first.promise;
   /** A turn started. */
   start() {
     if (this.running) return;
-    let end = () => {};
-    const ended = new Promise<void>(resolve => { end = resolve; });
-    this.running = { ended, end };
+    const { promise, resolve } = Promise.withResolvers<void>();
+    this.running = { ended: promise, end: resolve };
   }
   /** A turn ended; without `turn` it sent no request, and the one before stays the last. */
-  finish(turn?: Turn) {
-    if (turn) this.last = turn;
+  finish(turn?: Turn | null) {
+    if (turn !== undefined) { this.last = turn; this.first.resolve(); }
     this.running?.end(); this.running = undefined;
-    if (this.last) for (const wake of this.waiting.splice(0)) wake();
   }
-  private waiting: (() => void)[] = [];
-  /** The last finished turn, even while another runs; before the first, it waits for one. */
-  async finished(signal: AbortSignal) {
-    while (!this.last) {
-      signal.throwIfAborted();
-      await new Promise<void>(resolve => { this.waiting.push(resolve); signal.addEventListener('abort', () => resolve(), { once: true }); });
-    }
-    return this.last;
-  }
-  /** The last finished turn once none runs, or undefined before the first. */
+  /** The last finished turn, even while another runs. */
+  get finished() { return this.last ?? undefined; }
+  /** The last finished turn once none runs. */
   async latest(signal: AbortSignal) {
     while (this.running) {
       signal.throwIfAborted();
-      await new Promise<void>(resolve => { this.running!.ended.then(resolve); signal.addEventListener('abort', () => resolve(), { once: true }); });
+      const { promise: aborted, resolve } = Promise.withResolvers<void>(), abort = () => resolve();
+      signal.addEventListener('abort', abort, { once: true });
+      await Promise.race([this.running.ended, aborted]);
+      signal.removeEventListener('abort', abort);
     }
     signal.throwIfAborted();
-    return this.last;
+    return this.finished;
   }
 }
 
@@ -56,9 +54,9 @@ export interface ForkOptions {
   onUsage?: (reply: AssistantMessage) => void;
   /** The longest line kept without a retry. */
   accepted?: () => number;
+  onHeaders?: (headers: Record<string, string>) => void;
   /** Whether a merge of 8 messages or more opens with their gist. */
   gist?: () => boolean;
-  retryDelays?: readonly number[];
 }
 
 /**
@@ -71,8 +69,10 @@ export interface ForkOptions {
  *
  * A merge needs nearby context, not the whole chat at full detail, so it is sent the compactions' own view (`input.context`,
  * the chat merged further, 16-32 KB) after the turns' tools and system prompt, as the recipe's compactions are. Parallel
- * merges share that view, so the first primes the cache and the rest read it. Nothing waits on a merge, so before the first
- * turn it waits for one; a message's line then goes to `fallback`, since the turn waits on it.
+ * merges share that view, so the first primes the cache and the rest read it.
+ *
+ * With no turn to fork, `fallback` writes the line: a message's before the first turn, which waits on it, and every one after a
+ * turn on a model no fork can continue. Memory starts no merge before the first turn has ended (`Turns.begun`).
  *
  * The task runs at `effort`, set by a system message after it: Anthropic keeps the cached prefix through a per-message
  * effort change, where a changed top-level effort would start the cache over. With `gist`, a merge of 8 messages or more
@@ -80,21 +80,19 @@ export interface ForkOptions {
  * A message with images goes to `fallback`, which sends them beside their names and copes with a model that refuses one.
  */
 export function createForkCompressor(registry: ModelRegistry, turns: Turns, effort: () => ThinkingLevel, fallback: Compressor,
-  { onUsage = () => {}, accepted = () => ACCEPTED_BYTES, gist = () => false, retryDelays }: ForkOptions = {}): Compressor {
+  { onUsage = () => {}, onHeaders, accepted = () => ACCEPTED_BYTES, gist = () => false }: ForkOptions = {}): Compressor {
   const gate = primeFirst();
   return async (input, signal) => {
     if (input.images.length) return fallback(input, signal);
-    const merge = input.part.l > 0, turn = merge ? await turns.finished(signal) : await turns.latest(signal);
+    const merge = input.part.l > 0, turn = merge ? turns.finished : await turns.latest(signal);
     if (!turn || !Array.isArray(turn.payload.messages)) return fallback(input, signal);
     const guidance = input.historical ? IMPORT_GUIDANCE + '\n\n' : '';
-    let base: Record<string, unknown>, messages: unknown[], prefix: string | undefined;
+    let messages: unknown[], prefix: string | undefined;
     if (merge) {
-      base = turn.first;
       messages = [{ role: 'user', content: [{ type: 'text', text: input.context }, { type: 'text', text: `\n\n${guidance}${compaction({ ...input, gist: gist() })}` }] }];
       const view = splitView(input.context);
       prefix = view.length > 1 ? `${turn.model.id}\n${view.slice(0, -1).join('')}` : undefined;
     } else {
-      base = turn.payload;
       const answer = text('assistant', turn.answer || '(no reply)');
       const held = holds([...turn.payload.messages, answer], input.source);
       messages = [...turn.payload.messages, answer, text('user', `${guidance}${held ? pointedCompaction(input) : compaction(input)}`)];
@@ -104,8 +102,8 @@ export function createForkCompressor(registry: ModelRegistry, turns: Turns, effo
     const ask = async () => {
       const warmed = prefix ? await gate(prefix, signal) : () => {};
       try {
-        const payload = request(base, messages, merge);
-        const reply = await registry.streamSimple(turn.model, { messages: [] }, { signal, onPayload: () => payload }).result();
+        const payload = request(turn.payload, messages, merge);
+        const reply = await registry.streamSimple(turn.model, { messages: [] }, { signal, onPayload: () => payload, onResponse: response => onHeaders?.(response.headers) }).result();
         warmed(reply.stopReason !== 'error' && reply.stopReason !== 'aborted');
         return reply;
       } finally { warmed(false); }
@@ -113,7 +111,7 @@ export function createForkCompressor(registry: ModelRegistry, turns: Turns, effo
     // What a reply is worth follows the compactor (core/compactor.ts): a refusal keeps the source's start, a cut-off or empty one is asked again.
     const tries: string[] = [];
     for (let attempt = 0; attempt < 5; attempt++) {
-      const reply = await retryTransient(ask, onUsage, isRetryableAssistantError, retryDelays, signal);
+      const reply = await retryTransient(ask, onUsage, isRetryableAssistantError, undefined, signal);
       if (reply.stopReason === 'error' && reply.rawStopReason !== undefined && reply.rawStopReason !== 'error' && !isRetryableAssistantError(reply))
         throw new Refused(reply.errorMessage ?? `Fork stopped: ${reply.rawStopReason}`);
       if (reply.stopReason === 'error' || reply.stopReason === 'aborted') throw new Error(reply.errorMessage ?? `Fork ${reply.stopReason}`);
@@ -146,10 +144,12 @@ function request(base: Record<string, unknown>, messages: unknown[], merge: bool
   return payload;
 }
 
-/** Whether `messages` hold the message `source` (its `kind: ` and a tool's `name: ` prefix aside), found by its last characters. */
+/** Whether one of `messages` is the message `source`, found by its first and last characters, its `kind: ` and a tool result's
+ * `name: ` aside. */
 function holds(messages: unknown[], source: string) {
-  const tail = JSON.stringify(source.slice(-120)).slice(1, -1);
-  return tail.length > 20 && JSON.stringify(messages).includes(tail);
+  const said = source.replace(/^echo: [^:]*: |^[^:]*: /, ''), escaped = (part: string) => JSON.stringify(part).slice(1, -1);
+  const head = escaped(said.slice(0, 120)), tail = escaped(said.slice(-120));
+  return tail.length > 20 && messages.some(message => { const json = JSON.stringify(message); return json.includes(head) && json.includes(tail); });
 }
 
 /** The request as a fork resends it, copied when the turn sends it: Pi may change the object after. */

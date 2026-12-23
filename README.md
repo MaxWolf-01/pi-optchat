@@ -20,7 +20,7 @@ It runs inside ordinary Pi, with no fork or separate launcher.
 
 Three settings, all off by default (`/optchat settings`, or `config.json`):
 
-- **Fork summaries** (`forkSummaries`): the main model writes each summary, as a fork of the last finished turn (`src/fork.ts`). It has the turn's whole context and reads it from the prompt cache. The compactor model still writes the summaries due before a session's first turn, and those of messages with images. Anthropic models only; with any other main model the compactor writes them all.
+- **Fork summaries** (`forkSummaries`): the main model writes each summary, as a fork of the last finished turn (`src/fork.ts`). It has the turn's whole context and reads it from the prompt cache. The compactor model still writes a message's summary due before a session's first turn, and those of messages with images; merges wait for that turn. Anthropic models only; with any other main model the compactor writes them all.
 - **Lazy merges** (`lazyMerges`): lines merge only once the view passes its budget, so a short chat pays for no merge.
 - **Gist first** (`mergeGist`): with fork summaries, a merged line of 8 messages or more opens with what the work was and what came of it.
 

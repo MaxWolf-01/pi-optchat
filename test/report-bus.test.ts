@@ -1,5 +1,6 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
+import { EventEmitter, once } from 'node:events';
 import { mkdtempSync, readdirSync, readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
@@ -35,7 +36,8 @@ async function withSession(other: (pi: ExtensionAPI) => void, tools: string[], b
   const oldHome = process.env.OPTCHAT_HOME;
   process.env.OPTCHAT_HOME = dir;
   const requests: Context['messages'][] = [];
-  let session: Session | undefined, closedDown = false;
+  let session: Session | undefined, closedDown = false, ended = 0;
+  const ends = new EventEmitter();
   try {
     createProfile('fixture');
     saveConfig(profilePath('fixture'), { ...loadConfig(profilePath('fixture')), compactor: { provider: 'fixture', model: 'fixture', thinking: 'off' } });
@@ -56,7 +58,9 @@ async function withSession(other: (pi: ExtensionAPI) => void, tools: string[], b
     });
     const settingsManager = SettingsManager.inMemory({ compaction: { enabled: false }, cacheWarming: 'off', retry: { enabled: false } });
     const loader = new DefaultResourceLoader({ cwd: dir, agentDir: join(dir, 'agent'), settingsManager,
-      noExtensions: true, noContextFiles: true, noSkills: true, noPromptTemplates: true, extensionFactories: [optchat, other] });
+      noExtensions: true, noContextFiles: true, noSkills: true, noPromptTemplates: true,
+      // The last one is loaded last, so it hears a run settle after OptChat has.
+      extensionFactories: [optchat, other, pi => { pi.on('agent_settled', () => { ended++; ends.emit('end'); }); }] });
     await loader.reload();
     const manager = SessionManager.create(dir, join(dir, 'sessions'));
     manager.appendCustomEntry('optchat.profile', { name: 'fixture' });
@@ -65,9 +69,9 @@ async function withSession(other: (pi: ExtensionAPI) => void, tools: string[], b
     const errors: string[] = [];
     await session.bindExtensions({ onError: error => errors.push(error.error) });
     const settled = async (runs: number) => {
-      const ended = () => manager.getBranch().filter(e => e.type === 'custom' && e.customType === 'optchat.run' && (e.data as { state?: string }).state === 'end').length;
-      for (let i = 0; i < 300 && ended() < runs; i++) await new Promise(resolve => setTimeout(resolve, 10));
-      assert.equal(ended(), runs);
+      const deadline = AbortSignal.timeout(3000);
+      while (ended < runs) await once(ends, 'end', { signal: deadline }).catch(() => assert.fail(`waited for the end of run ${runs}; ${ended} ended`));
+      assert.equal(ended, runs);
     };
     const main = join(dir, 'profiles', 'fixture', 'main');
     const log = () => readdirSync(main).flatMap(file => readFileSync(join(main, file), 'utf8').trim().split('\n')).map(line => JSON.parse(line) as { kind: string; text: string });
@@ -106,18 +110,20 @@ test('another extension reports on the event bus: taken while a profile is open,
   });
 });
 
-test('another extension adds its line to the status line that ends a turn\'s request, and its tool hands memory what it read as work', async () => {
+test('another extension adds its line to the status line that ends a turn\'s request, and its tool hands memory what it read as work, and reports as it runs', async () => {
   let unread = 1;
   let asked = 0;
   const read = `[agents:fix-login] 2026-10-13T14:07 the PR is up, and the migration needs max.`;
+  /** Reported by the tool as it runs, once nothing is unread. */
+  const during: Record<string, unknown> = { text: '[agents:board] ping' };
   const inbox = (pi: ExtensionAPI) => {
     pi.events.on(STATUS_CHANNEL, data => { asked++; if (unread) (data as { lines: string[] }).lines.push(`Inbox: ${unread} unread`); });
     pi.registerTool({ name: 'inbox', label: 'Inbox', description: 'Read the inbox.', parameters: Type.Object({}),
-      execute: async () => ({ content: [{ type: 'text', text: read }], details: WORK_RESULT }) });
+      execute: async () => { if (!unread) pi.events.emit(REPORT_CHANNEL, during); return { content: [{ type: 'text', text: read }], details: WORK_RESULT }; } });
   };
-  // The inbox is read once, and its line stays until the test empties it, so the call after the tool result has one to leave out.
-  let called = false;
-  const reading = (messages: Context['messages']) => messages.at(-1)?.role === 'toolResult' || called ? undefined : (called = true, [{ type: 'toolCall' as const, id: 'call-1', name: 'inbox', arguments: {} }]);
+  // Each prompt reads the inbox once, and its line stays until the test empties it, so the call after the tool result has one to leave out.
+  let reads = 0, prompts = 1;
+  const reading = () => reads === prompts ? undefined : (reads++, [{ type: 'toolCall' as const, id: `call-${reads}`, name: 'inbox', arguments: {} }]);
   await withSession(inbox, ['inbox'], async ({ session, settled, log, requests, errors }) => {
     await session.prompt('What came in?');
     await settled(1);
@@ -129,10 +135,13 @@ test('another extension adds its line to the status line that ends a turn\'s req
     assert.deepEqual(entries.filter(e => e.kind === 'work').map(e => e.text), [read]);
     assert.ok(!entries.some(e => e.text.includes('Inbox:')), 'the status line is never stored');
     const turn = requests.length;
-    unread = 0;
+    unread = 0; prompts = 2;
     await session.prompt('Anything else?');
     await settled(2);
     assert.ok(textContent(requests[turn].at(-1)?.content).endsWith('Anything else?'), 'nothing unread, no line');
+    assert.equal(during.taken, true);
+    assert.ok(textContent(requests[turn + 1].at(-1)?.content).endsWith('[agents:board] ping'), 'what is reported while a tool runs is in the turn\'s next call');
+    assert.deepEqual(log().filter(e => e.kind === 'work').map(e => e.text).toSorted(), ['[agents:board] ping', read, read], 'and logged once');
     assert.deepEqual(errors, []);
   }, reading);
 });

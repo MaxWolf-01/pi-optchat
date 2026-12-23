@@ -93,13 +93,13 @@ export default function optchat(pi: ExtensionAPI) {
   let closeWindows: (() => Promise<void>) | undefined;
   let recovery: Promise<void> | undefined;
   let run: AgentMessage[] = [];
-  /** Finished turns, for summaries written as forks of them, and the first and last request the running turn sent. */
-  const turns = new Turns();
-  let sent: { first: Record<string, unknown>; payload: Record<string, unknown>; model: Model<Api> } | undefined;
+  /** Finished turns, for summaries written as forks of them ("Fork summaries" as the profile opened), and the last request the
+   * running turn sent, null on a model no fork can continue. */
+  let turns: Turns | undefined, sent: { payload: Record<string, unknown>; model: Model<Api> } | null | undefined;
   /** The turn as it stands is one its summaries can fork: at its end, and where it moves into memory midway. */
   const finishTurn = () => {
     const reply = run.findLast(m => m.role === 'assistant');
-    turns.finish(sent && { ...sent, answer: reply ? textContent(reply.content, false) : '' });
+    turns?.finish(sent && { ...sent, answer: reply ? textContent(reply.content, false) : '' });
     sent = undefined;
   };
   let previous: AgentMessage[] = [];
@@ -253,7 +253,7 @@ export default function optchat(pi: ExtensionAPI) {
     stopping = true; importController?.abort(); await importTask?.catch(() => {});
     if (!active) return;
     const old = active;
-    turns.finish(); sent = undefined;
+    turns?.finish(); turns = undefined; sent = undefined;
     try {
       // Ending connected windows and recovery must not wait on handoff summaries: the next start writes and delivers them.
       old.children.deferHandoffs();
@@ -318,9 +318,11 @@ export default function optchat(pi: ExtensionAPI) {
       const reports = new PendingReports(dir);
       const accepted = () => config.summaryAcceptBytes;
       const compactor = createCompressor(ctx.modelRegistry, () => config.compactor, { onUsage: account, limits: dir, accepted });
-      const compress = config.forkSummaries ? createForkCompressor(ctx.modelRegistry, turns, () => config.compactor.thinking, compactor,
-        { onUsage: account, accepted, gist: () => config.mergeGist }) : compactor;
-      const memory = await Memory.open(memoryDirectory(dir), compress, { warn: warning => ctx.ui.notify(warning, 'error'), jobs: config.jobs, lazy: config.lazyMerges, keep: config.summaryAcceptBytes });
+      turns = config.forkSummaries ? new Turns() : undefined;
+      const compress = turns ? createForkCompressor(ctx.modelRegistry, turns, () => config.compactor.thinking, compactor, {
+        onUsage: reply => { account(reply); noteRefusal(dir, reply.errorMessage); }, onHeaders: headers => noteLimits(dir, headers),
+        accepted, gist: () => config.mergeGist }) : compactor;
+      const memory = await Memory.open(memoryDirectory(dir), compress, { warn: warning => ctx.ui.notify(warning, 'error'), jobs: config.jobs, lazy: config.lazyMerges, keep: config.summaryAcceptBytes, mergesAfter: turns?.begun });
       openingMemory = memory;
       const inbox = new Inbox(dir);
       const recovered = pendingImport(dir) ? 0 : inbox.recover(memory);
@@ -560,7 +562,7 @@ export default function optchat(pi: ExtensionAPI) {
     pi.appendEntry(RUN_BOUNDARY, { state: 'start' });
     // Pi's own prompt sections (AGENTS.md files, skills, cwd) stay; the profile's instructions go last.
     syncSearch(a.config);
-    event.systemPromptOptions.customPrompt = allowSearch(`${MASTER}\n\n${modelsHint(a.config.subagent)}\n\n${VIEW_DOC}${a.config.previousExchange ? CONTINUITY : ''}${a.config.memorySearch ? SEARCH_DOC : ''}${a.config.forkSummaries ? FORK_DOC : ''}`, a.config.memorySearch);
+    event.systemPromptOptions.customPrompt = allowSearch(`${MASTER}\n\n${modelsHint(a.config.subagent)}\n\n${VIEW_DOC}${a.config.previousExchange ? CONTINUITY : ''}${a.config.memorySearch ? SEARCH_DOC : ''}${turns ? FORK_DOC : ''}`, a.config.memorySearch);
     event.systemPromptOptions.sections.instructions = [readInstructions(a.dir), IMPORT_GUIDANCE, syncSpawn(a.children.remote?.machines, a.config), desktop].filter(Boolean).join('\n\n');
     refreshContextFiles(event.systemPromptOptions);
   });
@@ -626,7 +628,7 @@ export default function optchat(pi: ExtensionAPI) {
         const unsubscribe = a.memory.onChange(show);
         try { await a.memory.settle(ctx.signal); } finally { unsubscribe(); ctx.ui.setWorkingMessage(); }
         view = a.memory.render(); // Capture old history before logging the new input.
-        turns.start(); // Summaries of this turn's messages fork it once it ends.
+        turns?.start(); // Summaries of this turn's messages fork it once it ends.
         flush();
       }
       // A turn past its budget moves its steps into the view, keeping the task and the last tool call whole (#146).
@@ -636,7 +638,7 @@ export default function optchat(pi: ExtensionAPI) {
         ctx.ui.setWorkingMessage(`OptChat: moving this turn's ${Math.round(size / 4000)}k tokens into memory…`);
         try { flush(); finishTurn(); await a.memory.settle(ctx.signal); } finally { ctx.ui.setWorkingMessage(); }
         view = a.memory.render(); keep = cut;
-        turns.start();
+        turns?.start();
         ctx.ui.notify(`OptChat moved ${Math.round(size / 4000)}k tokens of this turn into memory (${((Date.now() - began) / 1000).toFixed(1)}s).`, 'info');
       }
       // Built on every call that carries it, unlike the view, so it is never out of date; it goes last, after everything cached.
@@ -650,12 +652,9 @@ export default function optchat(pi: ExtensionAPI) {
     }
   });
   pi.on('before_provider_request', (event, ctx) => {
-    if (ctx.model?.api !== 'anthropic-messages') return event.payload;
-    const payload = cachePayload(event.payload);
-    if (active?.config.forkSummaries) {
-      const copy = snapshot(payload);
-      sent = copy && { first: sent?.first ?? copy, payload: copy, model: ctx.model };
-    }
+    if (ctx.model?.api !== 'anthropic-messages') { sent = null; return event.payload; }
+    const payload = cachePayload(event.payload), copy = turns && snapshot(payload);
+    sent = copy && { payload: copy, model: ctx.model };
     return payload;
   });
   pi.on('cache_warming_decision', () => ({ action: 'stop' }));

@@ -25,7 +25,7 @@ export const SETTINGS = {
     description: `Summary lines up to this size are kept instead of retried (the compactor aims for ${NODE}), and a message up to this size is its own line, with no summary call. ${NODE}: strict (Victor's recipe).`,
     applies: 'Applies to the next summary; for messages, when the profile next opens.' },
   forkSummaries: { kind: 'toggle', label: 'Fork summaries', default: false,
-    description: 'On: the main model writes each summary as a fork of the last turn, read from its cache, at the compactor\'s effort; the compactor model writes only those due before the first turn and those of messages with images. Off: the compactor writes them all (Victor\'s recipe).',
+    description: 'On: the main model writes each summary as a fork of the last turn, read from its cache, at the compactor\'s effort; the compactor model writes only those of messages before the first turn or with images. Off: the compactor writes them all (Victor\'s recipe).',
     applies: 'Applies when the profile next opens.' },
   mergeGist: { kind: 'toggle', label: 'Gist first', default: false,
     description: 'On, with Fork summaries: a merged line of 8 messages or more opens with their gist, then names the items that matter most. Off: items only (Victor\'s recipe).',

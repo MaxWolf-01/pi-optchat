@@ -66,7 +66,7 @@ async function open(file: string, replies: FauxResponseStep[], compress: Compres
   for (const extension of extensions(memoryExtension)) registry.install(extension);
   const harness = await Harness.open(await SqliteStorage.open(db, { prefix: 'pi_' }),
     // pi-durable's own pi-ai can be older than this one, with types that differ.
-    { models: models as never, registry, settings: { compaction: { enabled: false }, afterFailedRun: 'continue' },
+    { models: models as unknown as Parameters<typeof Harness.open>[1]['models'], registry, settings: { compaction: { enabled: false }, afterFailedRun: 'continue' },
       onReport: report => { if (report.kind === 'task_faulted') fault(report.error); } }, context);
   const root = await harness.root(context, { agent: { model } });
   memoryExtension.attach(harness, context);

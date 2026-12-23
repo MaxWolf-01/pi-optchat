@@ -144,7 +144,7 @@ function savedNode(value: unknown): Node | undefined {
 /** The log is authoritative. The tree and the view follow the recipe: the view grows a line per message and, once it passes
  * `budget`, merges its most due pairs in one batch down to half of it, so between batches it only grows at its end.
  * Compactions get their own view (recipe §4): the chat's merged further, to between an eighth and a quarter of the budget,
- * and again whenever the chat's merges, so parallel compactions read it from the cache. */
+ * and again whenever the chat's merges (with lazy merges, on its own), so parallel compactions read it from the cache. */
 export class Memory {
   readonly root: Message[] = [];
   readonly tree = new Map<number, Node>();
@@ -168,6 +168,7 @@ export class Memory {
   private readonly compaction: Sawtooth;
   /** With lazy merges: for each view, the parents its next batch needs, built before it swaps them in. */
   private readonly plans = new Map<Sawtooth, Set<number>>();
+  private mergesHeld = false;
   /** The last store write still running, if any. Once an append fails, later writes are skipped and appends throw, as after a failed file write. */
   private writing?: Promise<void>;
   private failed?: string;
@@ -181,10 +182,12 @@ export class Memory {
    * message's node waits behind. Pi's chat and imports pass the "Summaries at once" setting. `lazy`: a merge is built only once a view
    * passes its budget and its batch needs the merge, instead of as soon as both halves are built; the view then swaps once, when
    * every parent the batch needs is built. A short chat never pays for a merge. `keep`: a message, or two lines to merge, of at
-   * most this many bytes is its own line, word for word, with no summary call. */
+   * most this many bytes is its own line, word for word, with no summary call. `mergesAfter`: no merge starts before it resolves,
+   * so one that has to wait takes no worker from a message's line. */
   constructor({ store, saved }: { store: Store; saved: Saved }, private readonly compress: Compressor,
     private readonly warn: (s: string) => void = console.error,
-    readonly budget = VIEW, private readonly jobs = 8, private readonly retryMs = 10_000, private readonly lazy = false, private readonly keep = NODE) {
+    readonly budget = VIEW, private readonly jobs = 8, private readonly retryMs = 10_000, private readonly lazy = false, private readonly keep = NODE, mergesAfter?: Promise<unknown>) {
+    if (mergesAfter) { this.mergesHeld = true; void mergesAfter.then(() => { this.mergesHeld = false; this.schedule(); }); }
     this.chat = new Sawtooth(budget, budget / 2, part => this.node(part));
     this.compaction = new Sawtooth(budget / 4, budget / 8, part => this.node(part));
     this.store = store;
@@ -330,7 +333,18 @@ export class Memory {
     const due = Math.min(...[...this.retryAt.values()].filter(t => t > now));
     return { done: this.peak - this.owed(), total: this.peak, retryIn: Number.isFinite(due) ? due - now : undefined };
   }
-  private owed() { return this.expectedNodes() - this.tree.size; }
+  private owed() {
+    if (!this.lazy) return this.expectedNodes() - this.tree.size;
+    return this.unbuilt.size + [...this.planned()].filter(id => !this.tree.has(id)).length;
+  }
+  private planned() { return new Set([...this.plans.values()].flatMap(plan => [...plan])); }
+  /** The merges to build now or next: every one whose halves are built, or with lazy merges those of them a batch needs. */
+  private due() {
+    const merges = [...this.merges.values()];
+    if (!this.lazy) return merges;
+    const planned = this.planned();
+    return merges.filter(part => planned.has(key(part)));
+  }
   onChange(listener: () => void) { this.listeners.add(listener); return () => { this.listeners.delete(listener); }; }
   private emit() { for (const listener of [...this.listeners]) listener(); }
   /** The view line covering message `at`. */
@@ -374,7 +388,7 @@ export class Memory {
     const ready: Part[] = [];
     for (const i of this.unbuilt) { if (ready.length === this.jobs) break; ready.push({ l: 0, i }); }
     const at = (part: Part) => part.l ? end(part) : part.i;
-    const plans = [...this.plans.values()], merges = [...this.merges.values()].filter(part => !this.lazy || plans.some(plan => plan.has(key(part))));
+    const merges = this.mergesHeld ? [] : this.due();
     // With lazy merges, messages go first: the next turn waits on their lines and on no merge, and a view changes only once a whole
     // batch is built, whatever the order.
     for (const part of this.lazy ? [...ready, ...merges] : [...ready, ...merges].sort((a, b) => at(a) - at(b) || b.l - a.l)) {
@@ -493,12 +507,12 @@ export class Memory {
   }
   /** A 'turn' waits until every part of the view is built, or until everything pending has failed: it then goes on with placeholders
    * for the missing lines, `lastError` says why, and the failed nodes are still retried in the background. 'tree' waits for every
-   * node, through failures. As in the recipe, the view may run over budget until pending merges land.
+   * node owed, through failures. As in the recipe, the view may run over budget until pending merges land.
    * 'ahead' (imports) waits until a new message's node would start at once. Due merges count too: messages go first, so a steady
    * stream of them would otherwise take every worker and the views could never merge. */
   async settle(signal?: AbortSignal, until: 'turn' | 'tree' | 'ahead' = 'turn'): Promise<void> {
-    const done = () => until === 'tree' ? this.ready && this.busy.size === 0 && this.tree.size === this.expectedNodes()
-      : until === 'ahead' ? this.unbuilt.size + this.merges.size < this.jobs
+    const done = () => until === 'tree' ? this.ready && this.busy.size === 0 && this.owed() === 0
+      : until === 'ahead' ? this.unbuilt.size + this.due().length < this.jobs
       : this.ready || this.stalled;
     if (done()) return;
     if (this.stopped || signal?.aborted) throw new Error('Memory wait cancelled.');
@@ -574,9 +588,9 @@ export class Memory {
 }
 
 /** `jobs`: summaries built at once (8). `retryMs`: how long a failed summary waits before it is tried again.
- * `lazy` and `keep`: see Memory's constructor. */
-export interface MemoryOptions { warn?: (s: string) => void; budget?: number; jobs?: number; retryMs?: number; lazy?: boolean; keep?: number }
+ * `lazy`, `keep` and `mergesAfter`: see Memory's constructor. */
+export interface MemoryOptions { warn?: (s: string) => void; budget?: number; jobs?: number; retryMs?: number; lazy?: boolean; keep?: number; mergesAfter?: Promise<unknown> }
 /** Loads a store and opens its memory. */
-export async function openMemory(store: Store, compress: Compressor, { warn, budget, jobs, retryMs, lazy, keep }: MemoryOptions = {}) {
-  return new Memory({ store, saved: await store.load() }, compress, warn, budget, jobs, retryMs, lazy, keep);
+export async function openMemory(store: Store, compress: Compressor, { warn, budget, jobs, retryMs, lazy, keep, mergesAfter }: MemoryOptions = {}) {
+  return new Memory({ store, saved: await store.load() }, compress, warn, budget, jobs, retryMs, lazy, keep, mergesAfter);
 }

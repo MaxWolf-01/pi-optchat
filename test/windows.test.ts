@@ -216,7 +216,7 @@ class OffscreenTerminal implements Terminal {
   get columns() { return 100; } get rows() { return 30; } get kittyProtocolActive() { return false; }
   moveBy() {} hideCursor() {} showCursor() {} clearLine() {} clearFromCursor() {} clearScreen() {} setTitle() {} setProgramStatus() {} setProgress() {}
 }
-const plain = (lines: string[]) => lines.join('\n').replace(/\x1b\[[0-9;:]*[A-Za-z]|\x1b[\]_][^\x07\x1b]*(\x07|\x1b\\)/g, '');
+const plain = (lines: readonly string[]) => lines.join('\n').replace(/\x1b\[[0-9;:]*[A-Za-z]|\x1b[\]_][^\x07\x1b]*(\x07|\x1b\\)/g, '');
 
 test('a connected window draws each reply with its tool results, the live turn, and Working vs Waiting for N agents', async () => {
   const f = await fixture();

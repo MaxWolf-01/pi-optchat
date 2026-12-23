@@ -14,6 +14,34 @@ A Pi extension that gives you one endless chat per profile, remembered through a
 
 It runs inside ordinary Pi, with no fork or separate launcher.
 
+## This fork
+
+`MaxWolf-01/pi-optchat` is upstream's pi-optchat plus what one long-running agent, the hypervisor, needs of its memory. Its branch `fork-summaries` is the one to run; `main` is upstream's, unchanged. The rest of this README is upstream's.
+
+Three settings, all off by default (`/optchat settings`, or `config.json`):
+
+- **Fork summaries** (`forkSummaries`): the main model writes each summary, as a fork of the last finished turn (`src/fork.ts`). It has the turn's whole context and reads it from the prompt cache. The compactor model still writes the summaries due before a session's first turn, and those of messages with images. Anthropic models only; with any other main model the compactor writes them all.
+- **Lazy merges** (`lazyMerges`): lines merge only once the view passes its budget, so a short chat pays for no merge.
+- **Gist first** (`mergeGist`): with fork summaries, a merged line of 8 messages or more opens with what the work was and what came of it.
+
+Three changes that apply always:
+
+- Cache marks keep the lifetime Pi asks for: with `PI_CACHE_RETENTION=long` a turn stays cached for an hour. Summaries are cached for 5 minutes at most, or read the turn's entry.
+- A message up to the summary size tolerance is its own line, with no summary call.
+- Another Pi extension can reach memory over Pi's event bus (`pi.events`):
+  - It reports into the open profile by emitting `{ text: '[id] body' }` on `optchat:report`. OptChat sets `taken: true` on the object once the report is journaled; while no profile is open, or an import runs, the sender keeps it.
+  - It adds to the status line on `optchat:status`: OptChat emits `{ lines: [] }` as it builds a request that takes new input, and the extension pushes its line before its first `await`.
+  - Its tool's result is logged as `work`, not as the tool's echo, when its `details` are `{ optchat: 'work' }`. The text starts with its source, `[sender] `.
+
+### Bringing the fork level with upstream
+
+`git log main` ends at the upstream commit the fork last took once `main` is level; `git diff main...fork-summaries` is everything of ours.
+
+1. Move `main`: `git fetch https://github.com/jonaslsaa/pi-optchat.git main`, then `git push origin FETCH_HEAD:main`.
+2. On a branch from `fork-summaries`, `git merge origin/main`. Where a file conflicts, take upstream's and lay our change on it again; where upstream now does what ours did, ours goes.
+3. Set the `@earendil-works/pi-*` versions in `package.json` to the pi the fork runs on, then `npm install`, `npm run check` and `npm test`.
+4. Copy a real profile to a scratch `OPTCHAT_HOME` and open it there. Compare its messages and summaries with the original's, and `usage.jsonl` of a few turns with what a turn cost before.
+
 ## Install
 
 ```sh

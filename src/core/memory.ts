@@ -375,7 +375,9 @@ export class Memory {
     for (const i of this.unbuilt) { if (ready.length === this.jobs) break; ready.push({ l: 0, i }); }
     const at = (part: Part) => part.l ? end(part) : part.i;
     const plans = [...this.plans.values()], merges = [...this.merges.values()].filter(part => !this.lazy || plans.some(plan => plan.has(key(part))));
-    for (const part of [...ready, ...merges].sort((a, b) => at(a) - at(b) || b.l - a.l)) {
+    // With lazy merges, messages go first: the next turn waits on their lines and on no merge, and a view changes only once a whole
+    // batch is built, whatever the order.
+    for (const part of this.lazy ? [...ready, ...merges] : [...ready, ...merges].sort((a, b) => at(a) - at(b) || b.l - a.l)) {
       if (this.busy.size >= this.jobs) return;
       run(part);
     }

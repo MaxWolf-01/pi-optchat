@@ -136,6 +136,22 @@ test('lazy merges: a chat within its budget holds no merge; past it, the view sw
   for (const from of swappedFrom) assert.ok(from + 600 > 3000, `a swap from ${from} bytes, only near the budget`);
 });
 
+test('lazy merges: a new message\'s line, which the next turn waits on, is built ahead of a batch of merges', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'optchat-test-')), text = `a message ${'detail '.repeat(90)}`;
+  const started: string[] = [];
+  const open = (budget: number) => new Memory(dir, async input => { started.push(input.part.l ? 'merge' : 'line'); return 'y'.repeat(400); }, () => {}, budget, 8, 10_000, true);
+  let memory = open(1_000_000);
+  try {
+    for (let i = 0; i < 40; i++) memory.append('user', text);
+    await memory.settle(AbortSignal.timeout(2000)); await memory.close();
+    started.length = 0;
+    memory = open(10_000); // Its views are over budget as it opens, so a batch is due.
+    memory.append('user', text);
+    await memory.settle(AbortSignal.timeout(2000));
+    assert.ok(started.length > 8 && started.slice(0, 8).includes('line'), `among the first 8 built at once: ${started.join(' ')}`);
+  } finally { await memory.close(); removeDir(dir); }
+});
+
 test('a message up to the keep size is its own line, word for word; a longer one goes to the compactor', async () => {
   const dir = mkdtempSync(join(tmpdir(), 'optchat-test-'));
   const sources: string[] = [];

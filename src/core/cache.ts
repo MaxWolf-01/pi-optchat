@@ -35,6 +35,17 @@ export interface CacheOptions {
    * text. A last block that does not start with the string is marked at its end. Off by default, because with the end's mark it
    * takes one of the view's (see MARKS). */
   system?: boolean | string;
+  /** The mark every marked block gets; by default the one Pi put on the request (see markOf). */
+  mark?: Record<string, unknown>;
+}
+
+/** The cache mark a request already carries, which holds Pi's cache retention (`PI_CACHE_RETENTION=long` gives it a 1-hour ttl),
+ * or a 5-minute mark when it carries none. */
+export function markOf(payload: Record<string, unknown>): Record<string, unknown> {
+  const messages = Array.isArray(payload.messages) ? payload.messages : [];
+  const blocks = [payload.system, payload.tools, ...messages.map(m => record(m) ? m.content : undefined)].flatMap(b => Array.isArray(b) ? b : []);
+  const found = blocks.find(b => record(b) && record(b.cache_control));
+  return record(found) && record(found.cache_control) ? { ...found.cache_control } : { type: 'ephemeral' };
 }
 
 /** The status line's own message, in Pi's context and in Anthropic's payload alike. */
@@ -50,8 +61,9 @@ function lastBlock(message: Record<string, unknown>) {
  * and pays only for the lines after it. The end mark sits on the last block itself rather than as top-level automatic caching:
  * a proxy or setting that gives block marks a 1h TTL makes Anthropic refuse a top-level mark, whose TTL defaults to 5m, on the
  * same block ("Top-level cache_control has ttl='5m' but the target block already has cache_control with ttl='1h'"). */
-export function cachePayload(payload: unknown, { end: markEnd = true, system = false }: CacheOptions = {}): unknown {
+export function cachePayload(payload: unknown, { end: markEnd = true, system = false, mark }: CacheOptions = {}): unknown {
   if (!record(payload) || !Array.isArray(payload.messages)) return payload;
+  const cache = mark ?? markOf(payload);
   const messages = payload.messages;
   let prompt: Record<string, unknown> | undefined;
   const view = new Set<unknown>();
@@ -63,17 +75,17 @@ export function cachePayload(payload: unknown, { end: markEnd = true, system = f
     // Text after the view (a subagent's task, an app's afterView) goes in its own block, so siblings share the view's marks.
     const text: string = message.content[at].text, end = viewEnd(text) ?? text.length;
     const pieces = splitView(text.slice(0, end)), marked = new Set(MARKS.slice(0, LIMIT - Number(markEnd) - (prompt ? 1 : 0)).map(back => pieces.length - 2 - back));
-    const blocks = pieces.map((text, j) => ({ type: 'text', text, ...(marked.has(j) ? { cache_control: { type: 'ephemeral' } } : {}) }));
+    const blocks = pieces.map((text, j) => ({ type: 'text', text, ...(marked.has(j) ? { cache_control: { ...cache } } : {}) }));
     message.content.splice(at, 1, ...blocks, ...(end < text.length ? [{ type: 'text', text: text.slice(end) }] : []));
     for (const block of blocks) view.add(block);
     break;
   }
   if (!view.size) return payload;
-  // These marks only: Pi's own system, tool and recent-message marks are dropped.
+  // These marks only: Pi's own system, tool and recent-message marks are dropped, their lifetime kept.
   for (const section of [payload.system, payload.tools]) {
     if (Array.isArray(section)) for (const item of section) if (record(item)) delete item.cache_control;
   }
-  if (prompt) prompt.cache_control = { type: 'ephemeral' };
+  if (prompt) prompt.cache_control = { ...cache };
   for (const message of messages) {
     if (!record(message)) continue;
     delete message.cache_control;
@@ -84,7 +96,7 @@ export function cachePayload(payload: unknown, { end: markEnd = true, system = f
   const [before, last] = messages.filter(message => !record(message) || message.role !== 'system').slice(-2);
   const turn = isAtWork(last) && record(before) && before.role === 'user' ? lastBlock(before) : undefined;
   const end = markEnd ? turn ?? endBlock(messages) : undefined;
-  if (end) end.cache_control = { type: 'ephemeral' };
+  if (end) end.cache_control = { ...cache };
   return payload;
 }
 

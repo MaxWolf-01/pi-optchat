@@ -116,6 +116,39 @@ test('a turn waits for the view to be built, not for merges that bring it under 
   } finally { release(); await memory.close(); removeDir(dir); }
 });
 
+test('lazy merges: a chat within its budget holds no merge; past it, the view swaps in a batch only near the budget', async () => {
+  const leaf = async (input: Compression) => `${input.part.l ? 'merge' : 'leaf'} ${'x'.repeat(160)}`;
+  const chat = async (budget: number, messages: number, watch = (_: Memory) => {}) => {
+    const memory = new Memory(mkdtempSync(join(tmpdir(), 'optchat-test-')), leaf, () => {}, budget, 8, 10_000, true);
+    memory.onChange(() => watch(memory));
+    try {
+      for (let i = 0; i < messages; i++) { memory.append('user', `message ${i} ${'detail '.repeat(90)}`); await memory.settle(AbortSignal.timeout(2000)); }
+      return { merges: [...memory.tree.values()].filter(node => node.l > 0).length, size: memory.size };
+    } finally { await memory.close(); removeDir(memory.directory); }
+  };
+  assert.equal((await chat(40_000, 40)).merges, 0, 'neither the view nor the compactions\' quarter of it is full');
+  // The size the chat view had before each time it lost lines.
+  const swappedFrom: number[] = [];
+  let lines = 0, size = 0;
+  await chat(3000, 60, memory => { if (memory.view.length < lines) swappedFrom.push(size); lines = memory.view.length; size = memory.size; });
+  assert.ok(swappedFrom.length >= 2, `the chat view went through several batches (${swappedFrom.length})`);
+  // The size seen last is from before the message whose line took the view over, one line of at most ~600 bytes back.
+  for (const from of swappedFrom) assert.ok(from + 600 > 3000, `a swap from ${from} bytes, only near the budget`);
+});
+
+test('a message up to the keep size is its own line, word for word; a longer one goes to the compactor', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'optchat-test-'));
+  const sources: string[] = [];
+  const memory = new Memory(dir, async input => { sources.push(input.source); return 'summary'; }, () => {}, 128000, 8, 10_000, false, 640);
+  try {
+    memory.append('talk', 'f'.repeat(600)); memory.append('talk', 'g'.repeat(700));
+    await memory.settle(AbortSignal.timeout(2000));
+    assert.equal(memory.summary({ l: 0, i: 0 }), `talk: ${'f'.repeat(600)}`);
+    assert.equal(memory.summary({ l: 0, i: 1 }), 'summary');
+    assert.equal(sources.filter(s => s.startsWith('talk')).length, 1);
+  } finally { await memory.close(); removeDir(dir); }
+});
+
 test('progress counts summaries against the largest backlog since it was last empty', async () => {
   const dir = mkdtempSync(join(tmpdir(), 'optchat-test-'));
   let release = () => {};

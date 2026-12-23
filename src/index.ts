@@ -300,7 +300,7 @@ export default function optchat(pi: ExtensionAPI) {
       const reports = new PendingReports(dir);
       const memory = await Memory.open(memoryDirectory(dir), createCompressor(ctx.modelRegistry, () => config.compactor, {
         onUsage: account, limits: dir, accepted: () => config.summaryAcceptBytes,
-      }), { warn: warning => ctx.ui.notify(warning, 'error'), jobs: config.jobs });
+      }), { warn: warning => ctx.ui.notify(warning, 'error'), jobs: config.jobs, lazy: config.lazyMerges, keep: config.summaryAcceptBytes });
       openingMemory = memory;
       const inbox = new Inbox(dir);
       const recovered = pendingImport(dir) ? 0 : inbox.recover(memory);

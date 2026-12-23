@@ -1,4 +1,4 @@
-import { Memory as CoreMemory, VIEW, type Compressor, type MemoryOptions } from './core/memory.ts';
+import { Memory as CoreMemory, NODE, VIEW, type Compressor, type MemoryOptions } from './core/memory.ts';
 import type { Saved, Store } from './core/store.ts';
 import { FileReader, FileStore, storeFor } from './store.ts';
 
@@ -6,15 +6,15 @@ import { FileReader, FileStore, storeFor } from './store.ts';
 export class Memory extends CoreMemory {
   readonly directory: string;
   /** Opens the memory in `directory` through the store `storeFor` picks, after its load. */
-  static async open(directory: string, compress: Compressor, { warn = console.error, budget, jobs, retryMs }: MemoryOptions = {}) {
+  static async open(directory: string, compress: Compressor, { warn = console.error, budget, jobs, retryMs, lazy, keep }: MemoryOptions = {}) {
     const store = storeFor(directory, warn);
-    return new Memory({ directory, store, saved: await store.load() }, compress, warn, budget, jobs, retryMs);
+    return new Memory({ directory, store, saved: await store.load() }, compress, warn, budget, jobs, retryMs, lazy, keep);
   }
   /** A directory alone opens a FileStore there. */
   constructor(source: string | { directory: string; store: Store; saved: Saved }, compress: Compressor,
-    warn: (s: string) => void = console.error, budget = VIEW, jobs = 8, retryMs = 10_000) {
+    warn: (s: string) => void = console.error, budget = VIEW, jobs = 8, retryMs = 10_000, lazy = false, keep = NODE) {
     const opened = typeof source === 'string' ? fileMemory(source, warn) : source;
-    super(opened, compress, warn, budget, jobs, retryMs);
+    super(opened, compress, warn, budget, jobs, retryMs, lazy, keep);
     this.directory = opened.directory;
   }
 }

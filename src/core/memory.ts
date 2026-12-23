@@ -82,14 +82,16 @@ export function mostDue(view: readonly Part[], total: number, built: (part: Part
   }
   return best;
 }
+/** The bytes a view line takes beside its text: its id+n| head and its newline. */
+const headBytes = (part: Part) => bytes(`${start(part)}+${2 ** part.l}|\n`);
 /** A view (recipe §3.2): lines that tile the log, oldest first. It grows a line per message and, once over `high` bytes or when
  * forced, merges its most due pairs in one batch down to `low`, merging what it can at each change until then. */
 class Sawtooth {
   readonly parts: Part[] = [];
   private measured = 0;
   merging = false;
-  constructor(private readonly high: number, private readonly low: number, private readonly node: (part: Part) => Node | undefined) {}
-  private lineSize(part: Part) { return bytes(`${start(part)}+${2 ** part.l}|\n`) + (this.node(part)?.size ?? UNBUILT_BYTES); }
+  constructor(readonly high: number, readonly low: number, private readonly node: (part: Part) => Node | undefined) {}
+  private lineSize(part: Part) { return headBytes(part) + (this.node(part)?.size ?? UNBUILT_BYTES); }
   get size() { return VIEW_FRAME_BYTES + this.measured + (this.parts.length ? 0 : 1); } // render() keeps a blank line in an empty view.
   push(part: Part) { this.parts.push(part); this.measured += this.lineSize(part); }
   reset() { this.parts.length = 0; this.measured = 0; this.merging = false; }
@@ -164,6 +166,8 @@ export class Memory {
   private stopped = false;
   private readonly chat: Sawtooth;
   private readonly compaction: Sawtooth;
+  /** With lazy merges: for each view, the parents its next batch needs, built before it swaps them in. */
+  private readonly plans = new Map<Sawtooth, Set<number>>();
   /** The last store write still running, if any. Once an append fails, later writes are skipped and appends throw, as after a failed file write. */
   private writing?: Promise<void>;
   private failed?: string;
@@ -174,10 +178,13 @@ export class Memory {
   lastError?: string;
 
   /** `saved` is what `store.load()` gave (see `openMemory`). `jobs`: summaries built at once, and how many unbuilt lines a new
-   * message's node waits behind. Pi's chat and imports pass the "Summaries at once" setting. */
+   * message's node waits behind. Pi's chat and imports pass the "Summaries at once" setting. `lazy`: a merge is built only once a view
+   * passes its budget and its batch needs the merge, instead of as soon as both halves are built; the view then swaps once, when
+   * every parent the batch needs is built. A short chat never pays for a merge. `keep`: a message, or two lines to merge, of at
+   * most this many bytes is its own line, word for word, with no summary call. */
   constructor({ store, saved }: { store: Store; saved: Saved }, private readonly compress: Compressor,
     private readonly warn: (s: string) => void = console.error,
-    readonly budget = VIEW, private readonly jobs = 8, private readonly retryMs = 10_000) {
+    readonly budget = VIEW, private readonly jobs = 8, private readonly retryMs = 10_000, private readonly lazy = false, private readonly keep = NODE) {
     this.chat = new Sawtooth(budget, budget / 2, part => this.node(part));
     this.compaction = new Sawtooth(budget / 4, budget / 8, part => this.node(part));
     this.store = store;
@@ -331,8 +338,9 @@ export class Memory {
   /** Returns whether either view, or its batch state, changed. */
   private fit(total = this.root.length) {
     const merging = [this.chat.merging, this.compaction.merging];
-    const merged = this.chat.fit(total);
-    const compacted = this.compaction.fit(total, merged);
+    // With lazy merges, the compactions' view runs its own batches: it passes its budget sooner, so it needs merges the chat's doesn't yet.
+    const merged = this.lazy ? this.batch(this.chat, total) : this.chat.fit(total);
+    const compacted = this.lazy ? this.batch(this.compaction, total) : this.compaction.fit(total, merged);
     const owed = this.owed();
     this.peak = owed > 0 ? Math.max(this.peak, owed) : 0;
     this.emit();
@@ -366,7 +374,8 @@ export class Memory {
     const ready: Part[] = [];
     for (const i of this.unbuilt) { if (ready.length === this.jobs) break; ready.push({ l: 0, i }); }
     const at = (part: Part) => part.l ? end(part) : part.i;
-    for (const part of [...ready, ...this.merges.values()].sort((a, b) => at(a) - at(b) || b.l - a.l)) {
+    const plans = [...this.plans.values()], merges = [...this.merges.values()].filter(part => !this.lazy || plans.some(plan => plan.has(key(part))));
+    for (const part of [...ready, ...merges].sort((a, b) => at(a) - at(b) || b.l - a.l)) {
       if (this.busy.size >= this.jobs) return;
       run(part);
     }
@@ -403,7 +412,7 @@ export class Memory {
     const input = cap(mergeSource, SOURCE);
     // Only the images whose names the compactor gets: a huge message's cut middle sends neither.
     const images = part.l === 0 && !this.copiesMemory(part.i) ? await namedImages(this.store, input) : [];
-    const short = bytes(source) <= NODE;
+    const short = bytes(source) <= this.keep;
     // Verbatim leaves and short joins already have the individual messages' heads.
     const summarize = !short || images.length > 0;
     const header = summarize ? this.importHeader(part) : '';
@@ -450,6 +459,31 @@ export class Memory {
     const boundary = part.l === 0 ? start(part) : end(part), lines: string[] = [];
     for (const p of this.compaction.parts) { if (end(p) > boundary) break; lines.push(`${start(p)}+${2 ** p.l}|${flat(this.line(p))}`); }
     return `${VIEW_OPEN}${lines.join('\n')}\n</chat>`;
+  }
+  /** With lazy merges, one view's batch: planned once the view passes its high mark, swapped in once every planned parent is
+   * built. Returns whether the view merged. */
+  private batch(view: Sawtooth, total: number) {
+    let plan = this.plans.get(view);
+    if (!plan && view.size > view.high) this.plans.set(view, plan = this.plan(view, total));
+    if (!plan || ![...plan].every(id => this.tree.has(id))) return false;
+    this.plans.delete(view);
+    return view.fit(total, true);
+  }
+  /** The parents a view's next batch merges in, found by running its merges as if every parent were built, down to its low
+   * mark. An unbuilt line is guessed at the mean size of the merged lines built so far, else of all lines, else NODE bytes:
+   * a guess too large plans merges the swap then leaves unused. */
+  private plan(view: Sawtooth, total: number) {
+    const nodes = [...this.tree.values()], merged = nodes.filter(n => n.l > 0), sample = merged.length ? merged : nodes;
+    const guess = sample.length ? sample.reduce((sum, n) => sum + n.size, 0) / sample.length : NODE;
+    const parts = [...view.parts], planned = new Set<number>(), size = (p: Part) => headBytes(p) + (this.node(p)?.size ?? guess);
+    let measured = VIEW_FRAME_BYTES + parts.reduce((sum, p) => sum + size(p), 0);
+    for (let best: number; measured > view.low && (best = mostDue(parts, total, () => true)) >= 0;) {
+      const a = parts[best], b = parts[best + 1], parent = { l: a.l + 1, i: a.i / 2 };
+      measured += size(parent) - size(a) - size(b);
+      parts.splice(best, 2, parent);
+      if (!this.node(parent)) planned.add(key(parent));
+    }
+    return planned;
   }
   private queueParent({ l, i }: Part) {
     const parent = { l: l + 1, i: Math.floor(i / 2) };
@@ -537,9 +571,10 @@ export class Memory {
   }
 }
 
-/** `jobs`: summaries built at once (8). `retryMs`: how long a failed summary waits before it is tried again. */
-export interface MemoryOptions { warn?: (s: string) => void; budget?: number; jobs?: number; retryMs?: number }
+/** `jobs`: summaries built at once (8). `retryMs`: how long a failed summary waits before it is tried again.
+ * `lazy` and `keep`: see Memory's constructor. */
+export interface MemoryOptions { warn?: (s: string) => void; budget?: number; jobs?: number; retryMs?: number; lazy?: boolean; keep?: number }
 /** Loads a store and opens its memory. */
-export async function openMemory(store: Store, compress: Compressor, { warn, budget, jobs, retryMs }: MemoryOptions = {}) {
-  return new Memory({ store, saved: await store.load() }, compress, warn, budget, jobs, retryMs);
+export async function openMemory(store: Store, compress: Compressor, { warn, budget, jobs, retryMs, lazy, keep }: MemoryOptions = {}) {
+  return new Memory({ store, saved: await store.load() }, compress, warn, budget, jobs, retryMs, lazy, keep);
 }

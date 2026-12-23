@@ -46,9 +46,16 @@ export function asUser(message: AgentMessage, input = false): AgentMessage {
   if (first?.type === 'text') return { role: 'user', content: [{ ...first, text: tag + first.text }, ...rest], timestamp };
   return { role: 'user', content: [{ type: 'text', text: tag.trimEnd() }, ...content], timestamp };
 }
-/** Logs a message to memory; a user message with a report's receipt as `work`. */
-export const logMessage = (memory: Memory, message: AgentMessage, receipt?: string) =>
-  log(memory, message, { kind: receipt?.startsWith(REPORT_RECEIPT) ? 'work' : 'user', receipt, imageRef });
+/** The details another extension's tool returns for memory to log its result as `work`, where any other result is an
+ * `echo`: how a tool hands memory what it read on the agent's behalf, such as a message that waited for it. Its text starts
+ * "[sender] ", as a report's starts with its id, since that is how the view tells work from the user's words. */
+export const WORK_RESULT = { optchat: 'work' } as const;
+const isWork = (details: unknown) => record(details) && details.optchat === WORK_RESULT.optchat;
+/** Logs a message to memory; a user message with a report's receipt, and a tool's WORK_RESULT, as `work`. */
+export function logMessage(memory: Memory, message: AgentMessage, receipt?: string) {
+  if (message.role === 'toolResult' && isWork(message.details)) memory.append('work', textContent(message.content), new Date(message.timestamp).toISOString());
+  else log(memory, message, { kind: receipt?.startsWith(REPORT_RECEIPT) ? 'work' : 'user', receipt, imageRef });
+}
 
 /** Default limit in bytes of text (16 KB, ~4,000 tokens). Most exchanges are 1-7 KB; a larger one, usually a big paste, is
  * left out entirely and the model falls back to its summaries in the memory view, zooming for the full text if it needs it. */
@@ -145,9 +152,13 @@ export function atWork(runs: readonly RunLabel[], windows: readonly RunLabel[] =
   return parts.length ? AT_WORK + parts.join(' ') : undefined;
 }
 
+/** Whether a call of the run `run` takes new input (the user, a report, a restart note) and so carries the status line: a
+ * call that follows a tool result is the same turn, which already had it. */
+export const takesNewInput = (run: readonly AgentMessage[]) => run.findLast(m => m.role !== 'system')?.role !== 'toolResult';
+
 /** Keep one completed exchange plus the current run; all other history comes from the view.
- * `status` goes last, after everything cached, so it never moves the cached prefix (see cachePayload). It comes with new input only
- * (the user, a report, a restart note): a call that follows a tool result is the same turn, which already had it. */
+ * `status` goes last, after everything cached, so it never moves the cached prefix (see cachePayload); only a call that
+ * takes new input carries it. */
 export function buildContext(canonical: AgentMessage[], run: AgentMessage[], view: string, prompt: string,
   previous: readonly AgentMessage[] = [], status?: string): AgentMessage[] {
   // Keep request-time prompt/tool edits and named sections, so later extensions can still update or remove a section.
@@ -156,7 +167,7 @@ export function buildContext(canonical: AgentMessage[], run: AgentMessage[], vie
   const head: SystemMessage = current ? orderedInstructions(current) : { role: 'system', content: prompt, timestamp: 0 };
   if (!run.some(m => m.role === 'user')) throw new Error('OptChat has no current user message; refusing to send historical context.');
   const messages = withView([...previous, ...run].filter(m => m.role !== 'system'), view);
-  return [head, ...messages, ...status && messages.at(-1)?.role !== 'toolResult' ? [{ role: 'user' as const, content: [{ type: 'text' as const, text: status }], timestamp: 0 }] : []];
+  return [head, ...messages, ...status && takesNewInput(run) ? [{ role: 'user' as const, content: [{ type: 'text' as const, text: status }], timestamp: 0 }] : []];
 }
 
 /** Pi replays removed-then-restored sections at the end, which can put `project_context` or `skills` after profile `instructions`. */

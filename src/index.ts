@@ -14,13 +14,13 @@ import { storeFor } from './store.ts';
 import { createCompressor } from './compactor.ts';
 import { createForkCompressor, snapshot, Turns } from './fork.ts';
 import { applyConfig, createProfile, describeOwner, holdProfile, isWindows, lastProfile, listProfiles, loadConfig, memoryDirectory, profilePath, readInstructions, type ModelChoice, rememberProfile, saveInstructions, ProfileBusyError, type ConfigPatch, type ProfileConfig } from './profiles.ts';
-import { allowSearch, CONTINUITY, FORK_DOC, IMPORT_GUIDANCE, SEARCH_DOC, TURN_REFRESHED, VIEW_DOC } from './core/prompts.ts';
+import { allowSearch, AT_WORK, CONTINUITY, FORK_DOC, IMPORT_GUIDANCE, SEARCH_DOC, TURN_REFRESHED, VIEW_DOC } from './core/prompts.ts';
 import { MASTER, modelsHint } from './prompts.ts';
 import { cachePayload, record } from './core/cache.ts';
 import { saveImages } from './images.ts';
-import { asUser, atWork, buildContext, logMessage, previousExchange, refreshFraction, REPORT_TYPE, RUN_BOUNDARY, textContent, typedText } from './transcript.ts';
+import { asUser, atWork, buildContext, logMessage, previousExchange, refreshFraction, REPORT_TYPE, RUN_BOUNDARY, takesNewInput, textContent, typedText } from './transcript.ts';
 import { boundedMessage, refreshedRun, refreshBudget, refreshPoint } from './core/messages.ts';
-import { registerReportRenderer, type ReportDetails } from './report-message.ts';
+import { registerReportRenderer, REPORT_CHANNEL, STATUS_CHANNEL, type ReportDetails } from './report-message.ts';
 import { registerWindowTools, WINDOW_TOOLS } from './window-tools.ts';
 import { memoryTools } from './tools.ts';
 import { result, searchTool } from './core/tools.ts';
@@ -214,6 +214,13 @@ export default function optchat(pi: ExtensionAPI) {
     catch { note = ' · import journal invalid'; }
     const handingOff = [...a.children.history.records.values()].filter(isHandingOff).length;
     ctx.ui.setStatus('optchat', `OptChat: ${a.name} · ${a.memory.root.length} messages · ${a.memory.pending} pending · ${a.children.ids.length} agents${handingOff ? ` · ${handingOff} handing off` : ''}${note}`);
+  };
+  /** The request's status message: OptChat's own line, then each line another extension adds on STATUS_CHANNEL, under OptChat's label. */
+  const statusLine = (a: Active) => {
+    const added: { lines: unknown[] } = { lines: [] };
+    pi.events.emit(STATUS_CHANNEL, added);
+    const extensions = added.lines.filter((line): line is string => typeof line === 'string' && line.trim() !== '').map(line => AT_WORK + line);
+    return [atWork(a.children.working, a.children.openWindows) ?? [], extensions].flat().join('\n') || undefined;
   };
   const flush = () => {
     if (!active) return;
@@ -632,8 +639,8 @@ export default function optchat(pi: ExtensionAPI) {
         turns.start();
         ctx.ui.notify(`OptChat moved ${Math.round(size / 4000)}k tokens of this turn into memory (${((Date.now() - began) / 1000).toFixed(1)}s).`, 'info');
       }
-      // Built on every call, unlike the view, so it is never out of date; it goes last, after everything cached.
-      return { messages: buildContext(event.messages, refreshedRun(run, keep, TURN_REFRESHED), view, ctx.getSystemPrompt(), previous, atWork(a.children.working, a.children.openWindows)) };
+      // Built on every call that carries it, unlike the view, so it is never out of date; it goes last, after everything cached.
+      return { messages: buildContext(event.messages, refreshedRun(run, keep, TURN_REFRESHED), view, ctx.getSystemPrompt(), previous, takesNewInput(run) ? statusLine(a) : undefined) };
     } catch (error) {
       // Pi catches extension errors. Explicitly abort so it cannot fall back to old context.
       ctx.abort();
@@ -686,6 +693,16 @@ export default function optchat(pi: ExtensionAPI) {
   });
   registerConnectedRenderer(pi);
   registerReportRenderer(pi);
+  // A report from another extension goes the way a subagent's does: journaled, then a turn of its own or steered into the running one.
+  pi.events.on(REPORT_CHANNEL, data => {
+    if (!record(data) || typeof data.text !== 'string' || !data.text.trim() || !active || stopping || importing) return;
+    const { dir, reports, memory } = active;
+    let report: Report | undefined;
+    try { if (!pendingImport(dir)) report = reports.record(data.text, memory); } catch {} // Not journaled: it stays with its sender.
+    if (!report) return;
+    data.taken = true;
+    sendReport(reports, report);
+  });
   const memory = (signal?: AbortSignal) => rpcWindow?.memory(signal) ?? required().memory;
   const [zoom, date] = memoryTools(memory, (id, page, signal) => rpcWindow ? rpcWindow.page(id, page, signal) : required().children.page(id, page, signal));
   pi.registerTool(zoom); pi.registerTool(date);

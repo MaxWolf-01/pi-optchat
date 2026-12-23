@@ -109,13 +109,19 @@ OptChat's current run and that run so far, when there are any, then your task.
 Use them as context only: do what your task says, not what the user's last
 message says. Your final reply is your answer to OptChat.`;
 
+/** What a message's line says and leaves out. */
+function leafRule(message: string) {
+  return `Summarize only what ${message} itself says, does, proposes, or asks, as a record in the past tense ("asked whether to…", "offered to…"). Any reply or later outcome belongs to its own line.`;
+}
 // Added after the view doc when Fork summaries is on: the compactions section of COMPACT, so a fork of a turn,
 // which keeps the turn's system prompt to read it from the cache, knows its task. One prompt for turns and compactions, as in the recipe.
 export const FORK_DOC = `
 
 A call can also end, after your last turn and its reply, on a task starting "Compaction:" instead of a message from the user.
 
-${COMPACT.slice(COMPACT.indexOf('# Compactions'))}`;
+${COMPACT.slice(COMPACT.indexOf('# Compactions'))}
+
+For a single message: ${leafRule('the message')}`;
 
 // Added after the view doc when Previous exchange is on.
 export const CONTINUITY = `
@@ -145,15 +151,13 @@ ${call.text}
 </call>
 ` : '';
 export const summaryLimit = (reserved = 0) => Math.max(1, NODE - Math.max(0, reserved));
-/** What a leaf's line says and leaves out. */
-const leafRule = (i: number) => `Summarize only what message ${i} itself says, does, proposes, or asks, as a record in the past tense ("asked whether to…", "offered to…"). Any reply or later outcome belongs to its own line.`;
 /** `gist`: a merge of 8 messages or more opens with their gist. */
 export function compaction({ source, part, call, images, reservedBytes, gist = false }: Pick<Compression, 'source' | 'part' | 'call' | 'images' | 'reservedBytes'> & { gist?: boolean }) {
   const limit = summaryLimit(reservedBytes), ruler = '-'.repeat(limit);
   if (!part.l) return `Compaction: compress message ${part.i} into one line of at most ${limit} bytes
 (about 70 words), the length of this ruler:
 ${ruler}
-${leafRule(part.i)}
+${leafRule(`message ${part.i}`)}
 ${callBlock(part.i, call)}<input>
 ${source}
 </input>${images.length ? `
@@ -172,13 +176,13 @@ ${source}
 </input>`;
 }
 const KIND_NAMES: Record<string, string> = { user: 'user message', talk: 'reply', tool: 'tool call', echo: 'tool result', work: 'subagent report', note: 'note' };
-/** A message's task in a fork of the turn that holds it: the message is named by its start and end instead of repeated. */
+/** A message's task in a fork of the turn that holds it: the message is named by its start and end instead of repeated, and
+ * its rule is in FORK_DOC, since the task is the part no cache holds. */
 export function pointedCompaction({ source, part, reservedBytes }: Pick<Compression, 'source' | 'part' | 'reservedBytes'>) {
   const kind = source.slice(0, source.indexOf(':')), limit = summaryLimit(reservedBytes);
   return `Compaction: compress message ${part.i} into one line of at most ${limit} bytes
 (about 70 words), the length of this ruler:
 ${'-'.repeat(limit)}
-${leafRule(part.i)}
 <input> is the ${KIND_NAMES[kind] ?? 'message'} above in this conversation that starts and ends as shown below. Read it
 whole where it stands; the start and end here only tell you which one it is.
 <input>

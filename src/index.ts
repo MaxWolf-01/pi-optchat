@@ -2,7 +2,7 @@ import { execFile } from 'node:child_process';
 import { existsSync, readFileSync, realpathSync, writeSync } from 'node:fs';
 import { join, resolve } from 'node:path';
 import { hostname } from 'node:os';
-import { getSupportedThinkingLevels, type AssistantMessage } from '@earendil-works/pi-ai';
+import { getSupportedThinkingLevels, type Api, type AssistantMessage, type Model } from '@earendil-works/pi-ai';
 import type { AgentMessage } from '@earendil-works/pi-agent-core';
 import { parseArgs, parseSessionEntries, type ExtensionAPI, type ExtensionContext, type ExtensionCommandContext, type CustomEntry, type FileEntry, type SessionStartEvent } from '@earendil-works/pi-coding-agent';
 import { Type } from 'typebox';
@@ -12,8 +12,9 @@ import { computerTool } from './computer-session.ts';
 import { Memory } from './memory.ts';
 import { storeFor } from './store.ts';
 import { createCompressor } from './compactor.ts';
+import { createForkCompressor, snapshot, Turns } from './fork.ts';
 import { applyConfig, createProfile, describeOwner, holdProfile, isWindows, lastProfile, listProfiles, loadConfig, memoryDirectory, profilePath, readInstructions, type ModelChoice, rememberProfile, saveInstructions, ProfileBusyError, type ConfigPatch, type ProfileConfig } from './profiles.ts';
-import { allowSearch, CONTINUITY, IMPORT_GUIDANCE, SEARCH_DOC, TURN_REFRESHED, VIEW_DOC } from './core/prompts.ts';
+import { allowSearch, CONTINUITY, FORK_DOC, IMPORT_GUIDANCE, SEARCH_DOC, TURN_REFRESHED, VIEW_DOC } from './core/prompts.ts';
 import { MASTER, modelsHint } from './prompts.ts';
 import { cachePayload, record } from './core/cache.ts';
 import { saveImages } from './images.ts';
@@ -92,6 +93,15 @@ export default function optchat(pi: ExtensionAPI) {
   let closeWindows: (() => Promise<void>) | undefined;
   let recovery: Promise<void> | undefined;
   let run: AgentMessage[] = [];
+  /** Finished turns, for summaries written as forks of them, and the first and last request the running turn sent. */
+  const turns = new Turns();
+  let sent: { first: Record<string, unknown>; payload: Record<string, unknown>; model: Model<Api> } | undefined;
+  /** The turn as it stands is one its summaries can fork: at its end, and where it moves into memory midway. */
+  const finishTurn = () => {
+    const reply = run.findLast(m => m.role === 'assistant');
+    turns.finish(sent && { ...sent, answer: reply ? textContent(reply.content, false) : '' });
+    sent = undefined;
+  };
   let previous: AgentMessage[] = [];
   let logged = 0;
   /** After a mid-turn refresh (#146), the run is sent from here on, after its task; 0 sends it whole. */
@@ -236,6 +246,7 @@ export default function optchat(pi: ExtensionAPI) {
     stopping = true; importController?.abort(); await importTask?.catch(() => {});
     if (!active) return;
     const old = active;
+    turns.finish(); sent = undefined;
     try {
       // Ending connected windows and recovery must not wait on handoff summaries: the next start writes and delivers them.
       old.children.deferHandoffs();
@@ -298,9 +309,11 @@ export default function optchat(pi: ExtensionAPI) {
       const account = (message: AssistantMessage) => usage.compression(message, 'compactor', sessionId);
       usage.backfill(ctx.sessionManager.getEntries(), sessionId);
       const reports = new PendingReports(dir);
-      const memory = await Memory.open(memoryDirectory(dir), createCompressor(ctx.modelRegistry, () => config.compactor, {
-        onUsage: account, limits: dir, accepted: () => config.summaryAcceptBytes,
-      }), { warn: warning => ctx.ui.notify(warning, 'error'), jobs: config.jobs, lazy: config.lazyMerges, keep: config.summaryAcceptBytes });
+      const accepted = () => config.summaryAcceptBytes;
+      const compactor = createCompressor(ctx.modelRegistry, () => config.compactor, { onUsage: account, limits: dir, accepted });
+      const compress = config.forkSummaries ? createForkCompressor(ctx.modelRegistry, turns, () => config.compactor.thinking, compactor,
+        { onUsage: account, accepted, gist: () => config.mergeGist }) : compactor;
+      const memory = await Memory.open(memoryDirectory(dir), compress, { warn: warning => ctx.ui.notify(warning, 'error'), jobs: config.jobs, lazy: config.lazyMerges, keep: config.summaryAcceptBytes });
       openingMemory = memory;
       const inbox = new Inbox(dir);
       const recovered = pendingImport(dir) ? 0 : inbox.recover(memory);
@@ -540,7 +553,7 @@ export default function optchat(pi: ExtensionAPI) {
     pi.appendEntry(RUN_BOUNDARY, { state: 'start' });
     // Pi's own prompt sections (AGENTS.md files, skills, cwd) stay; the profile's instructions go last.
     syncSearch(a.config);
-    event.systemPromptOptions.customPrompt = allowSearch(`${MASTER}\n\n${modelsHint(a.config.subagent)}\n\n${VIEW_DOC}${a.config.previousExchange ? CONTINUITY : ''}${a.config.memorySearch ? SEARCH_DOC : ''}`, a.config.memorySearch);
+    event.systemPromptOptions.customPrompt = allowSearch(`${MASTER}\n\n${modelsHint(a.config.subagent)}\n\n${VIEW_DOC}${a.config.previousExchange ? CONTINUITY : ''}${a.config.memorySearch ? SEARCH_DOC : ''}${a.config.forkSummaries ? FORK_DOC : ''}`, a.config.memorySearch);
     event.systemPromptOptions.sections.instructions = [readInstructions(a.dir), IMPORT_GUIDANCE, syncSpawn(a.children.remote?.machines, a.config), desktop].filter(Boolean).join('\n\n');
     refreshContextFiles(event.systemPromptOptions);
   });
@@ -606,6 +619,7 @@ export default function optchat(pi: ExtensionAPI) {
         const unsubscribe = a.memory.onChange(show);
         try { await a.memory.settle(ctx.signal); } finally { unsubscribe(); ctx.ui.setWorkingMessage(); }
         view = a.memory.render(); // Capture old history before logging the new input.
+        turns.start(); // Summaries of this turn's messages fork it once it ends.
         flush();
       }
       // A turn past its budget moves its steps into the view, keeping the task and the last tool call whole (#146).
@@ -613,8 +627,9 @@ export default function optchat(pi: ExtensionAPI) {
       if (refresh) {
         const { cut, size } = refresh, began = Date.now();
         ctx.ui.setWorkingMessage(`OptChat: moving this turn's ${Math.round(size / 4000)}k tokens into memory…`);
-        try { flush(); await a.memory.settle(ctx.signal); } finally { ctx.ui.setWorkingMessage(); }
+        try { flush(); finishTurn(); await a.memory.settle(ctx.signal); } finally { ctx.ui.setWorkingMessage(); }
         view = a.memory.render(); keep = cut;
+        turns.start();
         ctx.ui.notify(`OptChat moved ${Math.round(size / 4000)}k tokens of this turn into memory (${((Date.now() - began) / 1000).toFixed(1)}s).`, 'info');
       }
       // Built on every call, unlike the view, so it is never out of date; it goes last, after everything cached.
@@ -627,7 +642,15 @@ export default function optchat(pi: ExtensionAPI) {
       return { messages: [{ role: 'system', content: 'OptChat context unavailable. Stop.', timestamp: 0 }] };
     }
   });
-  pi.on('before_provider_request', (event, ctx) => ctx.model?.api === 'anthropic-messages' ? cachePayload(event.payload) : event.payload);
+  pi.on('before_provider_request', (event, ctx) => {
+    if (ctx.model?.api !== 'anthropic-messages') return event.payload;
+    const payload = cachePayload(event.payload);
+    if (active?.config.forkSummaries) {
+      const copy = snapshot(payload);
+      sent = copy && { first: sent?.first ?? copy, payload: copy, model: ctx.model };
+    }
+    return payload;
+  });
   pi.on('cache_warming_decision', () => ({ action: 'stop' }));
   pi.on('session_before_compact', (_event, ctx) => {
     if (rpcWindow) return; // Its conversation isn't in memory: Pi's compaction keeps it in bounds.
@@ -648,6 +671,7 @@ export default function optchat(pi: ExtensionAPI) {
   });
   pi.on('agent_settled', async (_event, ctx) => {
     collectUsage(ctx);
+    finishTurn();
     try { flush(); active?.inbox.dropReturned(); } catch (error) { fault = errorText(error); ctx.ui.notify(fault, 'error'); }
     // A report steered into this run that never reached it (Esc or a dequeue cleared Pi's queue) is sent again, now as its own turn.
     if (active && !fault && !stopping) for (const r of active.reports.steered) sendReport(active.reports, r);

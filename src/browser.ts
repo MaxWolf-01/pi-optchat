@@ -1,13 +1,17 @@
 import { join } from 'node:path';
 import { atomicWrite } from './store.ts';
-import { type Memory } from './memory.ts';
+import type { Memory } from './memory.ts';
+import type { Source } from './import/sources.ts';
 
 // One self-contained, read-only HTML snapshot of a profile's memory.
+// Each import source's name in the page; a source without one shows its label as is.
+const SOURCES = { claude: 'Claude Code', 'claude-memory': 'Claude Code memory', codex: 'Codex', pi: 'Pi / OMP', chatgpt: 'ChatGPT' } satisfies Record<Source, string>;
+
 export function exportBrowser(memory: Memory, profile: string, directory = memory.directory) {
   const data = JSON.stringify({
-    profile, budget: memory.budget, size: memory.size, view: memory.view,
-    root: memory.root.map(({ i, kind, text, date, origin }) => ({ i, kind, text, date, ...(origin ? { origin: { source: origin.source, title: origin.title } } : {}) })),
-    tree: [...memory.tree.values()].map(({ l, i, text }) => ({ l, i, text })),
+    profile, sources: SOURCES, budget: memory.budget, size: memory.size, view: memory.view,
+    root: memory.root.map(({ i, kind, date, origin }) => ({ i, kind, text: memory.text(i), date, ...(origin ? { origin: { source: origin.source, title: origin.title } } : {}) })),
+    tree: [...memory.tree.values()].map(({ l, i }) => ({ l, i, text: memory.summary({ l, i }) })),
   }).replace(/</g, '\\u003c');
   const path = join(directory, 'memory.html'); atomicWrite(path, PAGE.replace('__DATA__', () => data)); return path;
 }
@@ -82,13 +86,11 @@ function when(a, b) {
   if (lo === hi) return day(x) + ', ' + time(x);
   return x.toDateString() === y.toDateString() ? day(x) + ', ' + time(x) + '–' + time(y) : day(x) + ' ' + time(x) + ' – ' + day(y) + ' ' + time(y);
 }
-const SOURCE = { claude: 'Claude Code', 'claude-memory': 'Claude Code memory', codex: 'Codex', pi: 'Pi / OMP', chatgpt: 'ChatGPT' };
-// Imported text starts with a "[Historical …]" line for the model; the meta line already says it.
-const body = e => { const j = e.origin && e.text.startsWith('[Historical ') ? e.text.indexOf(']\n') : -1; return j < 0 ? e.text : e.text.slice(j + 2); };
+const SOURCE = D.sources;
 const short = (s, n) => { s = s.replace(/\s+/g, ' ').trim(); return s.length > n ? s.slice(0, n - 1) + '…' : s; };
 function who(e) {
   // Logs from before the work kind held reports as user messages starting "[id] "; another extension's shown custom message is tagged the same way.
-  if (e.kind === 'work' || e.kind === 'user' && /^\[[\w.:-]+\] /.test(e.text)) return ['Subagent', 'work', 'subagent report'];
+  if (e.kind === 'work' || e.kind === 'user' && /^\[[\w.:-]+(?: · [^\]\n]*)?\] /.test(e.text)) return ['Subagent', 'work', 'subagent report'];
   if (e.kind === 'user') return ['You', 'you', 'from you'];
   if (e.kind === 'talk') return ['OptChat', 'talk', 'reply'];
   if (e.kind === 'tool') return ['Tool call', 'tool', 'tool step'];
@@ -103,11 +105,11 @@ function mix(a, b) {
 function head(e) {
   const [label] = who(e), h = $('div', 'who');
   h.append($('b', null, label), ' · ' + when(e.i, e.i));
-  if (e.origin) h.append(' · imported from ' + SOURCE[e.origin.source] + (e.origin.title ? ': ' + short(e.origin.title, 60) : ''));
+  if (e.origin) h.append(' · imported from ' + (Object.hasOwn(SOURCE, e.origin.source) ? SOURCE[e.origin.source] : e.origin.source) + (e.origin.title ? ': ' + short(e.origin.title, 60) : ''));
   return h;
 }
 function message(e) {
-  const text = body(e), el = $('div', 'msg ' + who(e)[1]), t = $('div', 'text clamp', text);
+  const text = e.text, el = $('div', 'msg ' + who(e)[1]), t = $('div', 'text clamp', text);
   el.dataset.k = '0:' + e.i; el.append(head(e), t);
   if (text.length > 600 || text.split('\n').length > 7) {
     const b = $('button', 'link', 'Show all');
@@ -187,7 +189,7 @@ else {
 }
 
 const q = document.getElementById('q'), hits = document.getElementById('hits'), counter = document.getElementById('count');
-const lower = D.root.map(e => body(e).toLowerCase());
+const lower = D.root.map(e => e.text.toLowerCase());
 function snippet(text, j, len) {
   const a = Math.max(0, j - 140), b = Math.min(text.length, j + len + 220), el = $('div', 'text');
   el.append((a ? '…' : '') + text.slice(a, j), $('mark', null, text.slice(j, j + len)), text.slice(j + len, b) + (b < text.length ? '…' : ''));
@@ -226,7 +228,7 @@ function find() {
   counter.textContent = found.length ? found.length.toLocaleString() + (found.length === 1 ? ' message' : ' messages') + ', newest first' + (found.length > 100 ? ' (showing 100)' : '') : 'No messages match.';
   for (const [i, j] of found.slice(0, 100)) {
     const e = D.root[i], el = $('div', 'msg ' + who(e)[1]);
-    el.append(head(e), snippet(body(e), j, s.length), path(i));
+    el.append(head(e), snippet(e.text, j, s.length), path(i));
     hits.append(el);
   }
 }

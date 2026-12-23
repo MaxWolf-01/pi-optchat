@@ -4,13 +4,14 @@ import { mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSyn
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
 import type { AgentMessage } from '@earendil-works/pi-agent-core';
-import { createAssistantMessageEventStream, type AssistantMessage, type Context, type ImageContent, type TextContent, type UserMessage } from '@earendil-works/pi-ai';
+import { createAssistantMessageEventStream, getCurrentSystemPrompt, getCurrentTools, type AssistantMessage, type Context, type ImageContent, type TextContent, type UserMessage } from '@earendil-works/pi-ai';
 import { createAgentSession, DefaultResourceLoader, ModelRuntime, SessionManager, SettingsManager, type ExtensionAPI, type ExtensionUIContext } from '@earendil-works/pi-coding-agent';
 import optchat from '../src/index.ts';
 import { createProfile, loadConfig, profilePath, saveConfig } from '../src/profiles.ts';
 import { asUser, buildContext, PREVIOUS_EXCHANGE, previousExchange, REPORT_TYPE, RUN_BOUNDARY, textContent, typedText } from '../src/transcript.ts';
-import { COMPACT } from '../src/prompts.ts';
+import { COMPACT } from '../src/core/prompts.ts';
 import { emptyUsage } from '../src/usage.ts';
+import { removeDir } from './support.ts';
 
 const user = (content: UserMessage['content']): UserMessage => ({ role: 'user', content, timestamp: 1 });
 const answer = (text: string, stopReason: AssistantMessage['stopReason'] = 'stop'): AssistantMessage => ({
@@ -51,7 +52,34 @@ test('retain the exact last answer and its requests, excluding prior working con
   assert.match(textContent(context[1].content), /^<chat>\nsummary\n<\/chat>/);
   assert.doesNotMatch(JSON.stringify(context), /OLD PRIVATE REASONING|OLD TOOL OUTPUT|Older question|Older answer|image-bytes/);
   assert.throws(() => buildContext(history, [], 'view', 'prompt', previous), /no current user message/);
+  assert.throws(() => buildContext(history, [{ role: 'custom', customType: 'context', content: 'Supplementary instructions', display: false, timestamp: 1 }], 'view', 'prompt', previous), /no current user message/);
   assert.equal(final.content[0].type, 'thinking', 'the saved transcript must not be mutated');
+});
+
+test('context keeps request prompt sections and tool deltas together, using the fallback only without a system message', () => {
+  const current = user('Current task.'), tool = { name: 'read', description: 'Read a file', parameters: { type: 'object' } };
+  const canonical: AgentMessage[] = [
+    { role: 'system', content: 'Request prompt.', sections: { removed: 'OLD_SECTION', changed: 'OLD_VALUE' }, toolsAdded: [tool], timestamp: 1 },
+    user('Old history.'), current,
+    { role: 'system', content: '', sections: { removed: null, changed: 'CURRENT_VALUE' }, toolsRemoved: [{ name: 'read' }], timestamp: 2 },
+  ];
+  const saved = structuredClone(canonical), projected = buildContext(canonical, [current], 'memory', 'STALE_FALLBACK');
+  assert.match(getCurrentSystemPrompt(projected), /Request prompt\./);
+  assert.match(getCurrentSystemPrompt(projected), /CURRENT_VALUE/);
+  assert.doesNotMatch(JSON.stringify(projected), /OLD_SECTION|OLD_VALUE|STALE_FALLBACK|Old history/);
+  assert.deepEqual(getCurrentTools(projected), []);
+  assert.deepEqual(canonical, saved, 'projection never mutates the supplied request');
+  assert.equal(getCurrentSystemPrompt(buildContext([current], [current], 'memory', 'fallback')), 'fallback');
+  assert.equal(getCurrentSystemPrompt(buildContext([{ role: 'system', content: '', timestamp: 0 }, current], [current], 'memory', 'fallback')), '');
+  const reordered = buildContext([
+    { role: 'system', content: '', sections: { preamble: 'BASE', project_context: 'REPO_1', skills: 'SKILLS_1', cwd: 'CWD', instructions: 'PROFILE' }, timestamp: 1 },
+    { role: 'system', content: '', sections: { project_context: null, skills: null }, timestamp: 2 },
+    { role: 'system', content: '', sections: { project_context: 'REPO_2', skills: 'SKILLS_2', extra: 'EXTRA' }, timestamp: 3 },
+    current,
+  ], [current], 'memory', 'fallback');
+  const prompt = getCurrentSystemPrompt(reordered);
+  const positions = ['BASE', 'CWD', 'REPO_2', 'SKILLS_2', 'PROFILE', 'EXTRA'].map(part => prompt.indexOf(part));
+  assert.ok(positions.every((at, i) => at >= 0 && (i === 0 || at > positions[i - 1])), 'profile instructions stay after re-inserted project context and skills');
 });
 
 test('unsuccessful or unsettled runs preserve the earlier completed exchange', () => {
@@ -219,7 +247,7 @@ test('real Pi lifecycle retains one exchange across tool calls and resume, witho
   } finally {
     if (session) { await session.extensionRunner.emit({ type: 'session_shutdown', reason: 'quit' }); session.dispose(); }
     if (oldHome === undefined) delete process.env.OPTCHAT_HOME; else process.env.OPTCHAT_HOME = oldHome;
-    rmSync(dir, { recursive: true, force: true });
+    removeDir(dir);
   }
 });
 
@@ -233,7 +261,7 @@ test('another extension\'s shown custom message becomes a user message tagged wi
   assert.deepEqual(custom('plan-mode-context', '[PLAN MODE ACTIVE]', false), { role: 'custom', customType: 'plan-mode-context', content: '[PLAN MODE ACTIVE]', display: false, timestamp: 1 });
 });
 
-test('another extension\'s shown custom message starts a turn and stays in memory; context it hides and injects each turn reaches the model but not memory', async () => {
+test('custom wake messages stay in memory and replay regardless of display; hidden supplementary context stays transient', async () => {
   const dir = mkdtempSync(join(tmpdir(), 'optchat-custom-'));
   const oldHome = process.env.OPTCHAT_HOME;
   process.env.OPTCHAT_HOME = dir;
@@ -241,7 +269,13 @@ test('another extension\'s shown custom message starts a turn and stays in memor
   // As Pi's plan-mode example extension injects its instructions with every prompt while plan mode is on.
   const plan = '[PLAN MODE ACTIVE]\nYou are in plan mode.';
   let planning = false;
-  const planMode = (pi: ExtensionAPI) => pi.on('before_agent_start', () => planning ? { message: { customType: 'plan-mode-context', content: plan, display: false } } : undefined);
+  const planMode = (pi: ExtensionAPI) => {
+    // The same type can carry a wake or supplementary context: classification must follow its source.
+    pi.on('before_agent_start', () => planning ? { message: { customType: 'fixture-hidden-result', content: plan, display: false } } : undefined);
+    // Another extension may replace a message before OptChat's message_end handler sees it.
+    pi.on('message_end', event => event.message.role === 'custom' ? { message: { ...event.message } } : undefined);
+  };
+  const errors: string[] = [];
   let session: Awaited<ReturnType<typeof createAgentSession>>['session'] | undefined;
   try {
     createProfile('fixture');
@@ -264,42 +298,62 @@ test('another extension\'s shown custom message starts a turn and stays in memor
     });
     const settingsManager = SettingsManager.inMemory({ compaction: { enabled: false }, cacheWarming: 'off', retry: { enabled: false } });
     const loader = new DefaultResourceLoader({ cwd: dir, agentDir: join(dir, 'agent'), settingsManager,
-      noExtensions: true, noContextFiles: true, noSkills: true, noPromptTemplates: true, extensionFactories: [optchat, planMode] });
+      noExtensions: true, noContextFiles: true, noSkills: true, noPromptTemplates: true, extensionFactories: [planMode, optchat] });
     await loader.reload();
-    const manager = SessionManager.inMemory(dir);
+    const manager = SessionManager.create(dir, join(dir, 'sessions'));
     manager.appendCustomEntry('optchat.profile', { name: 'fixture' });
     session = (await createAgentSession({ modelRuntime: runtime, model: runtime.getModel('fixture', 'fixture'),
       resourceLoader: loader, settingsManager, sessionManager: manager, tools: ['zoom'] })).session;
-    await session.bindExtensions({});
-    await session.prompt('Start the scout.');
-    // As pi-interactive-subagents reports a finished subagent while Pi is idle.
-    const result = 'Sub-agent "Scout" finished: found three files.';
-    await session.sendCustomMessage({ customType: 'subagent_result', content: result, display: true }, { triggerTurn: true, deliverAs: 'steer' });
-    await session.agent.waitForIdle();
-    const tagged = `[subagent_result] ${result}`;
-    assert.equal(session.getLastAssistantText(), `Answer to: ${tagged}`);
-    assert.equal(textContent(captured.at(-1)!.at(-1)?.content), tagged);
-    await session.prompt('What did it find?');
-    assert.deepEqual(captured.at(-1)!.map(m => m.role), ['user', 'assistant', 'user']);
-    assert.ok(textContent(captured.at(-1)![0].content).endsWith(tagged));
-    assert.equal(textContent(captured.at(-1)![1].content), `Answer to: ${tagged}`);
+    await session.bindExtensions({ onError: error => errors.push(error.error),
+      uiContext: { ...session.extensionRunner.getUIContext(), notify: (message, type) => { if (type === 'error') errors.push(message); } } });
     const main = join(dir, 'profiles', 'fixture', 'main');
-    const log = readdirSync(main).flatMap(file => readFileSync(join(main, file), 'utf8').trim().split('\n').map(line => JSON.parse(line)));
-    assert.ok(log.some(entry => entry.kind === 'user' && entry.text === tagged));
+    const log = () => readdirSync(main).flatMap(file => readFileSync(join(main, file), 'utf8').trim().split('\n').map(line => JSON.parse(line)));
+    // A hidden wake can be the first input; no historical human task is needed. Types are arbitrary.
+    for (const display of [false, true]) {
+      const customType = display ? 'fixture-result' : 'fixture-hidden-result';
+      const content = 'Background work finished: found three files.', details = { job: 'fixture' };
+      const tagged = `[${customType}] ${content}`, before = captured.length;
+      await session.sendCustomMessage({ customType, content, display, details }, { triggerTurn: true });
+      await session.waitForIdle();
+      assert.deepEqual(errors, []);
+      assert.equal(captured.length, before + 1);
+      assert.equal(session.getLastAssistantText(), `Answer to: ${tagged}`);
+      assert.ok(textContent(captured.at(-1)!.at(-1)?.content).endsWith(tagged));
+      assert.equal(log().filter(entry => entry.text === tagged).length, 1);
+      const saved = SessionManager.open(manager.getSessionFile()!);
+      const original = saved.getBranch().findLast(entry => entry.type === 'custom_message');
+      assert.ok(original?.type === 'custom_message');
+      assert.deepEqual([original.customType, original.content, original.display, original.details], [customType, content, display, details]);
+      assert.deepEqual(previousExchange(saved.getBranch()).map(m => textContent(m.content)), [tagged, `Answer to: ${tagged}`]);
+      await session.prompt('What did it find?');
+      assert.deepEqual(captured.at(-1)!.map(m => m.role), ['user', 'assistant', 'user']);
+      assert.ok(textContent(captured.at(-1)![0].content).endsWith(tagged));
+      assert.equal(textContent(captured.at(-1)![1].content), `Answer to: ${tagged}`);
+      assert.equal(log().filter(entry => entry.text === tagged).length, 1, 'replay must not log the input again');
+    }
     planning = true;
     await session.prompt('Plan the change.');
     assert.ok(captured.at(-1)!.some(m => m.role === 'user' && textContent(m.content) === plan));
-    const after = readdirSync(main).flatMap(file => readFileSync(join(main, file), 'utf8').trim().split('\n').map(line => JSON.parse(line)));
+    const after = log();
     assert.ok(after.some(entry => entry.kind === 'user' && entry.text === 'Plan the change.'));
     assert.ok(!after.some(entry => entry.kind === 'user' && entry.text.includes('PLAN MODE')));
+    // Even identical content and type are distinct inputs when Pi identifies only one as the trigger.
+    const before = captured.length;
+    await session.sendCustomMessage({ customType: 'fixture-hidden-result', content: plan, display: false }, { triggerTurn: true });
+    assert.equal(captured.length, before + 1);
+    const taggedPlan = `[fixture-hidden-result] ${plan}`;
+    assert.equal(log().filter(entry => entry.text === taggedPlan).length, 1);
+    assert.ok(!log().some(entry => entry.text === plan));
+    assert.deepEqual(previousExchange(SessionManager.open(manager.getSessionFile()!).getBranch()).map(m => textContent(m.content)), [taggedPlan, `Answer to: ${plan}`]);
+    assert.deepEqual(errors, []);
   } finally {
     if (session) { await session.extensionRunner.emit({ type: 'session_shutdown', reason: 'quit' }); session.dispose(); }
     if (oldHome === undefined) delete process.env.OPTCHAT_HOME; else process.env.OPTCHAT_HOME = oldHome;
-    rmSync(dir, { recursive: true, force: true });
+    removeDir(dir);
   }
 });
 
-test('main agent keeps Pi\'s AGENTS.md files and skills, with profile instructions last', async () => {
+test('main agent keeps Pi\'s AGENTS.md files and skills, with profile instructions last, and picks up AGENTS.md edits on the next run', async () => {
   const dir = mkdtempSync(join(tmpdir(), 'optchat-prompt-'));
   const agentDir = join(dir, 'agent');
   const oldHome = process.env.OPTCHAT_HOME;
@@ -322,7 +376,7 @@ test('main agent keeps Pi\'s AGENTS.md files and skills, with profile instructio
       models: [{ id: 'fixture', name: 'Fixture', reasoning: false, input: ['text'],
         cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 }, contextWindow: 100000, maxTokens: 1000 }],
       streamSimple(model, context) {
-        const system = textContent(context.messages.find(m => m.role === 'system')?.content);
+        const system = getCurrentSystemPrompt(context.messages);
         if (system !== COMPACT) systems.push(system);
         const reply = answer(system === COMPACT ? 'Summary.' : 'Done.');
         reply.api = model.api; reply.provider = model.provider; reply.model = model.id;
@@ -344,10 +398,23 @@ test('main agent keeps Pi\'s AGENTS.md files and skills, with profile instructio
     assert.ok(system.includes('demo-skill'), 'skills are listed');
     const order = ['GLOBAL_RULES', 'REPO_RULES', 'PROFILE_RULES'].map(rule => system.indexOf(rule));
     assert.ok(order.every((at, i) => at >= 0 && (i === 0 || at > order[i - 1])), 'global, then repo AGENTS.md, then profile instructions last');
+    writeFileSync(join(dir, 'AGENTS.md'), 'REPO_RULES_V2');
+    await session.prompt('Again.');
+    assert.ok(systems.at(-1)?.includes('REPO_RULES_V2'), 'an AGENTS.md edit reaches the next run without /reload');
+    rmSync(join(dir, 'AGENTS.md')); rmSync(join(agentDir, 'AGENTS.md'));
+    await session.prompt('Without context files.');
+    assert.ok(!systems.at(-1)?.includes('REPO_RULES_V2') && !systems.at(-1)?.includes('GLOBAL_RULES'));
+    writeFileSync(join(agentDir, 'AGENTS.md'), 'GLOBAL_RULES_V2');
+    writeFileSync(join(dir, 'AGENTS.md'), 'REPO_RULES_V3');
+    await session.prompt('Restored.');
+    const restored = systems.at(-1) ?? '';
+    const restoredOrder = ['GLOBAL_RULES_V2', 'REPO_RULES_V3', 'PROFILE_RULES'].map(rule => restored.indexOf(rule));
+    assert.ok(restoredOrder.every((at, i) => at >= 0 && (i === 0 || at > restoredOrder[i - 1])),
+      'restored AGENTS.md files still precede profile instructions');
   } finally {
     if (session) { await session.extensionRunner.emit({ type: 'session_shutdown', reason: 'quit' }); session.dispose(); }
     if (oldHome === undefined) delete process.env.OPTCHAT_HOME; else process.env.OPTCHAT_HOME = oldHome;
-    rmSync(dir, { recursive: true, force: true });
+    removeDir(dir);
   }
 });
 
@@ -395,7 +462,7 @@ test('a /skill: command is logged once, as its expansion, and never recovered as
   } finally {
     if (session) { await session.extensionRunner.emit({ type: 'session_shutdown', reason: 'quit' }); session.dispose(); }
     if (oldHome === undefined) delete process.env.OPTCHAT_HOME; else process.env.OPTCHAT_HOME = oldHome;
-    rmSync(dir, { recursive: true, force: true });
+    removeDir(dir);
   }
 });
 
@@ -453,7 +520,7 @@ async function waitForSummaries(failure: string | undefined, shown: (working: (s
   } finally {
     if (session) { await session.extensionRunner.emit({ type: 'session_shutdown', reason: 'quit' }); session.dispose(); }
     if (oldHome === undefined) delete process.env.OPTCHAT_HOME; else process.env.OPTCHAT_HOME = oldHome;
-    rmSync(dir, { recursive: true, force: true });
+    removeDir(dir);
   }
 }
 
@@ -529,7 +596,7 @@ test('inputs with images are claimed too, including /skill: commands and Pi\'s i
   } finally {
     if (session) { await session.extensionRunner.emit({ type: 'session_shutdown', reason: 'quit' }); session.dispose(); }
     if (oldHome === undefined) delete process.env.OPTCHAT_HOME; else process.env.OPTCHAT_HOME = oldHome;
-    rmSync(dir, { recursive: true, force: true });
+    removeDir(dir);
   }
 });
 
@@ -591,6 +658,6 @@ test('an input queued during a run and handed back by Esc is logged once, as sen
   } finally {
     if (session) { await session.extensionRunner.emit({ type: 'session_shutdown', reason: 'quit' }); session.dispose(); }
     if (oldHome === undefined) delete process.env.OPTCHAT_HOME; else process.env.OPTCHAT_HOME = oldHome;
-    rmSync(dir, { recursive: true, force: true });
+    removeDir(dir);
   }
 });

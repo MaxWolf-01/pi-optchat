@@ -1,17 +1,25 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { createAssistantMessageEventStream, type AssistantMessage } from '@earendil-works/pi-ai';
-import { createAgentSession, ModelRegistry, ModelRuntime, type AgentSession } from '@earendil-works/pi-coding-agent';
+import { convertToLlm, createAgentSession, ModelRegistry, ModelRuntime, SessionManager, type AgentSession } from '@earendil-works/pi-coding-agent';
+import { cachePayload } from '../src/core/cache.ts';
+import { childInput } from '../src/core/messages.ts';
+import { projectView } from '../src/child-view.ts';
 import { Children } from '../src/agents.ts';
+import { queueWindow } from '../src/runs.ts';
+import { PendingReports } from '../src/pending-reports.ts';
+import { resumeCutOff } from '../src/files.ts';
+import { serveWindows } from '../src/window-bridge.ts';
 import { Memory } from '../src/memory.ts';
+import { MemoryReplica } from '../src/memory-replica.ts';
 import type { Settings } from '../src/settings.ts';
 import { emptyUsage } from '../src/usage.ts';
-import { textContent, withoutFullChat } from '../src/transcript.ts';
+import { runTranscript, textContent, withoutFullChat } from '../src/transcript.ts';
+import { removeDir } from './support.ts';
 
-/** These tests cover delegation below the first level, which profiles opt into with Subagent levels. */
 const nested = () => ({ subagentLevels: 3, maxAgents: 8 });
 
 // Children load installed extensions from Pi's agent dir; keep tests away from the user's real one.
@@ -27,21 +35,23 @@ async function until(condition: () => boolean) {
  * later replies quote that first reply, so they prove the earlier conversation is back in context.
  * "resume <id>" makes it call tell on that child. Tasks starting with "hold" or "boss" wait for a release on their first turn.
  */
-async function setup(prefix: string) {
+async function setup(prefix: string, now = Date.now) {
+  const requests: string[][] = [];
   const dir = mkdtempSync(join(tmpdir(), prefix));
   const releases = new Map<string, () => void>();
-  const hooks: { beforeSession?: () => Promise<void>; opened?: (session: AgentSession) => void } = {};
+  const hooks: { hold?: (key: string, texts: string[]) => void; beforeSession?: () => Promise<void>; opened?: (session: AgentSession) => void } = {};
   const runtime = await ModelRuntime.create({ authPath: join(dir, 'auth.json'), modelsPath: null, modelsStorePath: join(dir, 'models-cache.json'), refreshOnCreate: false });
   runtime.registerProvider('optchat-test', {
     baseUrl: 'https://invalid.local', apiKey: 'synthetic', api: 'openai-completions',
     models: [{ id: 'child', name: 'Synthetic child', reasoning: false, input: ['text'], cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 }, contextWindow: 100000, maxTokens: 1000 }],
     streamSimple(model, context, options) {
+      requests.push(context.messages.filter(m => m.role === 'user').map(m => textContent(m.content)));
       const stream = createAssistantMessageEventStream();
       const task = textContent(context.messages.find(m => m.role === 'user')?.content).split('Your task:\n').at(-1) ?? '';
       const answers = context.messages.filter(m => m.role === 'assistant');
       const last = context.messages.at(-1), lastText = textContent(last && 'content' in last ? last.content : '');
       const message: AssistantMessage = { role: 'assistant', content: [{ type: 'text', text: '' }], api: model.api, provider: model.provider, model: model.id,
-        timestamp: Date.now(), stopReason: 'stop', usage: emptyUsage() };
+        timestamp: now(), stopReason: 'stop', usage: emptyUsage() };
       if (last?.role === 'user' && lastText.startsWith('resume ')) {
         message.content = [{ type: 'toolCall', id: `call-${answers.length}`, name: 'tell', arguments: { id: lastText.slice(7), message: `${task} wants more` } }];
         message.stopReason = 'toolUse';
@@ -62,22 +72,214 @@ async function setup(prefix: string) {
   });
   const memory = new Memory(dir, async input => input.source.slice(0, 100), () => {});
   const reports: string[] = [], warnings: string[] = [];
-  const make = (parentSession: string, settings: () => Partial<Settings> = nested) => new Children(memory, new ModelRegistry(runtime), () => ({ provider: 'optchat-test', model: 'child', thinking: 'minimal' }), () => '',
-    async text => { reports.push(withoutFullChat(text)); }, text => warnings.push(text), dir, { settings, parentSession, createSession: async options => {
+  const make = (parentSession: string, settings: () => Partial<Settings> = nested, replica?: MemoryReplica) => new Children(replica ?? memory, new ModelRegistry(runtime), () => ({ provider: 'optchat-test', model: 'child', thinking: 'minimal' }), () => '',
+    async text => { reports.push(withoutFullChat(text)); }, text => warnings.push(text), dir, { settings, parentSession, now, createSession: async options => {
       await hooks.beforeSession?.();
       const created = await createAgentSession({ ...options, modelRuntime: runtime });
       hooks.opened?.(created.session);
       return created;
-    } });
+    }, hold: hooks.hold });
   const cleanup = async (...all: Children[]) => {
     for (const release of releases.values()) release();
     for (const children of all) await children.close();
-    await memory.close(); rmSync(dir, { recursive: true, force: true });
+    await memory.close(); removeDir(dir);
   };
-  return { dir, releases, hooks, reports, warnings, make, cleanup };
+  return { dir, releases, hooks, reports, warnings, make, cleanup, requests, memory };
 }
 
 const users = (children: Children, id: string) => children.messages(id).filter(m => m.role === 'user').map(m => textContent(m.content));
+
+const hour = 60 * 60 * 1000;
+
+test('a worker launches before sync and logs guidance and deletion away from the replica', async () => {
+  const { dir, make, requests, cleanup } = await setup('optchat-worker-');
+  const events: string[] = [], seed = '<chat>\n0+2|frozen\n</chat>';
+  const replica = new MemoryReplica(join(dir, 'replica'), { view: seed }, (kind, text) => events.push(`${kind}: ${text}`));
+  const worker = make('satellite', nested, replica);
+  try {
+    const [id] = await worker.spawn([{ task: 'check' }], dir);
+    await until(() => !worker.active);
+    assert.ok(requests[0][0].startsWith(seed));
+    await worker.resumeByUser(id, 'more');
+    await until(() => !worker.active);
+    await worker.remove(id);
+    await worker.close();
+    assert.deepEqual(events, [`user: Direct guidance to subagent [${id}]: more`, `work: [${id}] deleted by the user`]);
+    assert.equal(existsSync(join(dir, 'replica')), false);
+  } finally { await cleanup(worker); }
+});
+
+test('only a cold resume replaces the view; tool steps and a warm reopen keep the new prefix out of zoom', async () => {
+  let now = Date.now();
+  const { dir, make, memory, requests, cleanup } = await setup('optchat-resume-view-', () => now);
+  const first = make('first');
+  let later: Children | undefined;
+  try {
+    const skill = join(dir, '.pi', 'skills', 'demo');
+    mkdirSync(skill, { recursive: true });
+    writeFileSync(join(skill, 'SKILL.md'), '---\nname: demo\ndescription: Demo.\n---\nOriginal skill body');
+    const [id] = await first.spawn([{ task: '/skill:demo review it' }], dir);
+    await until(() => !first.active);
+    const launch = requests[0][0];
+    assert.match(launch, /Original skill body/);
+    writeFileSync(join(skill, 'SKILL.md'), '---\nname: demo\ndescription: Demo.\n---\nChanged skill body');
+    memory.append('user', 'New decision');
+    now += hour;
+    await first.tell(id, 'still warm');
+    await until(() => !first.active);
+    assert.deepEqual(requests[1], [launch, 'still warm']);
+
+    now += hour + 1;
+    await first.tell(id, 'resume nobody'); // The fixture calls a tool, then takes another step.
+    await until(() => !first.active);
+    const view = memory.render(), fresh = view + launch.slice(launch.indexOf('</chat>') + '</chat>'.length);
+    assert.match(fresh, /New decision/);
+    assert.deepEqual(requests.slice(2), [[fresh, 'still warm', 'resume nobody'], [fresh, 'still warm', 'resume nobody']]);
+    await first.close();
+
+    memory.append('user', 'Another decision');
+    later = make('later');
+    now += 1000;
+    await later.tell(id, 'one more');
+    await until(() => !later!.active);
+    assert.deepEqual(requests.at(-1), [fresh, 'still warm', 'resume nobody', 'one more']);
+    assert.equal(users(later, id)[0], launch);
+    assert.doesNotMatch(runTranscript(later.transcript(id)!), /<chat>|New decision|Another decision/);
+    const entries = SessionManager.open(later.history.records.get(id)!.sessionFile!).getBranch();
+    const snapshots = entries.flatMap(e => e.type === 'custom' && e.customType === 'optchat-child-view' ? [e.data] : []);
+    assert.deepEqual(snapshots, [{ generation: '.' }, { generation: '.', view }]);
+  } finally { await cleanup(first, ...later ? [later] : []); }
+});
+
+test('a long pause before the first answer refreshes the view on wake, without reopening the session', async () => {
+  let now = Date.now();
+  const { dir, make, memory, releases, requests, cleanup } = await setup('optchat-pause-view-', () => now);
+  const children = make('first');
+  try {
+    const [id] = await children.spawn([{ task: 'hold this' }], dir);
+    await until(() => releases.has('hold this'));
+    assert.equal(await children.interrupt(id), 'paused');
+    await until(() => children.history.records.get(id)?.state === 'paused');
+    memory.append('user', 'New while paused');
+    now = Date.now() + hour + 1;
+    await children.tell(id, 'continue');
+    await until(() => !children.active);
+    assert.deepEqual(requests[1], [`${memory.render()}\n\nYour task:\nhold this`, 'continue']);
+  } finally { await cleanup(children); }
+});
+
+test('crash recovery checks the last successful response, not a recent abort or the time the crash was detected', async () => {
+  let now = Date.now() - 2 * hour;
+  const { dir, make, memory, requests, cleanup } = await setup('optchat-crash-view-', () => now);
+  const first = make('first');
+  let later: Children | undefined;
+  try {
+    const [id] = await first.spawn([{ task: 'review' }], dir);
+    await until(() => !first.active);
+    const run = first.history.records.get(id)!;
+    const answer = first.messages(id).find(m => m.role === 'assistant')!;
+    now = Date.now();
+    SessionManager.open(run.sessionFile!).appendMessage({ ...answer, timestamp: now, stopReason: 'aborted' });
+    first.history.save({ ...run, state: 'running', ended: undefined });
+    await first.close();
+    memory.append('user', 'New after crash');
+    later = make('later');
+    assert.ok(later.history.records.get(id)!.ended! >= now);
+    await later.resumeCutOff();
+    await until(() => !later!.active);
+    assert.equal(requests[1][0], `${memory.render()}\n\nYour task:\nreview`);
+  } finally { await cleanup(first, ...later ? [later] : []); }
+});
+
+test('a recent abort before the first reply does not hide a stale launch on crash recovery', async () => {
+  const { dir, make, memory, requests, cleanup } = await setup('optchat-crash-abort-');
+  const first = make('first');
+  let later: Children | undefined;
+  try {
+    const started = Date.now() - 2 * hour, task = 'review';
+    const session = SessionManager.create(dir, join(dir, 'runs'));
+    session.appendMessage({ role: 'user', timestamp: started, content: childInput({ task, view: memory.render() }) });
+    session.appendMessage({ role: 'assistant', timestamp: Date.now(), content: [], stopReason: 'aborted', usage: emptyUsage(),
+      api: 'openai-completions', provider: 'optchat-test', model: 'child' });
+    first.history.save({ id: 'cutoff', task, cwd: dir, model: 'optchat-test/child', thinking: 'minimal', parentSession: 'first',
+      depth: 1, started, state: 'running', guidance: [], sessionFile: session.getSessionFile() });
+    await first.close();
+    memory.append('user', 'New after abort');
+    later = make('later');
+    await later.resumeCutOff();
+    await until(() => !later!.active);
+    assert.equal(requests[0][0], childInput({ task, view: memory.render() }));
+  } finally { await cleanup(first, ...later ? [later] : []); }
+});
+
+test('a context extension that prepends a user message does not get a second view', async () => {
+  let now = Date.now();
+  const { dir, make, memory, requests, cleanup } = await setup('optchat-extension-view-', () => now);
+  const children = make('first');
+  const extensions = join(process.env.PI_CODING_AGENT_DIR!, 'extensions');
+  try {
+    mkdirSync(extensions, { recursive: true });
+    writeFileSync(join(extensions, 'prepend.js'), `export default pi => pi.on('context', ({ messages }) => ({
+      messages: [{ role: 'user', timestamp: 1, content: 'extension note' }, ...messages] }));`);
+    const [id] = await children.spawn([{ task: 'review' }], dir);
+    await until(() => !children.active);
+    memory.append('user', 'New while idle');
+    now += hour + 1;
+    await children.tell(id, 'continue');
+    await until(() => !children.active);
+    assert.deepEqual(requests[1], ['extension note', childInput({ task: 'review', view: memory.render() }), 'continue']);
+  } finally { rmSync(join(extensions, 'prepend.js'), { force: true }); await cleanup(children); }
+});
+
+test('a compacted child regains the view on its next cold request without replaying the task', async () => {
+  let now = Date.now();
+  const { dir, make, memory, requests, cleanup } = await setup('optchat-compact-view-', () => now);
+  const children = make('first');
+  try {
+    const [id] = await children.spawn([{ task: 'old task' }], dir);
+    await until(() => !children.active);
+    SessionManager.open(children.history.records.get(id)!.sessionFile!).appendCompaction('Earlier work', null, 100);
+    memory.append('user', 'New after compaction');
+    now += hour + 1;
+    await children.tell(id, 'continue');
+    await until(() => !children.active);
+    const request = requests[1].join('');
+    assert.match(request, /Earlier work/);
+    assert.match(request, /New after compaction/);
+    assert.match(request, /continue/);
+    assert.doesNotMatch(request, /old task/);
+  } finally { await cleanup(children); }
+});
+
+test('view projection preserves system deltas, sibling notes and other blocks', () => {
+  const system = { role: 'system' as const, content: 'instructions', timestamp: 1 };
+  const suffix = '\n\nStarted alongside you: xyz\n\nYour task:\nread this\n</chat>';
+  const task = { role: 'user' as const, content: `<chat>\nold\n</chat>${suffix}`, timestamp: 2 };
+  const image = { type: 'image' as const, data: 'abc', mimeType: 'image/png' };
+  const view = '<chat>\nnew\n</chat>';
+  const delta = { ...system, timestamp: 3, content: 'updated instructions' };
+  assert.deepEqual(projectView([system, task, delta], view, 2), [system, { ...task, content: [{ type: 'text', text: view + suffix }] }, delta]);
+  assert.deepEqual(projectView([{ ...task, content: [{ type: 'text', text: task.content }, image] }], view, 2),
+    [{ ...task, content: [{ type: 'text', text: view + suffix }, image] }]);
+});
+
+test('mid-tool compaction anchors a cacheable view to the summary even after a warm follow-up', () => {
+  const view = '<chat>\n' + '0+1|summary\n'.repeat(8) + '</chat>';
+  const summary = { role: 'compactionSummary' as const, summary: 'progress', tokensBefore: 50, timestamp: 4 };
+  const call: AssistantMessage = { role: 'assistant', timestamp: 5, content: [{ type: 'toolCall', id: 'id', name: 'read', arguments: {} }],
+    api: 'anthropic-messages', provider: 'anthropic', model: 'child', usage: emptyUsage(), stopReason: 'toolUse' };
+  const result = { role: 'toolResult' as const, timestamp: 6, toolCallId: 'id', toolName: 'read', content: [{ type: 'text' as const, text: 'done' }], isError: false };
+  const before = convertToLlm(projectView([summary, call, result], view, 2));
+  const after = convertToLlm(projectView([summary, call, result, { role: 'user', content: 'more', timestamp: 7 }], view, 2));
+  assert.deepEqual(before.map(m => m.role), ['user', 'assistant', 'toolResult']);
+  assert.deepEqual(after.slice(0, before.length), before);
+  assert.equal(textContent(after.at(-1)?.content), 'more');
+  cachePayload({ messages: before });
+  const blocks = before[0].content;
+  assert.ok(Array.isArray(blocks));
+  assert.ok(blocks.some(b => b.type === 'text' && b.text.includes('0+1|summary') && 'cache_control' in b));
+  assert.match(textContent(blocks), /progress/);
+});
 
 test('tell resumes a finished child with its earlier conversation, also from an earlier Pi session', async () => {
   const { dir, reports, warnings, make, cleanup } = await setup('optchat-resume-');
@@ -116,6 +318,21 @@ test('tell resumes a finished child with its earlier conversation, also from an 
     assert.deepEqual(users(later, id).slice(1), ['one more thing', 'and once more']);
     assert.deepEqual(warnings, []);
   } finally { await cleanup(children, ...(later ? [later] : [])); }
+});
+
+test('a resumed subagent can still zoom a sibling that finished in an earlier Pi session', async () => {
+  const { dir, make, cleanup } = await setup('optchat-resume-peers-');
+  const first = make('first-session');
+  let later: Children | undefined;
+  try {
+    const [done, reader] = await first.spawn([{ task: 'Build' }, { task: 'Test' }], dir);
+    await until(() => !first.active);
+    await first.close();
+    later = make('second-session');
+    await later.tell(reader, 'Check the build.');
+    const zoom = later.live(reader)!.session.agent.state.tools.find(tool => tool.name === 'zoom')!;
+    assert.match(textContent((await zoom.execute('test', { id: done })).content), /Build first report/);
+  } finally { await cleanup(first, ...(later ? [later] : [])); }
 });
 
 test('only the parent resumes a nested child, and the resumed child reports to that parent', async () => {
@@ -313,6 +530,81 @@ test('a tell that loses the race with the child finishing is refused, not report
   } finally { await cleanup(children); }
 });
 
+test('a window batch transfers its held results to Main once, still in spawn order', async () => {
+  const { dir, releases, hooks, reports, make, cleanup } = await setup('optchat-inherit-group-');
+  const journal = new PendingReports(dir);
+  hooks.hold = journal.hold.bind(journal);
+  const children = make('main', () => ({ ...nested(), groupReports: true }));
+  try {
+    const id = 'window01';
+    await children.adopt({ id, task: 'talk', cwd: dir, model: 'test', thinking: 'off', pid: process.pid }, { announce: false });
+    children.connectWindow(id, () => assert.fail('the group belongs to Main'));
+    const [slow, quick] = await children.spawn([{ task: 'hold slow' }, { task: 'quick' }], dir, undefined, id);
+    await until(() => !children.live(quick) && releases.has('hold slow'));
+    children.markCompleting(id);
+    assert.equal(journal.ready.length, 0);
+    assert.match(new PendingReports(dir).ready[0].text, /quick first report/, 'a restart would release the partial result');
+    releases.get('hold slow')!();
+    await until(() => !children.active);
+    assert.equal(journal.length, 0);
+    assert.equal(reports.length, 1);
+    assert.match(reports[0], new RegExp(`${slow}.*hold slow first report.*${quick}.*quick first report`, 's'));
+  } finally { await cleanup(children); }
+});
+
+test('queued and crashed RPC windows transfer cut-off work before concurrent restart recovery', async () => {
+  const { dir, releases, reports, make, cleanup } = await setup('optchat-inherit-restart-');
+  const first = make('first'), owners = [first];
+  try {
+    const ids: string[] = [];
+    for (const id of ['queued', 'crashed']) {
+      const window = { id, task: 'talk', cwd: dir, model: 'test', thinking: 'off', pid: id === 'queued' ? process.pid : 99999999 };
+      await first.adopt(window, { announce: false });
+      first.connectWindow(id, () => true);
+      ids.push(...await first.spawn([{ task: `hold ${id}` }], dir, undefined, id));
+      if (id === 'queued') queueWindow(dir, { ...window, reason: 'complete', text: 'done' });
+    }
+    await until(() => releases.size === 2);
+    await first.close();
+    const restored = make('next'); owners.push(restored);
+    await Promise.all([restored.recoverHandoffs(), restored.resumeCutOff()]);
+    await until(() => !restored.active);
+    for (const id of ids) {
+      assert.equal(restored.history.records.get(id)!.parentId, undefined);
+      assert.match(users(restored, id).at(-1) ?? '', /^Pi restarted while you were working/);
+      assert.equal(reports.filter(text => text.startsWith(`[${id}]`)).length, 1);
+    }
+  } finally { await cleanup(...owners); }
+});
+
+for (const shutdown of ['crash', 'close']) test(`Main inherits a paused window child without restarting it after owner ${shutdown}`, async () => {
+  const { dir, releases, requests, make, cleanup } = await setup('optchat-paused-window-');
+  const first = make('first'), owners = [first];
+  try {
+    const window = { id: 'window01', task: 'talk', cwd: dir, model: 'test', thinking: 'off', pid: process.pid };
+    await first.adopt(window, { announce: false });
+    first.connectWindow(window.id, () => true);
+    const [id] = await first.spawn([{ task: 'hold paused' }], dir, undefined, window.id);
+    await until(() => releases.has('hold paused'));
+    await first.interrupt(id);
+    await until(() => first.live(id)?.info.state === 'paused');
+    const paused = { ...first.history.records.get(id)! };
+    await first.close();
+    if (shutdown === 'crash') first.history.save(paused); // The last record before a hard exit.
+    queueWindow(dir, { ...window, reason: 'complete', text: 'done' });
+
+    const restored = make('next'); owners.push(restored);
+    await Promise.all([restored.recoverHandoffs(), restored.resumeCutOff()]);
+    assert.equal(requests.length, 1, 'still waiting for explicit guidance');
+    assert.equal(restored.history.records.get(id)!.parentId, undefined);
+    await restored.tell(id, 'continue now');
+    await until(() => !restored.active);
+    assert.equal(users(restored, id).at(-1), 'continue now');
+    assert.equal(restored.history.records.get(id)!.pausedOnClose, undefined);
+    assert.equal(restored.history.records.get(id)!.state, 'completed');
+  } finally { await cleanup(...owners); }
+});
+
 test('subagents cut off by Pi closing or crashing are resumed at the next start, and the main agent is told once', async () => {
   const { dir, releases, reports, warnings, make, cleanup } = await setup('optchat-resume-restart-');
   const first = make('first-session');
@@ -345,8 +637,48 @@ test('subagents cut off by Pi closing or crashing are resumed at the next start,
   } finally { await cleanup(first, ...later); }
 });
 
+test('the profile socket resumes the cut-off subagents once asked, and the main agent is told once', async () => {
+  const { dir, releases, reports, make, cleanup } = await setup('optchat-resume-socket-');
+  const first = make('first-session');
+  let later: Children | undefined, close: (() => Promise<void>) | undefined;
+  try {
+    const [held] = await first.spawn([{ task: 'hold on' }], dir);
+    await until(() => releases.has('hold on'));
+    await first.close();
+    reports.length = 0;
+    later = make('rpc-session');
+    // The owner serves the profile's socket; the run stays cut off until its host says so.
+    close = await serveWindows(dir, later, () => true, async () => {});
+    assert.equal(later.history.records.get(held)?.cutOff, true);
+    await resumeCutOff(dir);
+    assert.equal(later.history.records.get(held)?.cutOff, undefined, 'resumed by the time the call returns');
+    assert.deepEqual(reports.filter(r => !r.startsWith(`[${held}]`)), [`Pi restarted while subagents were working. Resumed ${held} from where it left off; reports arrive as usual.`]);
+    await until(() => later!.history.records.get(held)?.state === 'completed');
+    const told = reports.length;
+    await resumeCutOff(dir);
+    assert.equal(reports.length, told, 'a second go-ahead finds nothing cut off');
+  } finally { await close?.(); await cleanup(first, ...later ? [later] : []); }
+});
+
+test('two resumes of the cut-off subagents at once (a start and a host, two pages) resume each once, and the main agent is told once', async () => {
+  const { dir, releases, reports, make, cleanup } = await setup('optchat-resume-twice-');
+  const first = make('first-session');
+  let later: Children | undefined;
+  try {
+    const [held] = await first.spawn([{ task: 'hold on' }], dir);
+    await until(() => releases.has('hold on'));
+    await first.close();
+    reports.length = 0;
+    later = make('second-session');
+    await Promise.all([later.resumeCutOff(), later.resumeCutOff()]);
+    assert.deepEqual(reports.filter(r => !r.startsWith(`[${held}]`)), [`Pi restarted while subagents were working. Resumed ${held} from where it left off; reports arrive as usual.`]);
+  } finally { await cleanup(first, ...later ? [later] : []); }
+});
+
 test('with grouped reports, the main agent is told that resumed subagents now report on their own', async () => {
-  const { dir, releases, reports, make, cleanup } = await setup('optchat-resume-restart-group-');
+  const { dir, releases, reports, hooks, make, cleanup } = await setup('optchat-resume-restart-group-');
+  const journal = new Map<string, string[]>();
+  hooks.hold = (key, texts) => { journal.set(key, texts.map(withoutFullChat)); };
   const grouped = () => ({ ...nested(), groupReports: true });
   const first = make('first-session', grouped);
   let later: Children | undefined;
@@ -355,6 +687,7 @@ test('with grouped reports, the main agent is told that resumed subagents now re
     await until(() => releases.has('hold on') && first.history.records.get(done)?.state === 'completed');
     await first.close();
     assert.deepEqual(reports, [], 'the finished report was held for its sibling');
+    assert.deepEqual(journal.get(held), [`[${done}] done first report`], 'the unfinished batch is left in the journal for recovery');
 
     later = make('second-session', grouped);
     await later.resumeCutOff();

@@ -9,11 +9,12 @@ import { Children, taskDirectory } from '../src/agents.ts';
 import { STEERABLE } from '../src/prompts.ts';
 import type { Settings } from '../src/settings.ts';
 import { Memory } from '../src/memory.ts';
+import { PendingReports } from '../src/pending-reports.ts';
 import { RunHistory } from '../src/runs.ts';
 import { emptyUsage, UsageLedger } from '../src/usage.ts';
 import { runTranscript, textContent, withoutFullChat } from '../src/transcript.ts';
+import { removeDir } from './support.ts';
 
-/** These tests cover delegation below the first level, which profiles opt into with Subagent levels. */
 const nested = () => ({ subagentLevels: 3, maxAgents: 8 });
 
 // Children load installed extensions from Pi's agent dir; keep tests away from the user's real one.
@@ -61,20 +62,22 @@ test('by default (Group subagent reports off), real SDK children stream, deliver
     async text => { reports.push(text); }, text => warnings.push(text), dir,
     { settings: nested, usage, parentSession: 'parent-session', createSession: options => createAgentSession({ ...options, modelRuntime: runtime }) });
   try {
-    const [slow, fast, stopped] = await children.spawn([{ task: 'slow' }, { task: 'fast' }, { task: 'stop-me' }], dir);
+    const [slow, fast, stopped] = await children.spawn([{ task: 'slow' }, { task: 'fast', title: ' [Quick]\nlabel ' }, { task: 'stop-me' }], dir);
     await until(() => releases.size === 3);
     await until(() => !!children.live(slow)?.streaming);
     assert.ok(JSON.stringify(children.messages(slow)).includes('Working on slow'));
     assert.match(runTranscript(children.transcript(slow) ?? []), /^user\|Your task:\nslow\ntalk\|Working on slow$/, 'a running child\'s chat so far');
     assert.equal(children.transcript('gone0000'), undefined);
-    assert.equal(children.transcript(slow, fast), undefined, 'a child cannot read a sibling\'s chat');
+    assert.match(runTranscript(children.transcript(slow, fast)!), /Working on slow/, 'a sibling can read the streaming reply');
+    await assert.rejects(children.guide(fast, slow, 'Do something else.'), /only guide your own children/);
     await children.tell(slow, 'Please include tests.');
     assert.equal(children.history.records.get(slow)?.guidance[0].state, 'queued');
     releases.get('fast')!();
     await until(() => reports.length === 1);
-    assert.match(reports[0], new RegExp(`^\\[${fast}\\]`));
+    assert.ok(reports[0].startsWith(`[${fast} · Quick label] Working on fast`), 'the report starts with the id and the title, on one line');
     assert.ok(reports[0].endsWith(`\n\nFull chat: zoom("${fast}")`), 'the report says how to read the whole chat');
     assert.equal(children.history.records.get(slow)?.state, 'running', 'fast must report before slow finishes');
+    assert.match(runTranscript(children.transcript(fast, slow)!), /Working on fast/, 'a finished sibling can still be read by id');
     await children.tell(stopped, 'This should remain undelivered.');
     await children.stop(stopped);
     await until(() => children.history.records.get(stopped)?.state === 'stopped');
@@ -90,6 +93,8 @@ test('by default (Group subagent reports off), real SDK children stream, deliver
     assert.equal(usage.entries.length, before, 'reloading saved children must not double count usage');
     assert.ok(restored.messages(slow).some(m => m.role === 'user' && textContent(m.content) === 'Please include tests.'));
     assert.equal(restored.history.records.get(fast)?.state, 'completed');
+    assert.equal(restored.history.records.get(fast)?.title, 'Quick label', 'the title survives /reload');
+    assert.equal(restored.history.records.get(slow)?.title, undefined);
     assert.equal(new RunHistory(join(dir, 'other-profile')).list().length, 0);
     await restored.close();
 
@@ -108,7 +113,7 @@ test('by default (Group subagent reports off), real SDK children stream, deliver
     await children.tell(root, 'Please include tests.', 'user');
     await until(() => children.history.records.get(root)?.guidance[0].state === 'delivered');
     assert.equal(children.history.records.get(great)?.state, 'running', 'guidance must wake an idle parent before its descendant completes');
-    assert.ok(memory.root.some(entry => entry.kind === 'user' && entry.text.includes(`Direct guidance to subagent [${root}]`)));
+    assert.ok(memory.root.some(entry => entry.kind === 'user' && memory.text(entry.i).includes(`Direct guidance to subagent [${root}]`)));
     releases.get('great-grandchild')!();
     await until(() => !children.active);
     assert.equal(reports.length, 4, 'descendants report only to their immediate parent, not directly to the manager');
@@ -124,7 +129,7 @@ test('by default (Group subagent reports off), real SDK children stream, deliver
     await until(() => !children.active);
     for (const id of [stopRoot, stopChild, stopLeaf]) assert.equal(children.history.records.get(id)?.state, 'stopped');
     assert.deepEqual(warnings, []);
-  } finally { for (const release of releases.values()) release(); await children.close(); await memory.close(); rmSync(dir, { recursive: true, force: true }); }
+  } finally { for (const release of releases.values()) release(); await children.close(); await memory.close(); removeDir(dir); }
 });
 
 test('one spawn\'s reports arrive together once its last child finishes, also to a parent subagent', async () => {
@@ -172,10 +177,11 @@ test('one spawn\'s reports arrive together once its last child finishes, also to
     await until(() => state(a) === 'completed' && state(stopped) === 'stopped');
     await new Promise(r => setTimeout(r, 50));
     assert.deepEqual(reports, [], 'nothing is delivered while a sibling still runs');
-    assert.deepEqual(held.at(-1), [`[${a}] a done`, `[${stopped}] stopped done`], 'finished reports are journaled at once, so a crash cannot lose them');
+    const stopReport = `[${stopped}] Stopped by the user. They ended it on purpose, so it did not fail: do not redo or delegate this task again unless they ask. Its chat is kept, so tell resumes it where it stopped.\n\nIts last message before the stop:\nstopped done`;
+    assert.deepEqual(held.at(-1), [`[${a}] a done`, stopReport], 'finished reports are journaled at once, so a crash cannot lose them');
     releases.get('b')!();
     await until(() => !children.active);
-    assert.deepEqual(reports, [`[${a}] a done\n\n[${b}] b done\n\n[${stopped}] stopped done`], 'one message, in spawn order');
+    assert.deepEqual(reports, [`[${a}] a done\n\n[${b}] b done\n\n${stopReport}`], 'one message, in spawn order');
     assert.deepEqual(counts, [3]);
     assert.deepEqual(held.at(-1), [], 'delivered, the held reports leave the journal');
     const journaled = held.length;
@@ -193,7 +199,17 @@ test('one spawn\'s reports arrive together once its last child finishes, also to
     assert.equal(children.transcript(boss, x), undefined, 'a child cannot read its parent\'s chat');
     assert.equal(reports.at(-1), `[${boss}] boss heard: [${x}] x done\n\n[${y}] y done`, 'the parent is woken once, with both reports');
     assert.equal(held.length, journaled, 'a parent subagent holds its children\'s reports itself; they would not outlive it');
-  } finally { for (const release of releases.values()) release(); await children.close(); await memory.close(); rmSync(dir, { recursive: true, force: true }); }
+
+    const window: string[] = [];
+    await children.adopt({ id: 'remote01', task: 'talk', cwd: dir, model: 'optchat-test/child', thinking: 'minimal', pid: process.pid }, { announce: false });
+    children.connectWindow('remote01', text => { window.push(withoutFullChat(text)); return true; });
+    const [m, n] = await children.spawn([{ task: 'm' }, { task: 'n' }], dir, undefined, 'remote01');
+    await until(() => releases.has('m') && releases.has('n'));
+    releases.get('n')!(); releases.get('m')!();
+    await until(() => !children.active);
+    assert.deepEqual(window, [`[${m}] m done\n\n[${n}] n done`]);
+    assert.equal(held.length, journaled, 'a remote window neither writes nor clears a hold in Main');
+  } finally { for (const release of releases.values()) release(); await children.close(); await memory.close(); removeDir(dir); }
 });
 
 test('a subagent whose turn ends in an error still waits for its children and reads their reports', async () => {
@@ -239,7 +255,7 @@ test('a subagent whose turn ends in an error still waits for its children and re
     await until(() => !children.active);
     assert.equal(state(boss), 'completed');
     assert.deepEqual(reports, [`[${boss}] boss heard: [${worker}] worker done`], 'the parent reads its child\'s report and answers it');
-  } finally { for (const release of releases.values()) release(); await children.close(); await memory.close(); rmSync(dir, { recursive: true, force: true }); }
+  } finally { for (const release of releases.values()) release(); await children.close(); await memory.close(); removeDir(dir); }
 });
 
 test('children get the main agent\'s extensions, AGENTS.md files and skills, but never another copy of OptChat', async () => {
@@ -281,9 +297,50 @@ test('children get the main agent\'s extensions, AGENTS.md files and skills, but
     await until(() => !children.active);
     assert.ok(system.includes('demo-skill'), 'skills are listed like in the main agent');
     assert.ok(system.includes(STEERABLE), 'children are told not to block steering with long commands');
+    assert.ok(system.includes('Subagents run optchat-test/child at thinking minimal: leave a task\'s model and thinking unset'), 'a delegating child is told the default, so it leaves model unset instead of guessing an id');
     const order = ['GLOBAL_RULES', 'REPO_RULES', 'PROFILE_RULES'].map(rule => system.lastIndexOf(rule));
     assert.ok(order.every((at, i) => at >= 0 && (i === 0 || at > order[i - 1])), 'global, then repo AGENTS.md, then profile instructions last');
-  } finally { rmSync(dir, { recursive: true, force: true }); rmSync(join(agentDir, 'settings.json'), { force: true }); rmSync(join(agentDir, 'AGENTS.md'), { force: true }); rmSync(join(agentDir, 'extensions'), { recursive: true, force: true }); rmSync(join(agentDir, 'skills'), { recursive: true, force: true }); }
+  } finally { removeDir(dir); rmSync(join(agentDir, 'settings.json'), { force: true }); rmSync(join(agentDir, 'AGENTS.md'), { force: true }); removeDir(join(agentDir, 'extensions')); removeDir(join(agentDir, 'skills')); }
+});
+
+test('a live child picks up AGENTS.md and profile instruction edits on its next run, without /reload', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'optchat-context-refresh-'));
+  let profile = 'PROFILE_V1', system = '', calls = 0;
+  writeFileSync(join(dir, 'AGENTS.md'), 'REPO_V1');
+  const runtime = await ModelRuntime.create({ authPath: join(dir, 'auth.json'), modelsPath: null, modelsStorePath: join(dir, 'models-cache.json'), refreshOnCreate: false });
+  runtime.registerProvider('optchat-test', {
+    baseUrl: 'https://invalid.local', apiKey: 'synthetic', api: 'openai-completions',
+    models: [{ id: 'child', name: 'Synthetic child', reasoning: false, input: ['text'], cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 }, contextWindow: 100000, maxTokens: 1000 }],
+    streamSimple: (model, context, options) => {
+      // Every system message the request carries, so a section Pi patches in after a change counts too.
+      system = JSON.stringify(context.messages.filter(m => m.role === 'system'));
+      const first = ++calls === 1, stream = createAssistantMessageEventStream();
+      const message: AssistantMessage = { role: 'assistant', content: [{ type: 'text', text: 'done' }], api: model.api, model: model.id, provider: model.provider, stopReason: 'stop', timestamp: Date.now(), usage: emptyUsage() };
+      void (async () => {
+        stream.push({ type: 'start', partial: message });
+        // The first run works until the user interrupts it, so the child stays live and paused.
+        if (first) await new Promise<void>(resolve => { options?.signal?.addEventListener('abort', () => resolve(), { once: true }); if (options?.signal?.aborted) resolve(); });
+        if (options?.signal?.aborted) { message.stopReason = 'aborted'; stream.push({ type: 'error', reason: 'aborted', error: message }); }
+        else stream.push({ type: 'done', reason: 'stop', message });
+        stream.end();
+      })();
+      return stream;
+    },
+  });
+  const children = new Children(new Memory(join(dir, 'profile'), async input => input.source.slice(0, 100), () => {}), new ModelRegistry(runtime), () => ({ provider: 'optchat-test', model: 'child', thinking: 'minimal' }), () => profile,
+    async () => {}, () => {}, join(dir, 'profile'), { settings: nested, createSession: options => createAgentSession({ ...options, modelRuntime: runtime }) });
+  try {
+    const [id] = await children.spawn([{ task: 'work' }], dir);
+    await until(() => calls === 1);
+    assert.ok(system.includes('REPO_V1') && system.includes('PROFILE_V1'));
+    assert.equal(await children.interrupt(id), 'paused');
+    await until(() => children.history.records.get(id)?.state === 'paused');
+    writeFileSync(join(dir, 'AGENTS.md'), 'REPO_V2'); profile = 'PROFILE_V2';
+    await children.tell(id, 'Go on.', 'user');
+    await until(() => !children.active);
+    assert.ok(system.includes('REPO_V2'), 'the edited AGENTS.md reaches the next run');
+    assert.ok(system.includes('PROFILE_V2'), 'the edited profile instructions reach the next run');
+  } finally { await children.close(); removeDir(dir); }
 });
 
 test('children can message their parent mid-run: the main agent, an idle parent, or a busy one', async () => {
@@ -357,7 +414,7 @@ test('children can message their parent mid-run: the main agent, an idle parent,
     assert.ok(heard(busy, busyChild), 'busy parent sees the message after its current turn');
     assert.equal(reports.length, 4);
     assert.deepEqual(warnings, []);
-  } finally { for (const release of releases.values()) release(); await children.close(); await memory.close(); rmSync(dir, { recursive: true, force: true }); }
+  } finally { for (const release of releases.values()) release(); await children.close(); await memory.close(); removeDir(dir); }
 });
 
 test('a child that fails to clean up still reports, is disposed, and frees its slot', async () => {
@@ -428,7 +485,7 @@ test('a child that fails to clean up still reports, is disposed, and frees its s
     assert.deepEqual(warnings.toSorted(), [
       'Subagent cleanup failed: Error: dispose failed', 'Subagent cleanup failed: Error: dispose failed', 'Subagent cleanup failed: Error: shutdown hook failed',
     ]);
-  } finally { for (const release of releases.values()) release(); await children.close(); await memory.close(); rmSync(dir, { recursive: true, force: true }); }
+  } finally { for (const release of releases.values()) release(); await children.close(); await memory.close(); removeDir(dir); }
 });
 
 test('a batch that fails mid-launch rolls back every launched child even when their cleanup throws', async () => {
@@ -467,7 +524,7 @@ test('a batch that fails mid-launch rolls back every launched child even when th
     // All slots are free again: a full batch is refused for its own launch error, not the profile limit.
     created = 2;
     await assert.rejects(children.spawn(Array.from({ length: 8 }, (_, i) => ({ task: `again ${i}` })), dir), /session store unavailable/);
-  } finally { await children.close(); await memory.close(); rmSync(dir, { recursive: true, force: true }); }
+  } finally { await children.close(); await memory.close(); removeDir(dir); }
 });
 
 test('a child stopped before its first request ends stopped without running its task', async () => {
@@ -500,11 +557,11 @@ test('a child stopped before its first request ends stopped without running its 
     assert.equal(records.find(r => r.task === 'first')?.state, 'stopped');
     assert.equal(records.find(r => r.task === 'second')?.state, 'completed');
     assert.deepEqual(asked, ['second'], 'the stopped child never sent its task to the model');
-  } finally { await children.close(); await memory.close(); rmSync(dir, { recursive: true, force: true }); }
+  } finally { await children.close(); await memory.close(); removeDir(dir); }
 });
 
 /** Children whose model works on its task until aborted, and answers any later message at once. */
-async function busyChildren(dir: string, reports: string[], options: { settings?: () => Partial<Settings>; onReport?: (text: string) => void } = {}) {
+async function busyChildren(dir: string, reports: string[], options: { settings?: () => Partial<Settings>; onReport?: (text: string) => void; hold?: (batch: string, texts: string[]) => void } = {}) {
   const runtime = await ModelRuntime.create({ authPath: join(dir, 'auth.json'), modelsPath: null, modelsStorePath: join(dir, 'models-cache.json'), refreshOnCreate: false });
   const asked: string[][] = [];
   runtime.registerProvider('optchat-test', {
@@ -515,13 +572,18 @@ async function busyChildren(dir: string, reports: string[], options: { settings?
       asked.push(typed);
       const stream = createAssistantMessageEventStream();
       const message: AssistantMessage = { role: 'assistant', content: [{ type: 'text', text: `Now doing: ${typed.at(-1)}` }], api: model.api, model: model.id, provider: model.provider, stopReason: 'stop', timestamp: Date.now(), usage: emptyUsage() };
+      // A 'slow tool' task first works in a long bash call, a 'short tool' one in a short one.
+      const task = textContent(context.messages.find(m => m.role === 'user')?.content ?? '');
+      if (/(slow|short) tool$/.test(task) && !context.messages.some(m => m.role === 'toolResult')) {
+        message.content = [{ type: 'toolCall', id: 'slow', name: 'bash', arguments: { command: task.endsWith('slow tool') ? 'sleep 30' : 'sleep 1' } }]; message.stopReason = 'toolUse';
+      }
       void (async () => {
         stream.push({ type: 'start', partial: message });
-        if (!typed.length) await new Promise<void>(resolve => {
+        if (!typed.length && message.stopReason !== 'toolUse') await new Promise<void>(resolve => {
           options?.signal?.addEventListener('abort', () => resolve(), { once: true }); if (options?.signal?.aborted) resolve();
         });
         if (options?.signal?.aborted) { message.stopReason = 'aborted'; stream.push({ type: 'error', reason: 'aborted', error: message }); }
-        else stream.push({ type: 'done', reason: 'stop', message });
+        else stream.push({ type: 'done', reason: message.stopReason === 'toolUse' ? 'toolUse' : 'stop', message });
         stream.end();
       })();
       return stream;
@@ -529,9 +591,224 @@ async function busyChildren(dir: string, reports: string[], options: { settings?
   });
   const memory = new Memory(join(dir, 'profile'), async input => input.source.slice(0, 100), () => {});
   const children = new Children(memory, new ModelRegistry(runtime), () => ({ provider: 'optchat-test', model: 'child', thinking: 'minimal' }), () => '',
-    async text => { reports.push(withoutFullChat(text)); options.onReport?.(text); }, () => {}, join(dir, 'profile'), { settings: options.settings ?? nested, createSession: options => createAgentSession({ ...options, modelRuntime: runtime }) });
+    async text => { reports.push(withoutFullChat(text)); options.onReport?.(text); }, () => {}, join(dir, 'profile'), { settings: options.settings ?? nested, hold: options.hold, createSession: options => createAgentSession({ ...options, modelRuntime: runtime }) });
   return { children, asked, memory };
 }
+
+const coordinate = async (children: Children, dir: string, ids: string[], caller?: string) => {
+  const result = await children.start([{ task: 'coordinate' }], dir, undefined, caller, ids);
+  return /^Started: (\w+)\./.exec(result)![1];
+};
+
+test('adoption flushes the old group and delivers a fresh group in adoption order, with live peers and tell rights', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'optchat-adopt-batch-'));
+  const reports: string[] = [];
+  const journal = new PendingReports(dir);
+  const { children, asked, memory } = await busyChildren(dir, reports, { settings: () => ({ ...nested(), groupReports: true }), hold: journal.hold.bind(journal) });
+  try {
+    const [a, b, c] = await children.spawn([{ task: 'a' }, { task: 'b' }, { task: 'c' }], dir);
+    const [other] = await children.spawn([{ task: 'other' }], dir);
+    await until(() => asked.length === 4);
+    const finish = async (id: string) => {
+      const child = children.live(id)!;
+      await children.stop(id);
+      await child.completion;
+    };
+    await finish(b);
+    assert.equal(journal.length, 1);
+    assert.equal(reports.length, 0);
+    const boss = await coordinate(children, dir, [c, a]);
+    await until(() => asked.length === 5);
+    assert.equal(reports.length, 1);
+    assert.ok(reports[0].startsWith(`[${b}]`));
+    assert.deepEqual(new PendingReports(dir).ready, [], 'moving the first child did not orphan its old journal entry');
+    const call = async (id: string, name: string, args = {}) => textContent((await children.live(id)!.session.agent.state.tools.find(t => t.name === name)!.execute('test', args)).content);
+    assert.equal(await call(a, 'peers'), `${c} "c" · running · ${dir}`);
+    assert.equal(await call(other, 'peers'), `${boss} "coordinate" · running · ${dir}`);
+    assert.match(await call(boss, 'tell', { id: a, message: 'Review.' }), /queued/);
+    await finish(a);
+    assert.deepEqual(children.live(boss)!.pendingReports, []);
+    await finish(c);
+    const queued = children.live(boss)!.pendingReports;
+    assert.equal(queued.length, 1);
+    assert.match(queued[0], new RegExp(`^\\[${c}\\].*\\[${a}\\]`, 's'));
+    assert.equal(reports.length, 1);
+    await assert.rejects(children.tell(a, 'Resume.'), /Only .*parent/);
+    assert.match(await children.guide(boss, a, 'Resume.'), /resumed/);
+    await until(() => queued.length === 2);
+    assert.ok(queued[1].includes('Now doing: Resume.'));
+  } finally { await children.close(); await memory.close(); removeDir(dir); }
+});
+
+test('adopting a whole group gives its held result to the coordinator, not Main', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'optchat-adopt-held-'));
+  const reports: string[] = [];
+  const journal = new PendingReports(dir);
+  const { children, asked, memory } = await busyChildren(dir, reports, { settings: () => ({ ...nested(), groupReports: true }), hold: journal.hold.bind(journal) });
+  try {
+    const [a, b] = await children.spawn([{ task: 'first' }, { task: 'second' }], dir);
+    await until(() => asked.length === 2);
+    await children.tell(a, 'first line\nsecond line');
+    await children.interrupt(a);
+    await until(() => journal.length === 1);
+    const boss = await coordinate(children, dir, [a, b]);
+    await until(() => asked.length === 4);
+    assert.deepEqual(reports, [], 'moving b must not flush a to Main');
+    assert.deepEqual(new PendingReports(dir).ready, [], 'no duplicate on restart');
+    const prompt = textContent(children.messages(boss).find(m => m.role === 'user')!.content);
+    assert.match(prompt, /first line\nsecond line/);
+    assert.equal(prompt.split(`[${a}]`).length, 2);
+  } finally { await children.close(); await memory.close(); removeDir(dir); }
+});
+
+test('an already sent result is included in the task context; finishing during launch goes only to the new parent', async t => {
+  const dir = mkdtempSync(join(tmpdir(), 'optchat-adopt-finish-'));
+  const reports: string[] = [];
+  const { children, asked, memory } = await busyChildren(dir, reports, { settings: () => ({ ...nested(), groupReports: true }) });
+  const gate = Promise.withResolvers<void>();
+  try {
+    const [done] = await children.spawn([{ task: 'done' }], dir);
+    const [ending, busy] = await children.spawn([{ task: 'ending' }, { task: 'busy' }], dir);
+    await until(() => asked.length === 3);
+    await children.stop(done);
+    await until(() => reports.length === 1);
+    t.mock.method(memory, 'settle', () => gate.promise);
+    const started = coordinate(children, dir, [done, ending, busy]);
+    await children.stop(ending);
+    await until(() => children.live(ending)?.info.state === 'stopped');
+    gate.resolve();
+    const boss = await started;
+    await until(() => asked.length === 4 && children.live(boss)?.pendingReports.length === 1);
+    assert.match(textContent(children.messages(boss).find(m => m.role === 'user')!.content), new RegExp(`\\[${done}\\] Already finished.*Stopped by the user`));
+    assert.ok(children.live(boss)!.pendingReports[0].startsWith(`[${ending}]`));
+    assert.equal(reports.length, 1, 'neither result was sent again to Main');
+  } finally { gate.resolve(); await children.close(); await memory.close(); removeDir(dir); }
+});
+
+test('a failed adoption releases a finishing worker to its original parent', async t => {
+  const dir = mkdtempSync(join(tmpdir(), 'optchat-adopt-cancel-'));
+  const reports: string[] = [];
+  const { children, asked, memory } = await busyChildren(dir, reports);
+  const gate = Promise.withResolvers<void>();
+  try {
+    const [a] = await children.spawn([{ task: 'a' }], dir);
+    await until(() => asked.length === 1);
+    t.mock.method(memory, 'settle', () => gate.promise);
+    const started = coordinate(children, dir, [a]);
+    await children.stop(a);
+    await until(() => children.live(a)?.info.state === 'stopped');
+    gate.reject(new Error('Cancelled'));
+    await assert.rejects(started, /Cancelled/);
+    await until(() => reports.length === 1);
+    assert.ok(reports[0].startsWith(`[${a}]`));
+  } finally { gate.resolve(); await children.close(); await memory.close(); removeDir(dir); }
+});
+
+test('moving a subtree rebases all depths, wakes a former parent and persists ownership through restart', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'optchat-adopt-depth-'));
+  const { children, asked, memory } = await busyChildren(dir, []);
+  try {
+    const [a] = await children.spawn([{ task: 'a' }], dir);
+    const [b] = await children.spawn([{ task: 'b' }], dir, undefined, a);
+    await until(() => asked.length === 2);
+    const boss = await coordinate(children, dir, [a]);
+    assert.equal(children.live(a)?.info.depth, 2);
+    assert.equal(children.live(b)?.info.depth, 3);
+    await assert.rejects(children.spawn([{ task: 'too deep' }], dir, undefined, b), /depth limit/);
+    await children.tell(a, 'Wait for b.');
+    await children.interrupt(a);
+    await until(() => children.live(a)?.info.state === 'waiting');
+    const boss2 = await coordinate(children, dir, [b]);
+    await until(() => !children.live(a));
+    assert.equal(children.live(b)?.info.depth, 2);
+    assert.ok(children.live(boss)!.pendingReports[0].startsWith(`[${a}]`));
+    await children.stop(boss);
+    assert.equal(children.live(b)?.info.state, 'running');
+    await until(() => children.live(boss2)?.session.isStreaming === true);
+    await children.close();
+    const saved = new RunHistory(join(dir, 'profile')).records;
+    assert.equal(saved.get(b)?.parentId, boss2);
+    assert.equal(saved.get(b)?.depth, 2);
+    assert.ok(saved.get(b)?.cutOff && saved.get(boss2)?.cutOff);
+  } finally { await children.close(); await memory.close(); removeDir(dir); }
+});
+
+test('adoption rejects ambiguous, unrelated and too-deep moves without stealing a child', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'optchat-adopt-invalid-'));
+  let levels = 2;
+  const { children, memory } = await busyChildren(dir, [], { settings: () => ({ subagentLevels: levels }) });
+  try {
+    const [parent, peer] = await children.spawn([{ task: 'parent' }, { task: 'peer' }], dir);
+    const [child] = await children.spawn([{ task: 'child' }], dir, undefined, parent);
+    await assert.rejects(children.start([{ task: '1' }, { task: '2' }], dir, undefined, undefined, [parent]), /exactly one/);
+    await assert.rejects(coordinate(children, dir, []), /at least one/);
+    await assert.rejects(coordinate(children, dir, [child, child]), /Duplicate/);
+    await assert.rejects(coordinate(children, dir, ['missing']), /No subagent/);
+    await assert.rejects(coordinate(children, dir, [parent, child]), /subtree/);
+    for (const id of [parent, child, peer]) await assert.rejects(coordinate(children, dir, [id], child), /own descendants/);
+    await assert.rejects(coordinate(children, dir, [peer, parent]), /at least 3 subagent levels/);
+    levels = 1;
+    await assert.rejects(coordinate(children, dir, [peer]), /at least 2 subagent levels/);
+    assert.equal(children.live(peer)!.info.parentId, undefined);
+    assert.equal(children.live(child)!.info.parentId, parent);
+    assert.deepEqual(children.ids, [parent, peer, child]);
+  } finally { await children.close(); await memory.close(); removeDir(dir); }
+});
+
+test('a child steers its current parent mid-run and queues its final report separately', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'optchat-routing-'));
+  const reports: string[] = [];
+  const { children, asked, memory } = await busyChildren(dir, reports);
+  try {
+    const [worker] = await children.spawn([{ task: 'work' }], dir);
+    const child = children.live(worker)!;
+    const tool = child.session.agent.state.tools.find(t => t.name === 'tell_parent')!;
+    // The session and its tools already exist when ownership changes.
+    const boss = await coordinate(children, dir, [worker]);
+    await until(() => asked.length === 2);
+    const parent = children.live(boss)!;
+    const response = await tool.execute('question', { message: 'Which file?' });
+    assert.equal(textContent(response.content), `Message sent to parent ${boss}.`);
+    assert.deepEqual(parent.session.getSteeringMessages(), [`[${worker}] Message from subagent (still running): Which file?`]);
+    await children.tell(worker, 'Finish.', 'user');
+    await children.interrupt(worker);
+    await child.completion;
+    assert.deepEqual(parent.pendingReports.map(withoutFullChat), [`[${worker}] Now doing: Interrupted by the user:\n\nFinish.`]);
+    assert.deepEqual(parent.session.getSteeringMessages(), [`[${worker}] Message from subagent (still running): Which file?`], 'the final answer did not steer the parent');
+    assert.deepEqual(reports, [], 'neither message went to Main');
+  } finally { await children.close(); await memory.close(); removeDir(dir); }
+});
+
+test('batch hints stay outside the view and skill expansion; peers lists active siblings across spawns, not other branches', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'optchat-peers-'));
+  reviewSkill(dir);
+  const { children, asked, memory } = await busyChildren(dir, [], { settings: () => ({ subagentLevels: 2 }) });
+  try {
+    const [parent, other] = await children.spawn([{ task: 'Build' }, { task: 'Test' }], dir);
+    const [writer, reviewer] = await children.spawn([{ task: 'Write code' }, { task: 'Use /skill:review here' }], dir, undefined, parent);
+    const [cousin] = await children.spawn([{ task: 'Other branch' }], dir, undefined, other);
+    const [later] = await children.spawn([{ task: 'Check output', title: 'Verify' }], dir, undefined, parent);
+    await until(() => asked.length === 6);
+    const first = (id: string) => textContent(children.messages(id).find(m => m.role === 'user')!.content);
+    assert.ok(first(writer).startsWith(`${memory.render()}\n\nStarted alongside you: ${reviewer} "Use /skill:review here"`));
+    assert.ok(first(writer).endsWith('Your task:\nWrite code'), 'a batch mate cannot invoke a skill for me');
+    assert.ok(first(reviewer).includes('REVIEW_SKILL_BODY'));
+    assert.equal(first(later), `${memory.render()}\n\nYour task:\nCheck output`, 'a single spawn has no batch hint');
+
+    const tools = children.live(writer)!.session.agent.state.tools;
+    const call = async (name: string, args = {}) => textContent((await tools.find(t => t.name === name)!.execute('test', args)).content);
+    assert.equal(await call('peers'), `${reviewer} "Use /skill:review here" · running · ${dir}\n${later} "Verify" · running · ${dir}`);
+    assert.match(await call('zoom', { id: later }), /^user\|Your task:\nCheck output/);
+    await assert.rejects(call('zoom', { id: cousin }), /No run/);
+    assert.equal(children.transcript(writer, other), undefined, 'a sibling cannot see my children');
+    assert.equal(await children.interrupt(later), 'paused');
+    await until(() => children.live(later)?.info.state === 'paused');
+    assert.ok((await call('peers')).includes(`${later} "Verify" · paused ·`));
+    await children.stop(later);
+    await children.live(later)?.completion;
+    assert.ok(!(await call('peers')).includes(later));
+  } finally { await children.close(); await memory.close(); removeDir(dir); }
+});
 
 test('interrupting a child aborts its step and continues with the queued messages; with none queued it waits for the next one', async () => {
   const dir = mkdtempSync(join(tmpdir(), 'optchat-interrupt-'));
@@ -558,7 +835,7 @@ test('interrupting a child aborts its step and continues with the queued message
     await until(() => !children.active);
     assert.equal(children.history.records.get(idle)?.state, 'completed');
     assert.equal(reports.at(-1), `[${idle}] Now doing: Carry on.`, 'the next message resumes it');
-  } finally { await children.close(); rmSync(dir, { recursive: true, force: true }); }
+  } finally { await children.close(); removeDir(dir); }
 });
 
 test('a message sent while an interrupt is still settling is not lost; a stop during that time wins', async () => {
@@ -576,12 +853,80 @@ test('a message sent while an interrupt is still settling is not lost; a stop du
     // Ctrl+X lands while the interrupt is clearing Pi's queue.
     await children.tell(stopped, 'Use the cache.', 'user');
     const session = children.live(stopped)!.session, clear = session.clearQueue.bind(session);
-    session.clearQueue = () => { void children.stop(stopped); return clear(); };
+    let clears = 0; // The interrupt clears Pi's queue once before its abort; the run clears it again as it settles.
+    session.clearQueue = () => { if (++clears === 2) void children.stop(stopped); return clear(); };
     await children.interrupt(stopped);
     await until(() => children.history.records.get(stopped)?.state === 'stopped');
     assert.ok(!asked.flat().some(text => text.startsWith('Interrupted by the user:')), 'no turn starts after the stop');
     assert.equal(children.history.records.get(stopped)?.guidance[0].state, 'undelivered');
-  } finally { await children.close(); rmSync(dir, { recursive: true, force: true }); }
+  } finally { await children.close(); removeDir(dir); }
+});
+
+test('a stopped agent\'s report says who stopped it and that tell resumes it', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'optchat-stop-report-'));
+  const reports: string[] = [];
+  const { children, asked, memory } = await busyChildren(dir, reports);
+  const report = (id: string) => reports.findLast(r => r.startsWith(`[${id}]`));
+  try {
+    const [busy, idle] = await children.spawn([{ task: 'busy' }, { task: 'idle' }], dir);
+    const [boss] = await children.spawn([{ task: 'boss' }], dir);
+    const [worker] = await children.spawn([{ task: 'worker' }], dir, undefined, boss);
+    await until(() => asked.length === 4);
+    await children.stop(busy);
+    await until(() => report(busy) !== undefined);
+    assert.match(report(busy)!, new RegExp(`^\\[${busy}\\] Stopped by the user\\. .*do not redo or delegate this task again unless they ask\\. .*tell resumes it`), 'Ctrl+X reads as the user\'s choice, not a failure');
+    assert.match(await children.tell(busy, 'Carry on.'), /resumed it/);
+    await until(() => report(busy) === `[${busy}] Now doing: Carry on.`);
+
+    await children.stop(boss);
+    await until(() => report(boss) !== undefined && children.history.records.get(worker)?.state === 'stopped');
+    assert.match(report(boss)!, /Stopped by the user\./);
+    assert.match(children.history.records.get(worker)?.report ?? '', /^Stopped because its parent agent stopped or ended\./, 'a descendant records why it stopped');
+
+    assert.equal(await children.interrupt(idle), 'paused');
+    await until(() => children.history.records.get(idle)?.state === 'paused');
+    await children.close();
+    const closed = memory.root.filter(e => e.kind === 'work' && memory.text(e.i).startsWith(`[${idle}]`)).map(e => withoutFullChat(memory.text(e.i)));
+    assert.equal(closed.length, 1);
+    assert.match(closed[0], /^\[\w+\] Stopped because Pi closed or reloaded while it waited for the user\. It is not resumed on its own; .*tell resumes it/, 'a paused run Pi stops on close says so, since it is not resumed on its own');
+  } finally { await children.close(); removeDir(dir); }
+});
+
+test('a child still at work when its parent\'s run throws is stopped, and its report says its parent ended', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'optchat-stop-parent-'));
+  const reports: string[] = [];
+  const { children, asked } = await busyChildren(dir, reports);
+  try {
+    const [boss] = await children.spawn([{ task: 'boss' }], dir);
+    const [worker] = await children.spawn([{ task: 'worker' }], dir, undefined, boss);
+    await until(() => asked.length === 2);
+    children.live(boss)!.session.prompt = async () => { throw new Error('boom'); };
+    await children.tell(boss, 'Go on.', 'user');
+    assert.equal(await children.interrupt(boss), 'continued');
+    await until(() => !children.active);
+    assert.equal(children.history.records.get(boss)?.state, 'failed');
+    assert.equal(children.history.records.get(worker)?.state, 'stopped');
+    assert.match(children.history.records.get(worker)?.report ?? '', /^Stopped because its parent agent stopped or ended\./, 'not taken for a user stop');
+  } finally { await children.close(); removeDir(dir); }
+});
+
+test('a run stopped while its next request throws still reports its last message under the stop text', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'optchat-stop-throw-'));
+  const reports: string[] = [];
+  const { children, asked } = await busyChildren(dir, reports);
+  try {
+    const [id] = await children.spawn([{ task: 'busy' }], dir);
+    await until(() => asked.length === 1);
+    const session = children.live(id)!.session;
+    let before: string | undefined;
+    session.prompt = async () => { before = session.getLastAssistantText(); await children.stop(id); throw new Error('boom'); };
+    await children.tell(id, 'Go on.', 'user');
+    assert.equal(await children.interrupt(id), 'continued');
+    await until(() => !children.active);
+    assert.equal(children.history.records.get(id)?.state, 'stopped');
+    assert.ok(before);
+    assert.equal(reports.at(-1), `[${id}] Stopped by the user. They ended it on purpose, so it did not fail: do not redo or delegate this task again unless they ask. Its chat is kept, so tell resumes it where it stopped.\n\nIts last message before the stop:\n${before}`);
+  } finally { await children.close(); removeDir(dir); }
 });
 
 test('the user can take their newest queued message back; the rest stays queued in order', async () => {
@@ -598,7 +943,7 @@ test('the user can take their newest queued message back; the rest stays queued 
     const session = children.live(id)!.session;
     await until(() => session.getSteeringMessages().length === 2);
     assert.deepEqual(session.getSteeringMessages(), ['First.', 'Main agent note.']);
-  } finally { await children.close(); rmSync(dir, { recursive: true, force: true }); }
+  } finally { await children.close(); removeDir(dir); }
 });
 
 test('taking back a message whose text is queued twice keeps the queue and its records in the same order', async () => {
@@ -614,7 +959,175 @@ test('taking back a message whose text is queued twice keeps the queue and its r
     const session = children.live(id)!.session;
     await until(() => session.getSteeringMessages().length === 2);
     assert.deepEqual(children.history.records.get(id)?.guidance.map(g => g.text), [...session.getSteeringMessages()]);
-  } finally { await children.close(); rmSync(dir, { recursive: true, force: true }); }
+  } finally { await children.close(); removeDir(dir); }
+});
+
+/** A project skill: Pi queues `/skill:review …` as the skill's own text, so what the agent receives differs from what was typed. */
+function reviewSkill(dir: string) {
+  mkdirSync(join(dir, '.pi', 'skills', 'review'), { recursive: true });
+  writeFileSync(join(dir, '.pi', 'skills', 'review', 'SKILL.md'), '---\nname: review\ndescription: Reviews code.\n---\nREVIEW_SKILL_BODY\n');
+}
+
+test('a /skill: message the user steers in counts as delivered once the agent gets it, and can be taken back until then', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'optchat-steer-skill-'));
+  reviewSkill(dir);
+  const reports: string[] = [];
+  const { children, asked } = await busyChildren(dir, reports);
+  try {
+    const [id] = await children.spawn([{ task: 'short tool' }], dir);
+    await until(() => !!children.live(id)?.tools.size);
+    await children.tell(id, '/skill:review Check it.', 'user');
+    assert.equal(children.withdraw(id), '/skill:review Check it.', 'taken back while still queued');
+    await until(() => !children.live(id)?.session.getSteeringMessages().length);
+    await children.tell(id, '/skill:review Check it.', 'user');
+    await until(() => reports.length === 1);
+    assert.equal(asked.flat().filter(text => text.includes('REVIEW_SKILL_BODY')).length >= 1, true, 'the agent got the skill');
+    assert.deepEqual(children.history.records.get(id)?.guidance.map(g => g.state), ['delivered']);
+  } finally { await children.close(); removeDir(dir); }
+});
+
+test('messages steered at the same moment each keep their own queued text, and both count as delivered', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'optchat-steer-together-'));
+  reviewSkill(dir);
+  const reports: string[] = [];
+  const { children } = await busyChildren(dir, reports);
+  try {
+    const [id] = await children.spawn([{ task: 'short tool' }], dir);
+    await until(() => !!children.live(id)?.tools.size);
+    await Promise.all([children.tell(id, 'Plain note.'), children.tell(id, '/skill:review Check it.', 'user')]);
+    assert.equal(children.history.records.get(id)?.guidance[0].sent, undefined, 'a plain message is queued as typed');
+    await until(() => reports.length === 1);
+    assert.deepEqual(children.history.records.get(id)?.guidance.map(g => g.state), ['delivered', 'delivered']);
+  } finally { await children.close(); removeDir(dir); }
+});
+
+test('a /skill: message sent to a paused agent counts as delivered once it starts the next turn', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'optchat-prompt-skill-'));
+  reviewSkill(dir);
+  const reports: string[] = [];
+  const { children, asked } = await busyChildren(dir, reports);
+  try {
+    const [id] = await children.spawn([{ task: 'busy' }], dir);
+    await until(() => asked.length === 1);
+    assert.equal(await children.interrupt(id), 'paused');
+    await children.tell(id, '/skill:review Check it.', 'user');
+    await until(() => asked.some(texts => texts.some(text => text.includes('REVIEW_SKILL_BODY'))));
+    await until(() => children.history.records.get(id)?.guidance[0]?.state === 'delivered');
+  } finally { await children.close(); removeDir(dir); }
+});
+
+test('an interrupt continues with a steered /skill: message once, as the skill', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'optchat-interrupt-skill-'));
+  reviewSkill(dir);
+  const reports: string[] = [];
+  const { children, asked } = await busyChildren(dir, reports);
+  try {
+    const [id] = await children.spawn([{ task: 'busy' }], dir);
+    await until(() => asked.length === 1);
+    await children.tell(id, '/skill:review Check it.', 'user');
+    assert.equal(await children.interrupt(id), 'continued');
+    await until(() => reports.length === 1);
+    assert.equal(asked.at(-1)?.filter(text => text.includes('REVIEW_SKILL_BODY')).length, 1, 'once, not also as a requeued message');
+    assert.equal(asked.at(-1)?.some(text => text.includes('/skill:review')), false, 'the skill, not the raw command');
+  } finally { await children.close(); removeDir(dir); }
+});
+
+test('a multi-skill message steered into a running subagent can be withdrawn and counts as delivered once read', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'optchat-steer-multi-skill-'));
+  reviewSkill(dir);
+  mkdirSync(join(dir, '.pi', 'skills', 'design'), { recursive: true });
+  writeFileSync(join(dir, '.pi', 'skills', 'design', 'SKILL.md'), '---\nname: design\ndescription: Designs systems.\n---\nDESIGN_SKILL_BODY\n');
+  const reports: string[] = [];
+  const { children, asked } = await busyChildren(dir, reports);
+  try {
+    const [id] = await children.spawn([{ task: 'short tool' }], dir);
+    await until(() => !!children.live(id)?.tools.size);
+    const msg = 'Use /skill:design and /skill:review here.';
+    await children.tell(id, msg, 'user');
+    assert.equal(children.withdraw(id), msg, 'taken back while still queued');
+    await until(() => !children.live(id)?.session.getSteeringMessages().length);
+    await children.tell(id, msg, 'user');
+    await until(() => reports.length === 1);
+    const allAsked = asked.flat().join('\n');
+    assert.ok(allAsked.includes('DESIGN_SKILL_BODY') && allAsked.includes('REVIEW_SKILL_BODY'), 'the agent got both skills');
+    assert.deepEqual(children.history.records.get(id)?.guidance.map(g => g.state), ['delivered']);
+  } finally { await children.close(); removeDir(dir); }
+});
+
+test('withdrawing a later steer or interrupting never re-expands an already-expanded mid-message /skill: steer', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'optchat-requeue-skill-'));
+  reviewSkill(dir);
+  const reports: string[] = [];
+  const { children, asked } = await busyChildren(dir, reports);
+  try {
+    // 1. Requeue after withdrawing a second message keeps the first steer's single <skill> block intact and withdrawable/deliverable.
+    const [id] = await children.spawn([{ task: 'slow tool' }], dir);
+    await until(() => !!children.live(id)?.tools.size);
+    const first = 'apply /skill:review here';
+    await children.tell(id, first, 'user');
+    await children.tell(id, 'second note', 'user');
+    assert.equal(children.withdraw(id), 'second note');
+    const session = children.live(id)!.session;
+    await until(() => session.getSteeringMessages().length === 1);
+    const requeued = session.getSteeringMessages()[0];
+    assert.equal(requeued.match(/<skill name="review"/g)?.length, 1, 'requeue does not duplicate <skill> blocks');
+    assert.equal(requeued, children.history.records.get(id)?.guidance[0].sent, 'requeued text still matches guidance.sent');
+    // Still withdrawable after requeue!
+    assert.equal(children.withdraw(id), first);
+    await until(() => session.getSteeringMessages().length === 0);
+
+    // 2. Interrupting with a queued mid-message /skill: steer continues once without duplicating <skill> blocks or breaking INTERRUPTED prefix.
+    await children.tell(id, first, 'user');
+    assert.equal(await children.interrupt(id), 'continued');
+    await until(() => reports.length === 1);
+    const lastTurn = asked.at(-1)?.find(t => t.includes('REVIEW_SKILL_BODY')) ?? '';
+    assert.ok(lastTurn.startsWith('Interrupted by the user:\n\n'), 'interrupted prompt keeps INTERRUPTED prefix');
+    assert.equal(lastTurn.match(/<skill name="review"/g)?.length, 1, 'interrupt does not duplicate <skill> blocks');
+    assert.deepEqual(children.history.records.get(id)?.guidance.map(g => g.state), ['delivered']);
+  } finally { await children.close(); removeDir(dir); }
+});
+
+test('an interrupt during a tool call continues with the queued message, not a request the abort cancels', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'optchat-tool-interrupt-'));
+  const reports: string[] = [];
+  const { children } = await busyChildren(dir, reports);
+  try {
+    const [id] = await children.spawn([{ task: 'slow tool' }], dir);
+    await until(() => !!children.live(id)?.tools.size);
+    await children.tell(id, 'Summarize instead.', 'user');
+    assert.equal(await children.interrupt(id), 'continued');
+    await until(() => reports.length === 1);
+    assert.match(reports[0], /Now doing: Interrupted by the user:\n\nSummarize instead\.$/);
+  } finally { await children.close(); removeDir(dir); }
+});
+
+test('an interrupt during a tool call, right after taking a message back, still continues with the rest', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'optchat-tool-withdraw-interrupt-'));
+  const reports: string[] = [];
+  const { children } = await busyChildren(dir, reports);
+  try {
+    const [id] = await children.spawn([{ task: 'slow tool' }], dir);
+    await until(() => !!children.live(id)?.tools.size);
+    for (const text of ['A.', 'B.', 'C.']) await children.tell(id, text, 'user');
+    assert.equal(children.withdraw(id), 'C.'); // Pi's queue is still being rebuilt with A and B.
+    assert.equal(await children.interrupt(id), 'continued');
+    await until(() => reports.length === 1);
+    assert.match(reports[0], /Now doing: Interrupted by the user:\n\nA\.\n\nB\.$/);
+  } finally { await children.close(); removeDir(dir); }
+});
+
+test('an interrupt keeps a child\'s message already waiting in Pi\'s queue', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'optchat-interrupt-report-'));
+  const reports: string[] = [];
+  const { children, asked } = await busyChildren(dir, reports);
+  try {
+    const [id] = await children.spawn([{ task: 'busy' }], dir);
+    await until(() => asked.length === 1);
+    await (children as unknown as { toParent(parent: string, text: string): Promise<boolean> }).toParent(id, '[grandchild] Found it.');
+    await children.tell(id, 'Use the cache.', 'user');
+    assert.equal(await children.interrupt(id), 'continued');
+    await until(() => asked.flat().includes('[grandchild] Found it.'));
+  } finally { await children.close(); removeDir(dir); }
 });
 
 test('an interrupt right after taking a message back delivers each remaining message once', async () => {
@@ -630,14 +1143,14 @@ test('an interrupt right after taking a message back delivers each remaining mes
     await until(() => reports.length === 1);
     assert.match(reports[0], /Now doing: Interrupted by the user:\n\nA\.\n\nB\.$/);
     assert.deepEqual(asked.at(-1)?.filter(text => text.includes('B.')).length, 1, 'B arrives once, not also as steering');
-  } finally { await children.close(); rmSync(dir, { recursive: true, force: true }); }
+  } finally { await children.close(); removeDir(dir); }
 });
 
 test('deleting a running agent stops it and the agents it started, delivers its report, then removes their files for good', async () => {
   const dir = mkdtempSync(join(tmpdir(), 'optchat-delete-'));
   const reports: string[] = [];
   const { children, asked, memory } = await busyChildren(dir, reports);
-  const deleted = () => memory.root.filter(e => e.kind === 'work' && e.text.endsWith('deleted by the user')).map(e => e.text);
+  const deleted = () => memory.root.filter(e => e.kind === 'work' && memory.text(e.i).endsWith('deleted by the user')).map(e => memory.text(e.i));
   try {
     const [boss, done] = await children.spawn([{ task: 'boss' }, { task: 'done' }], dir);
     const [worker] = await children.spawn([{ task: 'worker' }], dir, undefined, boss);
@@ -673,7 +1186,7 @@ test('deleting a running agent stops it and the agents it started, delivers its 
     assert.match(reports.at(-1) ?? '', new RegExp(`^\\[${again}\\] Deleted by the user while it was working`));
     assert.deepEqual(deleted(), [`[${done}] deleted by the user`], 'not logged a second time');
     assert.equal(new RunHistory(join(dir, 'profile')).records.size, 0, 'nothing comes back at the next start');
-  } finally { await children.close(); rmSync(dir, { recursive: true, force: true }); }
+  } finally { await children.close(); removeDir(dir); }
 });
 
 test('deleting a parent while its child is still being deleted finishes both deletes', async () => {
@@ -694,7 +1207,7 @@ test('deleting a parent while its child is still being deleted finishes both del
     release();
     await first;
     assert.equal(children.history.records.size, 0);
-  } finally { await children.close(); rmSync(dir, { recursive: true, force: true }); }
+  } finally { await children.close(); removeDir(dir); }
 });
 
 test('a tell that arrives while an agent is being deleted does not resume it', async () => {
@@ -709,7 +1222,7 @@ test('a tell that arrives while an agent is being deleted does not resume it', a
     await assert.rejects(told, /being deleted/);
     assert.ok(!children.active && !children.history.records.has(id));
     assert.equal(asked.length, 1, 'the run never started another turn');
-  } finally { await children.close(); rmSync(dir, { recursive: true, force: true }); }
+  } finally { await children.close(); removeDir(dir); }
 });
 
 test('with grouped reports, deleting one child of a spawn still lets its siblings report together', async () => {
@@ -726,7 +1239,42 @@ test('with grouped reports, deleting one child of a spawn still lets its sibling
     await until(() => !children.active);
     assert.equal(reports.length, 1);
     assert.match(reports[0], new RegExp(`^\\[${a}\\] .*\\n\\n\\[${b}\\] `, 's'), 'the deleted child\'s stop report is in the batch');
-  } finally { await children.close(); rmSync(dir, { recursive: true, force: true }); }
+  } finally { await children.close(); removeDir(dir); }
+});
+
+test('with grouped reports, pausing a single child queues its note without steering the busy parent', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'optchat-pause-single-'));
+  const { children, asked, memory } = await busyChildren(dir, [], { settings: () => ({ ...nested(), groupReports: true }) });
+  try {
+    const [boss] = await children.spawn([{ task: 'coordinate' }], dir);
+    const [worker] = await children.spawn([{ task: 'work' }], dir, undefined, boss);
+    await until(() => asked.length === 2);
+    const parent = children.live(boss)!;
+    assert.equal(parent.session.isStreaming, true);
+    await children.interrupt(worker);
+    await until(() => children.live(worker)?.info.state === 'paused');
+    assert.deepEqual(parent.session.getSteeringMessages(), []);
+    assert.deepEqual(parent.pendingReports, [`[${worker}] Interrupted by the user; it waits for their next message, so no report until then.`]);
+  } finally { await children.close(); await memory.close(); removeDir(dir); }
+});
+
+test('resuming before a sibling finishes leaves the pause note in the original batch', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'optchat-pause-rejoin-'));
+  const reports: string[] = [];
+  const { children, asked, memory } = await busyChildren(dir, reports, { settings: () => ({ groupReports: true }) });
+  try {
+    const [a, b] = await children.spawn([{ task: 'a' }, { task: 'b' }], dir);
+    await until(() => asked.length === 2);
+    await children.interrupt(a);
+    await until(() => children.live(a)?.info.state === 'paused');
+    await children.tell(a, 'Continue.', 'user');
+    await until(() => reports.length > 0);
+    assert.deepEqual(reports, [`[${a}] Now doing: Continue.`]);
+    await children.stop(b);
+    await until(() => !children.active);
+    assert.equal(reports.length, 2);
+    assert.match(reports[1], new RegExp(`^\\[${a}\\] Interrupted by the user.*\\n\\n\\[${b}\\] Stopped by the user`));
+  } finally { await children.close(); await memory.close(); removeDir(dir); }
 });
 
 test('with grouped reports, a child the user pauses lets its siblings report together, and reports on its own later', async () => {
@@ -760,7 +1308,7 @@ test('with grouped reports, a child the user pauses lets its siblings report tog
     assert.equal(await children.interrupt(x), 'paused');
     await until(() => asked.some(typed => typed.at(-1)?.startsWith(`[${x}] Interrupted by the user`)));
     assert.match(asked.at(-1)!.at(-1)!, new RegExp(`^\\[${x}\\] Interrupted by the user.*\\n\\n\\[${y}\\] Now doing: `, 's'));
-  } finally { await children.close(); rmSync(dir, { recursive: true, force: true }); }
+  } finally { await children.close(); removeDir(dir); }
 });
 
 test('a connected run whose handoff has not been delivered is kept', async () => {
@@ -771,15 +1319,18 @@ test('a connected run whose handoff has not been delivered is kept', async () =>
       state: 'interrupted', connected: true, handoff: { reason: 'disconnected' }, guidance: [] });
     await assert.rejects(children.remove('window'), /handoff has not reached the main agent/);
     assert.ok(existsSync(join(dir, 'profile', 'runs', 'window.optchat.json')));
-  } finally { await children.close(); rmSync(dir, { recursive: true, force: true }); }
+  } finally { await children.close(); removeDir(dir); }
 });
 
-async function quickChildren(dir: string, memory = new Memory(join(dir, 'profile'), async input => input.source.slice(0, 100), () => {})) {
+/** Children whose model answers at once; `asked` gets each request's model and thinking level. */
+async function quickChildren(dir: string, memory = new Memory(join(dir, 'profile'), async input => input.source.slice(0, 100), () => {}), asked: string[] = []) {
   const runtime = await ModelRuntime.create({ authPath: join(dir, 'auth.json'), modelsPath: null, modelsStorePath: join(dir, 'models-cache.json'), refreshOnCreate: false });
   runtime.registerProvider('optchat-test', {
     baseUrl: 'https://invalid.local', apiKey: 'synthetic', api: 'openai-completions',
-    models: [{ id: 'child', name: 'Synthetic child', reasoning: false, input: ['text'], cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 }, contextWindow: 100000, maxTokens: 1000 }],
-    streamSimple: model => {
+    models: [{ id: 'child', name: 'Synthetic child', reasoning: false, input: ['text'], cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 }, contextWindow: 100000, maxTokens: 1000 },
+      { id: 'deep', name: 'Synthetic reasoning child', reasoning: true, input: ['text'], cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 }, contextWindow: 100000, maxTokens: 1000 }],
+    streamSimple: (model, _context, options) => {
+      asked.push(`${model.id} ${options?.reasoning ?? 'off'}`);
       const stream = createAssistantMessageEventStream();
       const message: AssistantMessage = { role: 'assistant', content: [{ type: 'text', text: 'done' }], api: model.api, model: model.id, provider: model.provider, stopReason: 'stop', timestamp: Date.now(), usage: emptyUsage() };
       queueMicrotask(() => { stream.push({ type: 'done', reason: 'stop', message }); stream.end(); });
@@ -789,6 +1340,68 @@ async function quickChildren(dir: string, memory = new Memory(join(dir, 'profile
   return new Children(memory, new ModelRegistry(runtime), () => ({ provider: 'optchat-test', model: 'child', thinking: 'minimal' }), () => '',
     async () => {}, () => {}, join(dir, 'profile'), { settings: nested, createSession: options => createAgentSession({ ...options, modelRuntime: runtime }) });
 }
+
+test('a task may name its own model and thinking level, kept when tell resumes it; a model Pi does not know starts no child, and models() lists the known ones', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'optchat-task-model-')), asked: string[] = [];
+  const children = await quickChildren(dir, undefined, asked);
+  try {
+    // The profile's choice is optchat-test/child at minimal, which that model can't take: it runs with thinking off.
+    const [plain, deep, model] = await children.spawn([{ task: 'plain' }, { task: 'deep', model: 'optchat-test/deep', thinking: 'high' }, { task: 'model only', model: 'optchat-test/deep' }], dir);
+    await until(() => !children.active);
+    const runs = [plain, deep, model].map(id => children.history.records.get(id)!);
+    assert.deepEqual(runs.map(run => `${run.model} ${run.thinking}`), ['optchat-test/child off', 'optchat-test/deep high', 'optchat-test/deep minimal']);
+    assert.deepEqual(asked.toSorted(), ['child off', 'deep high', 'deep minimal']);
+    await children.tell(deep, 'Once more.');
+    await until(() => !children.active);
+    assert.equal(asked.at(-1), 'deep high', 'the resumed child keeps its own model and level');
+    await assert.rejects(children.spawn([{ task: 'fine' }, { task: 'typo', model: 'optchat-test/dep' }], dir),
+      /Subagent model unavailable: optchat-test\/dep\. Models you can use: optchat-test\/child, optchat-test\/deep\./);
+    assert.equal(children.history.records.size, 3, 'the refused spawn started none of its tasks');
+    assert.equal(children.models(), 'optchat-test/child  (subagent default, thinking minimal)\noptchat-test/deep', 'models() is what a task may name, with the profile\'s choice marked');
+    assert.equal(children.models('optchat-test'), children.models());
+    assert.throws(() => children.models('nope'), /No models for provider nope\. Providers: optchat-test\./);
+  } finally { await children.close(); removeDir(dir); }
+});
+
+test('on Anthropic, siblings on the first one\'s model hold their first request until it starts answering, so they read its cache entry; a stop ends the wait', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'optchat-siblings-')), asked: string[] = [];
+  let answer = () => {};
+  const runtime = await ModelRuntime.create({ authPath: join(dir, 'auth.json'), modelsPath: null, modelsStorePath: join(dir, 'models-cache.json'), refreshOnCreate: false });
+  const model = (id: string) => ({ id, name: id, reasoning: false, input: ['text' as const], cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 }, contextWindow: 100000, maxTokens: 1000 });
+  runtime.registerProvider('optchat-test', {
+    baseUrl: 'https://invalid.local', apiKey: 'synthetic', api: 'anthropic-messages', models: [model('child'), model('other')],
+    streamSimple: (model, context, options) => {
+      const task = textContent(context.messages.find(m => m.role === 'user')?.content).split('Your task:\n').at(-1) ?? '';
+      const stream = createAssistantMessageEventStream();
+      const message: AssistantMessage = { role: 'assistant', content: [{ type: 'text', text: 'done' }], api: model.api, model: model.id, provider: model.provider, stopReason: 'stop', timestamp: Date.now(), usage: emptyUsage() };
+      void (async () => {
+        // As Pi's Anthropic provider does: the request goes out once the payload hooks return.
+        await options?.onPayload?.({ messages: [] }, model);
+        if (options?.signal?.aborted) { message.stopReason = 'aborted'; stream.push({ type: 'error', reason: 'aborted', error: message }); stream.end(); return; }
+        asked.push(task);
+        if (task === 'first') await new Promise<void>(resolve => { answer = resolve; });
+        stream.push({ type: 'start', partial: message });
+        stream.push({ type: 'text_delta', contentIndex: 0, delta: 'done', partial: message });
+        stream.push({ type: 'done', reason: 'stop', message }); stream.end();
+      })();
+      return stream;
+    },
+  });
+  const children = new Children(new Memory(join(dir, 'profile'), async input => input.source.slice(0, 100), () => {}), new ModelRegistry(runtime),
+    () => ({ provider: 'optchat-test', model: 'child', thinking: 'off' }), () => '', async () => {}, () => {}, join(dir, 'profile'),
+    { createSession: options => createAgentSession({ ...options, modelRuntime: runtime }) });
+  try {
+    const [, , third] = await children.spawn([{ task: 'first' }, { task: 'second' }, { task: 'third' }, { task: 'own model', model: 'optchat-test/other' }], dir);
+    await until(() => asked.length >= 2);
+    await new Promise(r => setTimeout(r, 100));
+    assert.deepEqual(asked.toSorted(), ['first', 'own model'], 'a sibling on another model sends a different prefix and starts at once');
+    await children.stop(third);
+    await until(() => children.history.records.get(third)?.state === 'stopped');
+    answer();
+    await until(() => !children.active);
+    assert.deepEqual(asked.toSorted(), ['first', 'own model', 'second'], 'the stopped sibling never sent its request');
+  } finally { answer(); await children.close(); removeDir(dir); }
+});
 
 test('close() does not wait for a spawn that is still waiting for memory to be summarized', async () => {
   const dir = mkdtempSync(join(tmpdir(), 'optchat-close-settling-'));
@@ -803,7 +1416,7 @@ test('close() does not wait for a spawn that is still waiting for memory to be s
     assert.ok(closed, 'close() is still waiting for the spawn');
     await memory.close();
     await refused;
-  } finally { await memory.close(); await children.close(); rmSync(dir, { recursive: true, force: true }); }
+  } finally { await memory.close(); await children.close(); removeDir(dir); }
 });
 
 test('a task cwd may start with ~ or be relative to the spawning agent; a missing one is refused', async () => {
@@ -822,7 +1435,7 @@ test('a task cwd may start with ~ or be relative to the spawning agent; a missin
     await until(() => !children.active);
   } finally {
     for (const [name, value] of Object.entries(saved)) { if (value === undefined) delete process.env[name]; else process.env[name] = value; }
-    await children.close(); rmSync(dir, { recursive: true, force: true });
+    await children.close(); removeDir(dir);
   }
 });
 
@@ -838,8 +1451,8 @@ test('a broken package.json above an installed extension does not block spawning
     assert.ok(children.live(id)?.session.getAllTools().some(t => t.name === 'installed_web'));
     await until(() => !children.active);
   } finally {
-    await children.close(); rmSync(dir, { recursive: true, force: true });
-    rmSync(join(agentDir, 'package.json'), { force: true }); rmSync(join(agentDir, 'extensions'), { recursive: true, force: true });
+    await children.close(); removeDir(dir);
+    rmSync(join(agentDir, 'package.json'), { force: true }); removeDir(join(agentDir, 'extensions'));
   }
 });
 
@@ -847,4 +1460,174 @@ test('a ~\\ task cwd is the home directory on Windows only', () => {
   assert.equal(taskDirectory('/base', '~\\project', true), resolve('/base', `${homedir()}\\project`));
   assert.equal(taskDirectory('/base', '~\\project', false), resolve('/base', '~\\project'), 'a POSIX backslash is a literal character');
   assert.equal(taskDirectory('/base', '~/project', false), join(homedir(), 'project'));
+});
+
+test('Main sees idle terminal windows and live RPC registrations separately from their children', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'optchat-open-windows-'));
+  const { children, asked } = await busyChildren(dir, []);
+  try {
+    const [terminal] = await children.spawn([{ task: 'talk' }], dir, undefined, undefined, true);
+    await until(() => asked.length === 1);
+    await children.interrupt(terminal);
+    const id = 'remote01';
+    await children.adopt({ id, task: 'talk', cwd: dir, model: 'optchat-test/child', thinking: 'minimal', pid: process.pid });
+    assert.deepEqual(children.openWindows.map(w => w.id), [terminal], 'a saved registration is not a live socket');
+    const disconnect = children.connectWindow(id, () => true);
+    const [child] = await children.spawn([{ task: 'work' }], dir, undefined, id);
+    await until(() => asked.length === 2);
+    children.saveWindowTitle(children.history.records.get(id)!, 'New title', 'regenerate');
+    assert.deepEqual(children.working.map(run => run.id), [child]);
+    assert.deepEqual(children.openWindows.map(w => w.title ?? w.task), ['talk', 'New title']);
+    disconnect();
+    assert.deepEqual(children.openWindows.map(w => w.id), [terminal]);
+    children.connectWindow(id, () => true);
+    children.markCompleting(id);
+    assert.deepEqual(children.openWindows.map(w => w.id), [terminal]);
+  } finally { await children.close(); removeDir(dir); }
+});
+
+test('a connected window starts subagents as the main chat does: at Subagent levels 1 they start none of their own, at 2 they do', async () => {
+  for (const subagentLevels of [1, 2]) {
+    const dir = mkdtempSync(join(tmpdir(), 'optchat-window-levels-'));
+    const { children } = await busyChildren(dir, [], { settings: () => ({ subagentLevels, maxAgents: 8 }) });
+    try {
+      const [inOwner] = await children.spawn([{ task: 'talk' }], dir, undefined, undefined, true);
+      await children.adopt({ id: 'remote01', task: 'talk', cwd: dir, model: 'optchat-test/child', thinking: 'minimal', pid: process.pid }, { announce: false });
+      children.connectWindow('remote01', () => true);
+      for (const window of [inOwner, 'remote01']) {
+        const [child] = await children.spawn([{ task: 'work' }], dir, undefined, window);
+        const deeper = children.spawn([{ task: 'deeper' }], dir, undefined, child);
+        if (subagentLevels === 1) await assert.rejects(deeper, /Delegation depth limit reached/, `${window}'s child`);
+        else assert.equal((await deeper).length, 1);
+      }
+    } finally { await children.close(); removeDir(dir); }
+  }
+});
+
+test('a window\'s subagents that a Pi restart cut off are named to it when it registers again, or to the main chat once it has ended', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'optchat-window-cut-'));
+  const reports: string[] = [];
+  const { children } = await busyChildren(dir, reports);
+  try {
+    const window = (id: string) => children.adopt({ id, task: 'talk', cwd: dir, model: 'optchat-test/child', thinking: 'minimal', pid: process.pid }, { announce: false });
+    await window('back0001'); await window('gone0001'); await window('done0001');
+    await children.endRemote('done0001', 'complete', { text: 'Handoff.' }); // It ended before Pi restarted.
+    reports.length = 0;
+    for (const [id, parentId] of [['aaaa0001', 'back0001'], ['bbbb0001', 'gone0001'], ['cccc0001', 'done0001']])
+      children.history.save({ id, task: 'work', cwd: dir, model: 'optchat-test/child', thinking: 'minimal', parentSession: '', parentId, depth: 1, started: 1, ended: 2, state: 'interrupted', cutOff: true, guidance: [] });
+    await children.resumeCutOff();
+    assert.equal(reports.length, 1, 'only the ended window\'s child is named now');
+    assert.match(reports[0], /not resumed because their parent agent is not running: cccc0001 \(under done0001\)/);
+    const told: string[] = [];
+    children.connectWindow('back0001', text => { told.push(text); return true; });
+    await until(() => told.length === 1);
+    assert.match(told[0], /subagents aaaa0001 were working, so they stopped\. tell resumes one/);
+    assert.equal(children.history.records.get('aaaa0001')?.cutOff, true, 'cut off until the window resumes it, so its own cut-off agents stay named to it');
+    await children.endRemote('gone0001', 'disconnected');
+    assert.match(reports.at(-1) ?? '', /Transferred to Main.*bbbb0001 \(cut off; tell resumes it\)/);
+    assert.equal(children.history.records.get('bbbb0001')?.cutOff, true);
+  } finally { await children.close(); removeDir(dir); }
+});
+
+test('Main can continue a paused window agent and adopt another with its subtree intact', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'optchat-inherit-'));
+  const { children, asked, memory } = await busyChildren(dir, []);
+  try {
+    const window = { id: 'window01', task: 'talk', cwd: dir, model: 'optchat-test/child', thinking: 'minimal', pid: process.pid };
+    await children.adopt(window);
+    const disconnect = children.connectWindow(window.id, () => true);
+    const [paused, root] = await children.spawn([{ task: 'pause' }, { task: 'manage' }], dir, undefined, window.id);
+    const [leaf] = await children.spawn([{ task: 'nested' }], dir, undefined, root);
+    await until(() => asked.length === 3);
+    assert.equal(await children.interrupt(paused), 'paused');
+    disconnect();
+    await children.adopt({ ...window, completing: true }); // Re-registration during /complete.
+    await children.endRemote(window.id, 'complete', { text: 'handoff' });
+    assert.equal(children.live(root)!.info.depth, 1);
+    assert.equal(children.live(leaf)!.info.parentId, root);
+    assert.equal(children.live(leaf)!.info.depth, 2);
+    await assert.rejects(children.guide(window.id, paused, 'too late'), /own children/);
+    await children.tell(paused, 'carry on');
+    await until(() => !children.live(paused));
+    assert.match(await children.tell(paused, 'one more'), /resumed/);
+    const boss = await coordinate(children, dir, [root]);
+    assert.equal(children.live(root)!.info.parentId, boss);
+    assert.equal(children.live(leaf)!.info.depth, 3);
+    await until(() => children.live(boss)?.session.isStreaming === true);
+  } finally { await children.close(); await memory.close(); removeDir(dir); }
+});
+
+test('a terminal window manages a paused worker and a nested subtree, returning surviving work to Main', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'optchat-terminal-handover-'));
+  const reports: string[] = [];
+  const { children, memory, asked } = await busyChildren(dir, reports, { settings: () => ({ ...nested(), groupReports: true }) });
+  try {
+    const [window] = await children.spawn([{ task: 'assistant' }], dir, undefined, undefined, true);
+    const [paused, root, finished] = await children.spawn([{ task: 'pause' }, { task: 'root' }, { task: 'done' }], dir);
+    const [child] = await children.spawn([{ task: 'child' }], dir, undefined, root);
+    await until(() => asked.length === 5);
+    await children.stop(finished);
+    await until(() => !children.live(finished));
+    await children.interrupt(paused);
+    await children.interrupt(window);
+    await children.handover(window, 'Review together.', [root, paused, finished]);
+    assert.ok(!reports.some(text => text.includes(`[${paused}] Interrupted`)));
+    await until(() => asked.some(turn => turn.some(text => text.includes('Review together.'))));
+    const note = children.live(window)!.info.guidance[0].text;
+    assert.match(note, new RegExp(`You now manage ${root}.*You now manage ${paused}.*paused.*${finished}.*Already finished`, 's'));
+    assert.equal(children.history.records.get(finished)?.parentId, window);
+    assert.equal(children.live(root)?.info.depth, 1);
+    assert.equal(children.live(child)?.info.depth, 2);
+    await children.guide(window, paused, 'continue');
+    await until(() => children.live(paused) === undefined && asked.some(turn => turn.some(text => text.startsWith(`[${paused}]`))));
+    assert.ok(!reports.some(text => text.includes('Now doing: continue')));
+    await children.finish(window, 'complete');
+    assert.equal(children.live(root)?.info.inheritedFrom, window);
+    assert.equal(children.live(child)?.info.parentId, root);
+    await assert.rejects(children.guide(window, root, 'late'), /own children/);
+    await assert.rejects(children.handover(window, 'late', [root]), /open connected window/);
+  } finally { await children.close(); await memory.close(); removeDir(dir); }
+});
+
+test('a window handover validates the whole tree and rolls back metadata and grouping on failed save or delivery', async t => {
+  const dir = mkdtempSync(join(tmpdir(), 'optchat-window-rollback-'));
+  let levels = 2;
+  const { children, memory } = await busyChildren(dir, [], { settings: () => ({ ...nested(), subagentLevels: levels, groupReports: true }) });
+  try {
+    const id = 'window01';
+    await children.adopt({ id, task: 'talk', cwd: dir, model: 'optchat-test/child', thinking: 'minimal', pid: process.pid }, { announce: false });
+    const [first, second] = await children.spawn([{ task: 'first' }, { task: 'second' }], dir);
+    const [child] = await children.spawn([{ task: 'nested' }], dir, undefined, second);
+    const batch = children.live(first)!.batch, move = () => children.handover(id, 'take over', [first, second]);
+    await assert.rejects(children.handover(first, 'no', [second]), /open connected window/);
+    await assert.rejects(move(), /not connected/);
+    children.connectWindow(id, () => true, { receives: false });
+    await assert.rejects(move(), /older pi-optchat/);
+    children.connectWindow(id, () => false);
+    await assert.rejects(move(), /not connected/);
+    const inbox: string[] = [];
+    children.connectWindow(id, text => { inbox.push(text); return true; });
+    levels = 1;
+    await assert.rejects(move(), /at least 2 subagent levels/);
+    levels = 2;
+    const save = children.history.save.bind(children.history);
+    const fault = t.mock.method(children.history, 'save', (run: Parameters<typeof save>[0]) => {
+      if (run.id === second && run.parentId) throw new Error('write failed');
+      save(run);
+    });
+    await assert.rejects(move(), /write failed/);
+    fault.mock.restore();
+    assert.deepEqual(inbox, []);
+    assert.equal(children.live(first)?.batch, batch);
+    assert.equal(children.live(second)?.batch, batch);
+    assert.equal(children.live(first)?.info.parentId, undefined);
+    assert.equal(children.live(second)?.info.parentId, undefined);
+    assert.equal(children.live(child)?.info.parentId, second);
+    await children.handover(id, 'just one', [second]);
+    await assert.rejects(children.handover(id, 'again', [child]), /own descendants/);
+    await assert.rejects(children.handover(id, 'self', [id]), /Cannot adopt connected window/);
+    children.markCompleting(id);
+    await assert.rejects(move(), /finishing/);
+    assert.equal(children.live(second)?.info.inheritedFrom, id);
+  } finally { await children.close(); await memory.close(); removeDir(dir); }
 });

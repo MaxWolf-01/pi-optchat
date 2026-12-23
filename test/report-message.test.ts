@@ -1,17 +1,19 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdtempSync, readdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
-import { createAssistantMessageEventStream, type AssistantMessage, type Context } from '@earendil-works/pi-ai';
+import { createAssistantMessageEventStream, getCurrentSystemPrompt, type AssistantMessage, type Context } from '@earendil-works/pi-ai';
 import { createAgentSession, CustomMessageComponent, DefaultResourceLoader, initTheme, ModelRuntime, SessionManager, SettingsManager,
   UserMessageComponent, type ExtensionAPI, type MessageRenderer } from '@earendil-works/pi-coding-agent';
 import optchat from '../src/index.ts';
+import { readMemory } from '../src/memory.ts';
 import { createProfile, loadConfig, profilePath, saveConfig } from '../src/profiles.ts';
 import { registerReportRenderer, reportParts } from '../src/report-message.ts';
 import { REPORT_TYPE, textContent, withoutFullChat } from '../src/transcript.ts';
-import { COMPACT } from '../src/prompts.ts';
+import { COMPACT } from '../src/core/prompts.ts';
 import { emptyUsage } from '../src/usage.ts';
+import { removeDir } from './support.ts';
 
 initTheme('dark', false);
 const plain = (lines: readonly string[]) => lines.join('\n').replace(/\x1b\[[0-9;:]*[A-Za-z]|\x1b[\]_][^\x07\x1b]*(\x07|\x1b\\)/g, '');
@@ -21,6 +23,9 @@ test('subagent messages render as a dark labelled box, never in the user-message
   assert.deepEqual(reportParts('[8964a512] Message from subagent (still running): step 1 done'), { label: 'subagent 8964a512 · still running', body: 'step 1 done' });
   assert.deepEqual(reportParts('[8964a512] All done.'), { label: 'subagent 8964a512 · report', body: 'All done.' });
   assert.deepEqual(reportParts('[8964a512] Connected agent message: hi'), { label: 'subagent 8964a512 · connected window', body: 'hi' });
+  assert.deepEqual(reportParts('[Main agent guidance]\nSkip staging.'), { label: 'main agent', body: 'Skip staging.' });
+  assert.deepEqual(reportParts('[8964a512 · Fix steering bug] All done.'), { label: 'subagent 8964a512 · Fix steering bug · report', body: 'All done.' });
+  assert.deepEqual(reportParts('[8964a512 · Check CI] Message from subagent (still running): green'), { label: 'subagent 8964a512 · Check CI · still running', body: 'green' });
   assert.deepEqual(reportParts('no id'), { label: 'subagent', body: 'no id' });
   assert.deepEqual(reportParts('[8964a512] One.\n\n[0f6d1168] Two.', 2), { label: '2 subagent reports', body: '[8964a512] One.\n\n[0f6d1168] Two.' });
   // One report quoting a child's is still one report: the count comes with the message, not from its text.
@@ -41,7 +46,7 @@ test('subagent messages render as a dark labelled box, never in the user-message
   for (const bg of userBg) assert.ok(!reportBg.has(bg), 'the report must not use the user-message background');
 });
 
-test('a report reaches an idle or busy main agent as a user message to the model, as work in memory, with the same system prompt', async () => {
+test('a report reaches an idle or busy main agent as a user message to the model, as work in memory, with the same system prompt', async t => {
   const dir = mkdtempSync(join(tmpdir(), 'optchat-report-'));
   const oldHome = process.env.OPTCHAT_HOME;
   process.env.OPTCHAT_HOME = dir;
@@ -66,7 +71,7 @@ test('a report reaches an idle or busy main agent as a user message to the model
         const text = textContent(context.messages.at(-1)?.content);
         if (!compression) {
           const snapshot = structuredClone(context);
-          systems.push(textContent(snapshot.messages.find(m => m.role === 'system')?.content));
+          systems.push(getCurrentSystemPrompt(snapshot.messages));
           snapshot.messages = snapshot.messages.filter(m => m.role !== 'system');
           captured.push(snapshot);
         }
@@ -89,12 +94,19 @@ test('a report reaches an idle or busy main agent as a user message to the model
     manager.appendCustomEntry('optchat.profile', { name: 'fixture' });
     session = (await createAgentSession({ modelRuntime: runtime, model: runtime.getModel('fixture', 'fixture'),
       resourceLoader: loader, settingsManager, sessionManager: manager, tools: ['zoom', 'date'] })).session;
+    // Hold a quiet report back from Pi's next turn. Typing the same text must not acknowledge it.
+    const journal = join(profilePath('fixture'), 'pending-reports.json');
+    const pending = [{ text: 'Start a subagent.', quiet: true }];
+    writeFileSync(journal, JSON.stringify(pending));
+    const hold = t.mock.method(session, 'sendCustomMessage', async () => {});
     const errors: string[] = [];
     await session.bindExtensions({ onError: error => errors.push(error.error) });
+    hold.mock.restore();
     const report = (text: string) => session!.sendCustomMessage({ customType: REPORT_TYPE, content: text, display: true }, { triggerTurn: true, deliverAs: 'steer' });
 
     await session.prompt('Start a subagent.');
-    // Idle: Pi runs the report without before_agent_start, so OptChat must start the run itself.
+    assert.deepEqual(JSON.parse(readFileSync(journal, 'utf8')), pending);
+    // Idle: the report starts its own run.
     await report('[8964a512] Message from subagent (still running): step 1 done');
     await session.agent.waitForIdle();
     const idle = captured.at(-1)!.messages;
@@ -130,11 +142,11 @@ test('a report reaches an idle or busy main agent as a user message to the model
   } finally {
     if (session) { await session.extensionRunner.emit({ type: 'session_shutdown', reason: 'quit' }); session.dispose(); }
     if (oldHome === undefined) delete process.env.OPTCHAT_HOME; else process.env.OPTCHAT_HOME = oldHome;
-    rmSync(dir, { recursive: true, force: true });
+    removeDir(dir);
   }
 });
 
-test('reports a crash held back with unfinished siblings are delivered at the next start', async () => {
+test('a restart delivers a partial batch and both same-text events with distinct receipts', async () => {
   const dir = mkdtempSync(join(tmpdir(), 'optchat-held-'));
   const oldHome = process.env.OPTCHAT_HOME;
   process.env.OPTCHAT_HOME = dir;
@@ -145,13 +157,16 @@ test('reports a crash held back with unfinished siblings are delivered at the ne
     const profile = profilePath('fixture');
     saveConfig(profile, { ...loadConfig(profile), compactor: { provider: 'fixture', model: 'fixture', thinking: 'off' } });
     // Pi died after one child of a two-child spawn finished: its report was journaled, held for its sibling.
-    writeFileSync(join(profile, 'pending-reports.json'), JSON.stringify([{ text: '[8964a512] a done', count: 1, batch: '8964a512' }]));
+    writeFileSync(join(profile, 'pending-reports.json'), JSON.stringify([
+      { text: '[8964a512] a done', count: 1, batch: '8964a512' },
+      { text: 'Progress', id: 'one', quiet: true }, { text: 'Progress', id: 'two', quiet: true },
+    ]));
     const runtime = await ModelRuntime.create({ authPath: join(dir, 'auth.json'), modelsPath: null, modelsStorePath: join(dir, 'models-cache.json'), refreshOnCreate: false });
     runtime.registerProvider('fixture', {
       baseUrl: 'https://invalid.local', apiKey: 'synthetic', api: 'openai-completions',
       models: [{ id: 'fixture', name: 'Fixture', reasoning: false, input: ['text'], cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 }, contextWindow: 100000, maxTokens: 1000 }],
       streamSimple(model, context) {
-        if (!context.messages.some(m => m.role === 'system' && m.content === COMPACT)) asked.push(textContent(context.messages.at(-1)?.content));
+        if (!context.messages.some(m => m.role === 'system' && m.content === COMPACT)) asked.push(...context.messages.flatMap(m => m.role === 'user' ? [textContent(m.content)] : []));
         const reply: AssistantMessage = { role: 'assistant', content: [{ type: 'text', text: 'ok' }], timestamp: Date.now(), stopReason: 'stop', api: model.api, provider: model.provider, model: model.id, usage: emptyUsage() };
         const stream = createAssistantMessageEventStream();
         queueMicrotask(() => { stream.push({ type: 'done', reason: 'stop', message: reply }); stream.end(); });
@@ -173,12 +188,16 @@ test('reports a crash held back with unfinished siblings are delivered at the ne
       await new Promise(r => setTimeout(r, 10));
     }
     await session.agent.waitForIdle();
+    assert.equal(asked.filter(text => text.endsWith('Progress')).length, 2);
+    const memory = await readMemory(profile);
+    const progress = memory.entries().filter(e => e.kind === 'work' && e.text === 'Progress');
+    assert.deepEqual(progress.map(e => e.receipt), ['report:id:one', 'report:id:two']);
     assert.deepEqual(JSON.parse(readFileSync(join(profile, 'pending-reports.json'), 'utf8')), [], 'logged to memory, it leaves the journal');
     assert.deepEqual(errors, []);
   } finally {
     if (session) { await session.extensionRunner.emit({ type: 'session_shutdown', reason: 'quit' }); session.dispose(); }
     if (oldHome === undefined) delete process.env.OPTCHAT_HOME; else process.env.OPTCHAT_HOME = oldHome;
-    rmSync(dir, { recursive: true, force: true });
+    removeDir(dir);
   }
 });
 
@@ -287,6 +306,6 @@ test('a report steered into a running turn reaches the main agent once, even whe
     if (session) { await session.extensionRunner.emit({ type: 'session_shutdown', reason: 'quit' }); session.dispose(); }
     if (oldHome === undefined) delete process.env.OPTCHAT_HOME; else process.env.OPTCHAT_HOME = oldHome;
     if (oldAgent === undefined) delete process.env.PI_CODING_AGENT_DIR; else process.env.PI_CODING_AGENT_DIR = oldAgent;
-    rmSync(dir, { recursive: true, force: true });
+    removeDir(dir);
   }
 });

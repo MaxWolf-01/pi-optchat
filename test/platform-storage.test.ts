@@ -8,6 +8,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { atomicWrite } from '../src/store.ts';
 import { lockProfile, ProfileBusyError } from '../src/profiles.ts';
+import { removeDir } from './support.ts';
 
 test('a failed file flush preserves the previous state and a subsequent write recovers', () => {
   const dir = mkdtempSync(join(tmpdir(), 'oc-flush-'));
@@ -22,7 +23,23 @@ test('a failed file flush preserves the previous state and a subsequent write re
     atomicWrite(file, 'recovered');
     assert.equal(readFileSync(file, 'utf8'), 'recovered');
     assert.deepEqual(readdirSync(dir), ['state.json']);
-  } finally { mock.restoreAll(); syncBuiltinESMExports(); rmSync(dir, { recursive: true, force: true }); }
+  } finally { mock.restoreAll(); syncBuiltinESMExports(); removeDir(dir); }
+});
+
+test('on Windows a write waits out another process that briefly holds the file open, as a virus scan does', { skip: process.platform !== 'win32' && 'Windows only', timeout: 20_000 }, async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'oc-held-'));
+  const file = join(dir, 'state.json');
+  atomicWrite(file, 'previous');
+  // Opened without sharing, so Windows refuses to replace the file until it closes.
+  const script = `const fs = require('node:fs'); const fd = fs.openSync(process.argv[1], fs.constants.O_RDONLY | fs.constants.UV_FS_O_EXLOCK);
+    process.send('held'); setTimeout(() => { fs.closeSync(fd); process.disconnect(); }, 300);`;
+  const child = spawn(process.execPath, ['-e', script, file], { stdio: ['ignore', 'ignore', 'inherit', 'ipc'] });
+  try {
+    await once(child, 'message');
+    atomicWrite(file, 'replacement');
+    assert.equal(readFileSync(file, 'utf8'), 'replacement');
+    assert.deepEqual(readdirSync(dir), ['state.json']);
+  } finally { child.kill(); removeDir(dir); }
 });
 
 test('a profile lock is released by the OS when its owning process is killed', { timeout: 20_000 }, async () => {
@@ -51,6 +68,6 @@ test('a profile lock is released by the OS when its owning process is killed', {
     clearTimeout(timeout);
     // `exit` rejects if the child failed to spawn; cleanup below must still run.
     if (!exited) { child.kill('SIGKILL'); await exit.catch(() => {}); }
-    await unlock?.(); rmSync(dir, { recursive: true, force: true });
+    await unlock?.(); removeDir(dir);
   }
 });

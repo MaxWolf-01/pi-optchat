@@ -1,19 +1,20 @@
 import { after, test } from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, readdirSync, readFileSync, symlinkSync, writeFileSync } from 'node:fs';
 import { createConnection } from 'node:net';
 import { basename, join } from 'node:path';
 import { tmpdir } from 'node:os';
-import { createAgentSession, DefaultResourceLoader, ModelRuntime, SessionManager, SettingsManager, type ExtensionUIContext } from '@earendil-works/pi-coding-agent';
+import { createAgentSession, DefaultResourceLoader, ModelRuntime, SessionManager, SettingsManager, type ExtensionUIContext, type SessionStartEvent } from '@earendil-works/pi-coding-agent';
 import optchat from '../src/index.ts';
 import { Memory } from '../src/memory.ts';
 import { checkSocketPath, createProfile, isWindows, loadConfig, lockProfile, profilePath, profileSocket, saveConfig, SOCKET_PATH_LIMIT } from '../src/profiles.ts';
+import { removeDir } from './support.ts';
 
 const agentDir = process.env.PI_CODING_AGENT_DIR = mkdtempSync(join(tmpdir(), 'optchat-agent-'));
-after(() => rmSync(agentDir, { recursive: true, force: true }));
+after(() => removeDir(agentDir));
 const sleep = (ms: number) => new Promise(resolve => setTimeout(resolve, ms));
 
-async function start(dir: string, ui: Partial<ExtensionUIContext>, bound?: string, talked = false) {
+async function start(dir: string, ui: Partial<ExtensionUIContext>, bound?: string, talked = false, sessionStartEvent?: SessionStartEvent) {
   const runtime = await ModelRuntime.create({ authPath: join(dir, 'auth.json'), modelsPath: null,
     modelsStorePath: join(dir, 'models-cache.json'), refreshOnCreate: false });
   runtime.registerProvider('fixture', {
@@ -29,7 +30,7 @@ async function start(dir: string, ui: Partial<ExtensionUIContext>, bound?: strin
   if (bound) manager.appendCustomEntry('optchat.profile', { name: bound });
   if (talked) manager.appendMessage({ role: 'user', content: 'earlier turn', timestamp: Date.now() });
   const { session } = await createAgentSession({ modelRuntime: runtime, model: runtime.getModel('fixture', 'fixture'),
-    resourceLoader: loader, settingsManager, sessionManager: manager, tools: ['zoom'] });
+    resourceLoader: loader, settingsManager, sessionManager: manager, sessionStartEvent, tools: ['zoom'] });
   const titles: string[] = [], errors: string[] = [];
   const uiContext: ExtensionUIContext = { ...session.extensionRunner.getUIContext(), setTitle: t => { titles.push(t); },
     notify: (text, type) => { if (type === 'error') errors.push(text); }, ...ui };
@@ -37,11 +38,13 @@ async function start(dir: string, ui: Partial<ExtensionUIContext>, bound?: strin
   return { session, titles, errors, manager };
 }
 
+type Session = Awaited<ReturnType<typeof start>>['session'];
+
 test('a busy profile offers to connect or pick another profile, and picking another opens it', async () => {
   const dir = mkdtempSync(join(tmpdir(), 'optchat-busy-'));
   const oldHome = process.env.OPTCHAT_HOME;
   process.env.OPTCHAT_HOME = join(dir, 'home');
-  const sessions: Awaited<ReturnType<typeof start>>['session'][] = [];
+  const sessions: Session[] = [];
   let unlock: (() => Promise<void>) | undefined;
   try {
     for (const name of ['busy', 'other', 'third']) {
@@ -83,7 +86,38 @@ test('a busy profile offers to connect or pick another profile, and picking anot
     for (const session of sessions) { await session.extensionRunner.emit({ type: 'session_shutdown', reason: 'quit' }); session.dispose(); }
     await unlock?.(); await sleep(50);
     if (oldHome === undefined) delete process.env.OPTCHAT_HOME; else process.env.OPTCHAT_HOME = oldHome;
-    rmSync(dir, { recursive: true, force: true });
+    removeDir(dir);
+  }
+});
+
+test('a connected window whose original window closed can leave: /new, /resume, /fork and /optchat profile work again', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'optchat-left-'));
+  const oldHome = process.env.OPTCHAT_HOME;
+  process.env.OPTCHAT_HOME = join(dir, 'home');
+  let owner: Session | undefined, window: Session | undefined;
+  try {
+    createProfile('busy');
+    owner = (await start(dir, {}, 'busy')).session;
+    const notes: string[] = [], asked: string[] = [];
+    const picks = ['Start a connected subagent conversation here', undefined];
+    window = (await start(dir, { notify: text => { notes.push(text); }, select: async title => { asked.push(title.split('\n')[0]); return picks.shift(); } }, 'busy')).session;
+    const switchBlocked = async () => (await window!.extensionRunner.emit({ type: 'session_before_switch', reason: 'new' }))?.cancel === true;
+    const forkBlocked = async () => (await window!.extensionRunner.emit({ type: 'session_before_fork', entryId: 'x', position: 'at' }))?.cancel === true;
+    assert.equal(await switchBlocked(), true, 'a live connected conversation keeps its window');
+
+    await owner.extensionRunner.emit({ type: 'session_shutdown', reason: 'quit' }); owner.dispose(); owner = undefined;
+    for (let i = 0; i < 200 && !notes.some(n => n.startsWith('Connection closed')); i++) await sleep(10);
+    assert.ok(notes.some(n => n.startsWith('Connection closed')), 'the window saw the owner go');
+    assert.equal(await switchBlocked(), false, '/new and /resume are no longer cancelled');
+    assert.equal(await forkBlocked(), false, '/fork and /clone are no longer cancelled');
+    await window.prompt('/optchat profile');
+    assert.deepEqual(asked, ['busy is open in another window', 'OptChat profile'], '/optchat profile offers the profile picker');
+    assert.ok(!notes.some(n => n.includes('original window')), 'no pointer to a window that is gone');
+  } finally {
+    for (const session of [owner, window]) if (session) { await session.extensionRunner.emit({ type: 'session_shutdown', reason: 'quit' }); session.dispose(); }
+    await sleep(50);
+    if (oldHome === undefined) delete process.env.OPTCHAT_HOME; else process.env.OPTCHAT_HOME = oldHome;
+    removeDir(dir);
   }
 });
 
@@ -103,7 +137,7 @@ test('a client that hangs up early does not crash the process holding the lock',
     await sleep(100);
     await assert.rejects(lockProfile(dir, 'second'), /holder/);
   } finally {
-    await unlock(); rmSync(dir, { recursive: true, force: true });
+    await unlock(); removeDir(dir);
   }
 });
 
@@ -118,7 +152,7 @@ test('two Pis with different TMPDIRs still share one profile lock', async () => 
   } finally {
     await unlock();
     if (oldTmp === undefined) delete process.env.TMPDIR; else process.env.TMPDIR = oldTmp;
-    for (const path of [dir, ...temps]) rmSync(path, { recursive: true, force: true });
+    for (const path of [dir, ...temps]) removeDir(path);
   }
 });
 
@@ -129,7 +163,7 @@ test('a regular file named like the lock socket is refused, not deleted', async 
     writeFileSync(profileSocket(dir), 'notes');
     await assert.rejects(lockProfile(dir, 'holder'), /is not an OptChat socket/);
     assert.equal(readFileSync(profileSocket(dir), 'utf8'), 'notes');
-  } finally { rmSync(dir, { recursive: true, force: true }); }
+  } finally { removeDir(dir); }
 });
 
 test('on Windows, another spelling of the same profile (casing or a junction) finds the same lock', async (t) => {
@@ -139,7 +173,7 @@ test('on Windows, another spelling of the same profile (casing or a junction) fi
   const unlock = await lockProfile(dir, 'holder');
   try {
     for (const alias of [dir.toUpperCase(), junction]) await assert.rejects(lockProfile(alias, 'second'), /Profile already running: holder/);
-  } finally { await unlock(); rmSync(root, { recursive: true, force: true }); }
+  } finally { await unlock(); removeDir(root); }
 });
 
 test('a socket path over the system limit names OPTCHAT_HOME and its length without binding a truncated socket, and one at the limit locks', async () => {
@@ -167,14 +201,14 @@ test('a socket path over the system limit names OPTCHAT_HOME and its length with
       assert.deepEqual(readdirSync(dir), [], 'no truncated socket was bound');
     }
   } finally {
-    rmSync(root, { recursive: true, force: true });
+    removeDir(root);
   }
 });
 
 test('a second writer that got past the lock is refused on its next turn, with the log intact', async () => {
   const dir = mkdtempSync(join(tmpdir(), 'oc-writer-')), oldHome = process.env.OPTCHAT_HOME;
   process.env.OPTCHAT_HOME = join(dir, 'home');
-  let session: Awaited<ReturnType<typeof start>>['session'] | undefined;
+  let session: Session | undefined;
   try {
     createProfile('shared');
     saveConfig(profilePath('shared'), { ...loadConfig(profilePath('shared')), compactor: { provider: 'fixture', model: 'fixture', thinking: 'off' }, subagent: { provider: 'fixture', model: 'fixture', thinking: 'off' } });
@@ -191,6 +225,66 @@ test('a second writer that got past the lock is refused on its next turn, with t
     if (oldHome === undefined) delete process.env.OPTCHAT_HOME; else process.env.OPTCHAT_HOME = oldHome;
   }
   const reopened = new Memory(join(dir, 'home', 'profiles', 'shared'), async () => 'summary', () => {});
-  try { assert.deepEqual(reopened.root.map(e => e.text), ['written by the other process']); }
-  finally { await reopened.close(); rmSync(dir, { recursive: true, force: true }); }
+  try { assert.deepEqual(reopened.root.map(e => reopened.text(e.i)), ['written by the other process']); }
+  finally { await reopened.close(); removeDir(dir); }
 });
+
+// #238: an unbound session skips the picker when the choice is clear.
+const noPicker: Partial<ExtensionUIContext> = { select: async title => assert.fail(`picker shown: ${title}`) };
+async function withHome(prefix: string, body: (dir: string, sessions: Session[]) => Promise<void>) {
+  const dir = mkdtempSync(join(tmpdir(), prefix)), oldHome = process.env.OPTCHAT_HOME, sessions: Session[] = [];
+  process.env.OPTCHAT_HOME = join(dir, 'home');
+  try { await body(dir, sessions); } finally {
+    for (const session of sessions) { await session.extensionRunner.emit({ type: 'session_shutdown', reason: 'quit' }); session.dispose(); }
+    await sleep(50);
+    delete process.env.OPTCHAT_PROFILE;
+    if (oldHome === undefined) delete process.env.OPTCHAT_HOME; else process.env.OPTCHAT_HOME = oldHome;
+    removeDir(dir);
+  }
+}
+
+test('a lone profile opens without the picker', () => withHome('optchat-solo-', async (dir, sessions) => {
+  createProfile('solo');
+  const { session, titles, errors } = await start(dir, noPicker); sessions.push(session);
+  assert.deepEqual(errors, []);
+  assert.equal(titles[0], 'π solo');
+}));
+
+test('/new keeps the profile of the session it replaces', () => withHome('optchat-new-', async (dir, sessions) => {
+  createProfile('work'); createProfile('personal');
+  const previous = SessionManager.create(dir, join(dir, 'sessions'));
+  previous.appendCustomEntry('optchat.profile', { name: 'work' });
+  previous.appendMessage({ role: 'user', content: 'earlier turn', timestamp: Date.now() }); // Pi writes the file once it has a message
+  const { session, titles, errors } = await start(dir, noPicker, undefined, false, { type: 'session_start', reason: 'new', previousSessionFile: previous.getSessionFile() });
+  sessions.push(session);
+  assert.deepEqual(errors, []);
+  assert.equal(titles[0], 'π work');
+}));
+
+test('OPTCHAT_PROFILE picks among several profiles, and a missing one warns and falls back to the picker', () => withHome('optchat-env-', async (dir, sessions) => {
+  createProfile('work'); createProfile('personal');
+  process.env.OPTCHAT_PROFILE = 'personal';
+  const chosen = await start(dir, noPicker); sessions.push(chosen.session);
+  assert.deepEqual(chosen.errors, []);
+  assert.equal(chosen.titles[0], 'π personal');
+
+  process.env.OPTCHAT_PROFILE = 'nope';
+  const warnings: string[] = [], asked: string[] = [];
+  const fallback = await start(dir, { notify: (text, type) => { if (type === 'warning') warnings.push(text); },
+    select: async title => { asked.push(title); return 'work'; } });
+  sessions.push(fallback.session);
+  assert.deepEqual(warnings, ['OPTCHAT_PROFILE: no profile named nope.']);
+  assert.deepEqual(asked, ['OptChat profile']);
+  assert.equal(fallback.titles[0], 'π work');
+}));
+
+test('Back from a lone busy profile shows the picker instead of retrying it', () => withHome('optchat-lone-busy-', async (dir, sessions) => {
+  createProfile('busy');
+  const unlock = await lockProfile(profilePath('busy'), 'busy · PID 1 · elsewhere');
+  try {
+    const asked: string[] = [], picks = ['Back', undefined];
+    const { session } = await start(dir, { select: async title => { asked.push(title.split('\n')[0]); return picks.shift(); } });
+    sessions.push(session);
+    assert.deepEqual(asked, ['busy is open in another window', 'OptChat profile']);
+  } finally { await unlock(); }
+}));

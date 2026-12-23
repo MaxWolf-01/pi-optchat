@@ -1,14 +1,13 @@
 import { Container, fuzzyFilter, getKeybindings, Input, SelectList, SettingsList, Spacer, Text, type Component, type SelectItem, type SettingItem } from '@earendil-works/pi-tui';
 import { DynamicBorder, type ExtensionContext, type Theme } from '@earendil-works/pi-coding-agent';
-import { defaults, THINKING, type ProfileConfig } from './profiles.ts';
-import { invalid, isNumberKey, SETTING_KEYS, SETTINGS, type NumberKey, type SettingKey } from './settings.ts';
-import type { ModelChoice } from './compactor.ts';
+import { applyConfig, defaults, THINKING, type ModelChoice, type ProfileConfig } from './profiles.ts';
+import { invalid, isNumberKey, percent, SETTING_KEYS, SETTINGS, type NumberKey, type SettingKey } from './settings.ts';
 import type { ThinkingLevel } from '@earendil-works/pi-agent-core';
 
 type Role = 'compactor' | 'subagent';
 const ROLES: Record<Role, { label: string; description: string; applies: string }> = {
-  compactor: { label: 'Compactor model', description: 'Writes memory summaries, imports and connected-window handoffs. Shortcut: /optchat model.', applies: 'Applies to the next summary.' },
-  subagent: { label: 'Subagent model', description: 'Runs every subagent. Shortcut: /optchat agents model.', applies: 'Applies to subagents started after this.' },
+  compactor: { label: 'Compactor model', description: 'Writes memory summaries, imports and fallback handoffs. Shortcut: /optchat model.', applies: 'Applies to the next summary.' },
+  subagent: { label: 'Subagent model', description: 'Runs every subagent. Shortcut: /optchat agents model.', applies: 'Applies to new subagents.' },
 };
 const modelName = (choice: ModelChoice) => `${choice.provider}/${choice.model}`;
 export const showModel = (choice: ModelChoice) => `${modelName(choice)} · ${choice.thinking}`;
@@ -17,15 +16,15 @@ const modelValue = (theme: Theme, role: Role, choice: ModelChoice) => `${showMod
   ? '  default' : `  default ${defaults[role].model} · ${defaults[role].thinking}`)}`;
 const show = (key: SettingKey, value: number | boolean) => {
   const spec = SETTINGS[key];
-  return typeof value === 'boolean' ? value ? 'on' : 'off' : spec.kind === 'number' && spec.unit ? `${value} ${spec.unit}` : String(value);
+  return typeof value === 'boolean' ? value ? 'on' : 'off' : spec.kind === 'percent' ? percent(value) : spec.kind === 'number' && spec.unit ? `${value} ${spec.unit}` : String(value);
 };
 
 interface Options {
-  profile: string; config: ProfileConfig;
+  profile: string; config: ProfileConfig; refreshComputer?: () => void;
   /** Each model with the thinking levels Pi can send it (Sonnet 5.5 has no "off"). */
   models: { name: string; thinking: readonly ThinkingLevel[] }[];
-  /** Saves the whole profile config; throws if it can't be written. */
-  save: (config: ProfileConfig) => void;
+  /** The profile's directory, where a change is saved. */
+  dir: string;
 }
 
 /** A titled step inside the page: what it changes, the control, and its keys. */
@@ -40,6 +39,13 @@ const listTheme = (theme: Theme) => ({ selectedPrefix: (t: string) => theme.fg('
   noMatch: () => theme.fg('muted', '  No matching models. Pi lists the models you are logged in to.') });
 
 /** Whole numbers only: typing replaces the value, Enter saves it, a bad value stays on screen with the reason. */
+/** "30", "30%" and "0.3" all mean 30%: a number from 1 up, or with a percent sign, is a percentage. */
+export function parsePercent(text: string) {
+  const match = /^\s*(\d+(?:\.\d+)?)\s*(%?)\s*$/.exec(text);
+  if (!match) return NaN;
+  const n = Number(match[1]);
+  return match[2] || n >= 1 ? n / 100 : n;
+}
 class NumberStep extends Container {
   private readonly input: Input;
   private readonly error = new Text('', 0, 0);
@@ -47,15 +53,15 @@ class NumberStep extends Container {
     super();
     const spec = SETTINGS[key];
     // Empty with the current value as placeholder: typing starts a new value, Enter alone keeps the old one.
-    this.input = new Input({ placeholder: String(current), placeholderStyle: text => theme.fg('dim', text) }); this.input.focused = true;
+    this.input = new Input({ placeholder: spec.kind === 'percent' ? percent(current) : String(current), placeholderStyle: text => theme.fg('dim', text) }); this.input.focused = true;
     this.input.onEscape = cancel;
     this.input.onSubmit = text => {
       if (!text.trim()) return cancel();
-      const value = /^\s*\d+\s*$/.test(text) ? Number(text) : NaN;
+      const value = spec.kind === 'percent' ? parsePercent(text) : /^\s*\d+\s*$/.test(text) ? Number(text) : NaN;
       const problem = invalid(key, value) ?? submit(value);
       if (problem) this.error.setText(theme.fg('error', problem));
     };
-    this.addChild(step(theme, `${spec.label}${spec.unit ? ` (${spec.unit})` : ''}`, `${spec.description} Default ${show(key, spec.default)}.`,
+    this.addChild(step(theme, `${spec.label}${'unit' in spec && spec.unit ? ` (${spec.unit})` : ''}`, `${spec.description} Default ${show(key, spec.default)}.`,
       this.input, 'Type a number · Enter to save · Esc to go back', [this.error]));
   }
   handleInput(data: string) { this.input.handleInput(data); }
@@ -108,9 +114,8 @@ class ModelStep extends Container {
 
 /** Saves a change to the profile config and applies it in memory; returns the reason if it couldn't be written. */
 function update(o: Options, patch: Partial<ProfileConfig>) {
-  try { o.save({ ...o.config, ...patch }); }
+  try { applyConfig(o.dir, o.config, patch); if ('computerUse' in patch || 'computerLocal' in patch) o.refreshComputer?.(); }
   catch (error) { return `Could not save: ${error instanceof Error ? error.message : String(error)}`; }
-  Object.assign(o.config, patch);
   return undefined;
 }
 /** Bordered, titled like Pi's own dialogs. */
@@ -166,7 +171,7 @@ export function settingsPage(theme: Theme, o: Options, close: () => void, redraw
     if (problem) { list.updateValue(key, value(key, config[key])); notice.setText(theme.fg('error', problem)); }
   }, close);
   const page = frame(theme, 'OptChat settings', o.profile, [
-    new Text(theme.fg('dim', 'Saved as you change them · Victor\'s recipe by default, except Previous exchange, Summary size tolerance and Group subagent reports'), 1, 0),
+    new Text(theme.fg('dim', 'Saved as you change them · Victor\'s recipe by default, except Subagent levels, Previous exchange, Computer use, Summary size tolerance and Turn refresh threshold'), 1, 0),
     new Spacer(1), list, notice]);
   return Object.assign(page, { handleInput: (data: string) => { notice.setText(''); list.handleInput(data); redraw(); } });
 }

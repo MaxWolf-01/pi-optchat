@@ -41,7 +41,7 @@ export interface CacheOptions {
 
 /** The cache mark a request already carries, which holds Pi's cache retention (`PI_CACHE_RETENTION=long` gives it a 1-hour ttl),
  * or a 5-minute mark when it carries none. */
-export function markOf(payload: Record<string, unknown>): Record<string, unknown> {
+function markOf(payload: Record<string, unknown>): Record<string, unknown> {
   const messages = Array.isArray(payload.messages) ? payload.messages : [];
   const blocks = [payload.system, payload.tools, ...messages.map(m => record(m) ? m.content : undefined)].flatMap(b => Array.isArray(b) ? b : []);
   const found = blocks.find(b => record(b) && record(b.cache_control));

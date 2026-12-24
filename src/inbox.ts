@@ -1,7 +1,8 @@
 import { randomUUID } from 'node:crypto';
 import { existsSync, readFileSync } from 'node:fs';
 import { join } from 'node:path';
-import { record } from './cache.ts';
+import { record } from './core/cache.ts';
+import { scanSkillTokens } from './skill-tokens.ts';
 import { atomicWrite } from './store.ts';
 import type { Memory } from './memory.ts';
 
@@ -35,10 +36,19 @@ export class Inbox {
     this.items = this.items.filter(i => !returned.has(i.id)); this.save();
   }
   claim(text: string) { return this.claimWhere(i => i.text === text); }
-  /** Pi expands `/skill:name args` after the input is journaled; match the expansion back to that input. */
+  /** Pi expands `/skill:name args` after the input is journaled, and OptChat expands mid-message or multi-skill `/skill:`
+   * references by prepending `<skill>` blocks in front of the typed text. Match either back to the journaled input. */
   claimSkill(name: string, args = '') {
     const command = `/skill:${name}`;
     return this.claimWhere(i => i.text.startsWith(command) && /^(\s|$)/.test(i.text.slice(command.length)) && i.text.slice(command.length).trim() === args);
+  }
+  /** Claims a journaled input whose `<skill>` blocks were expanded: either OptChat's expansion (body is the exact typed text,
+   * containing every expanded `/skill:<name>` token) or Pi's native single-leading `/skill:name args` expansion. */
+  claimSkillBlocks(names: readonly string[], body: string) {
+    if (!names.length) return undefined;
+    const inline = new Set(scanSkillTokens(body));
+    if (names.every(name => inline.has(name))) return this.claim(body);
+    return names.length === 1 ? this.claimSkill(names[0], body.trim()) : undefined;
   }
   private claimWhere(match: (item: Arrival) => boolean) {
     const item = this.items.find(i => !this.claimed.has(i.id) && match(i));

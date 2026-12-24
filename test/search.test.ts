@@ -1,10 +1,11 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdtempSync, rmSync } from 'node:fs';
+import { mkdtempSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { Memory } from '../src/memory.ts';
-import { SEARCH_PAGE, searchPage } from '../src/tools.ts';
+import { SEARCH_PAGE, searchPage } from '../src/core/tools.ts';
+import { removeDir } from './support.ts';
 
 test('search finds original messages newest first, pages backwards, and never returns summaries or copies of memory', async () => {
   const dir = mkdtempSync(join(tmpdir(), 'oc-search-'));
@@ -17,7 +18,7 @@ test('search finds original messages newest first, pages backwards, and never re
     memory.append('echo', 'zoom: 3+1|user: note 3 about the banner');
     memory.append('tool', 'search {"text":"banner"}');
     await memory.settle(undefined, 'tree');
-    assert.ok([...memory.tree.values()].some(s => s.text.includes('Lisbon')));
+    assert.ok([...memory.tree.values()].some(s => memory.summary(s)?.includes('Lisbon')));
     assert.equal(searchPage(memory, 'lisbon'), 'No messages contain "lisbon".', 'summaries are not searched');
 
     const first = searchPage(memory, 'BANNER').split('\n');
@@ -32,18 +33,18 @@ test('search finds original messages newest first, pages backwards, and never re
     assert.match(rest[5], /^0 · .* · user: …[a-z ]{40,} then the Banner moved, then the final line$/, 'a long message is cut around its match');
     assert.equal(searchPage(memory, 'banner', 0), 'No older messages contain "banner".');
     assert.match(searchPage(memory, 'the\nfinal line', 1), /\n0 · .* · user: …[\w ,]+ the final line$/, 'a match across lines is shown, flattened');
-  } finally { await memory.close(); rmSync(dir, { recursive: true, force: true }); }
+  } finally { await memory.close(); removeDir(dir); }
 });
 
 test('a search hit names the view line that holds it, so the agent can zoom from there; a hit that is its own line does not', async () => {
   const dir = mkdtempSync(join(tmpdir(), 'oc-search-line-'));
-  // 300-byte summaries in a 1,500-byte view: the four oldest messages fold into one line.
-  const memory = new Memory(dir, async () => 's'.repeat(300), () => {}, 1500);
+  // Allow for labels and framing while keeping the four oldest messages folded into one line.
+  const memory = new Memory(dir, async () => 's'.repeat(300), () => {}, 1560);
   try {
     // Each message is summarized before the next, as each turn waits for summaries, so the batch finds its parents built.
     for (let i = 0; i < 8; i++) { memory.append('user', `${i} banner ${'.'.repeat(600)}`); await memory.settle(undefined, 'tree'); }
     assert.match(memory.render(), /^0\+4\|/m);
     const ids = searchPage(memory, 'banner').split('\n').slice(1).map(line => line.split(' · ')[0]);
     assert.deepEqual(ids, ['7', '6', '5', '4', '3 (in 0+4)', '2 (in 0+4)', '1 (in 0+4)', '0 (in 0+4)']);
-  } finally { await memory.close(); rmSync(dir, { recursive: true, force: true }); }
+  } finally { await memory.close(); removeDir(dir); }
 });

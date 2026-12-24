@@ -1,13 +1,20 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdtempSync, readdirSync, readFileSync, rmSync } from 'node:fs';
+import { mkdtempSync, readdirSync, readFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { crc32, deflateSync } from 'node:zlib';
+import { createAgentSession, ModelRegistry, ModelRuntime } from '@earendil-works/pi-coding-agent';
+import { Type } from 'typebox';
+import { Children } from '../src/agents.ts';
+import { fakeDriver, probeDriver } from './fixtures/cua.ts';
+import { fixtureProvider, type Sent } from './fixtures/rpc-provider.ts';
 import { saveImages } from '../src/images.ts';
-import { Memory, PAGE } from '../src/memory.ts';
+import { Memory } from '../src/memory.ts';
+import { PAGE, Refused, type Compression, type Compressor } from '../src/core/memory.ts';
 import { memoryTools } from '../src/tools.ts';
 import { logMessage, textContent } from '../src/transcript.ts';
+import { removeDir } from './support.ts';
 
 /** An RGB PNG whose pixels come from `pixel`. */
 function png(width: number, height: number, pixel: (x: number, y: number) => [number, number, number]) {
@@ -27,7 +34,7 @@ const image = (bytes: Buffer) => ({ type: 'image' as const, data: bytes.toString
 async function withMemory(run: (memory: Memory, dir: string) => Promise<void>) {
   const dir = mkdtempSync(join(tmpdir(), 'optchat-images-'));
   const memory = new Memory(dir, async () => 'summary', () => {});
-  try { await run(memory, dir); } finally { await memory.close(); rmSync(dir, { recursive: true, force: true }); }
+  try { await run(memory, dir); } finally { await memory.close(); removeDir(dir); }
 }
 
 test('an image is kept once, unchanged when small, and zoom(id, 1) returns it on the page that names it', () => withMemory(async (memory, dir) => {
@@ -48,7 +55,7 @@ test('an image is kept once, unchanged when small, and zoom(id, 1) returns it on
   assert.deepEqual((await zoom.execute('call', { id: 1, n: 1, offset: PAGE })).content.slice(1), [small]);
   // The zoom's echo names each image once, through its page, so memory never points at a copy.
   logMessage(memory, { role: 'toolResult', toolCallId: 'call', toolName: 'zoom', content: whole.content, isError: false, timestamp: 1 });
-  assert.equal(memory.root[2].text.match(/\[image /g)?.length, 2);
+  assert.equal(memory.text(2).match(/\[image /g)?.length, 2);
 }));
 
 test('a large image is shrunk to 2048 px on its long side and about 1.5 MB', () => withMemory(async (memory, dir) => {
@@ -62,4 +69,102 @@ test('a large image is shrunk to 2048 px on its long side and about 1.5 MB', () 
   assert.deepEqual([gradient.bytes.readUInt32BE(16), gradient.bytes.readUInt32BE(20)], [2048, 1536]);
   assert.match(noisy.file, /\.jpg$/);
   assert.ok(noisy.bytes.length <= 1.5 * 1024 * 1024, `${noisy.bytes.length} bytes`);
+}));
+
+for (const [mode, modelWidth] of [['Pi defaults', undefined], ['model limit, Pi auto-resize off', 1024]] as const)
+test(`a child resizes tool images once, keeping original coordinates and metadata (${mode})`, () => withMemory(async (memory, dir) => {
+  const runtime = await ModelRuntime.create({ authPath: join(dir, 'auth.json'), modelsPath: null, modelsStorePath: join(dir, 'models-cache.json'), refreshOnCreate: false });
+  const calls: Sent[] = [], provider = fixtureProvider(calls, (_, role) => role === 'user' ? 'CALL capture {}' : undefined);
+  const inputLimits = modelWidth ? { images: { resize: { maxWidth: modelWidth } } } : undefined;
+  runtime.registerProvider('fixture', { ...provider, models: provider.models?.map(model => ({ ...model, input: ['text', 'image'], inputLimits })) });
+  const small = image(png(2, 2, () => [255, 0, 0])), bad = image(Buffer.from('not a png'));
+  const wide = image(png(4096, 32, () => [255, 0, 0])), text = { type: 'text' as const, text: 'screenshot' };
+  const details = { screen: 2 }, structuredContent = { title: 'Desktop' };
+  const children = new Children(memory, new ModelRegistry(runtime), () => ({ provider: 'fixture', model: 'fixture', thinking: 'off' }), () => '',
+    async () => {}, assert.fail, dir, { createSession: options => {
+      if (modelWidth) options?.settingsManager?.setImageAutoResize(false);
+      return createAgentSession({ ...options, modelRuntime: runtime, customTools: [{ name: 'capture', label: 'Capture', description: 'Screenshot',
+        parameters: Type.Object({}), execute: async () => ({ content: [text, wide, small, bad], details, structuredContent }) }] });
+    } });
+  try {
+    const [id] = await children.spawn([{ task: 'Take a screenshot' }], dir);
+    const live = children.live(id)!;
+    let result: unknown;
+    live.session.subscribe(event => { if (event.type === 'tool_execution_end') result = event.result; });
+    await live.completion;
+    const saved = children.transcript(id)?.find(message => message.role === 'toolResult');
+    assert.ok(saved);
+    const resized = saved.content[1];
+    assert.equal(resized.type, 'image');
+    const width = modelWidth ?? 2000, bytes = Buffer.from(resized.data, 'base64');
+    assert.equal(bytes.readUInt32BE(16), width);
+    const note = saved.content[2];
+    assert.equal(note.type, 'text');
+    assert.ok(note.text.includes(`original 4096x32, displayed at ${width}x${bytes.readUInt32BE(20)}. Multiply coordinates by ${(4096 / width).toFixed(2)}`));
+    assert.deepEqual(saved.content, [text, resized, note, small, bad]);
+    assert.deepEqual(saved.details, details);
+    assert.ok(result && typeof result === 'object' && 'structuredContent' in result);
+    assert.deepEqual(result.structuredContent, structuredContent);
+    assert.ok(calls[1].messages.at(-1)?.includes(resized.data));
+  } finally { await children.close(); }
+}));
+
+test('a desktop agent receives and stores the original MCP screenshot at native click coordinates', () => withMemory(async (memory, dir) => {
+  const wide = image(png(4096, 32, () => [255, 0, 0]));
+  fakeDriver(dir, { image: wide });
+  const runtime = await ModelRuntime.create({ authPath: join(dir, 'auth.json'), modelsPath: null, modelsStorePath: join(dir, 'models-cache.json'), refreshOnCreate: false });
+  const calls: Sent[] = [], provider = fixtureProvider(calls, (_, role) => role === 'user' ? 'CALL mcp__optchat_cua__computer {}' : undefined);
+  runtime.registerProvider('fixture', { ...provider, models: provider.models?.map(model => ({ ...model, input: ['text', 'image'] })) });
+  const children = new Children(memory, new ModelRegistry(runtime), () => ({ provider: 'fixture', model: 'fixture', thinking: 'off' }), () => '',
+    async () => {}, assert.fail, dir, { allowComputer: true, settings: () => ({ computerUse: true }), builtins: () => ['mcp'],
+      probeComputer: probeDriver, createSession: options => createAgentSession({ ...options, modelRuntime: runtime }) });
+  try {
+    const id = await children.computer({ task: 'Take a screenshot' }, dir);
+    await children.live(id)!.completion;
+    const saved = children.transcript(id)?.find(message => message.role === 'toolResult');
+    assert.deepEqual(saved?.content, [wide]);
+    assert.ok(calls[1].messages.at(-1)?.includes(wide.data));
+  } finally { await children.close(); }
+}));
+
+/** A memory on `compress`, with one small red image kept. */
+async function imageMemory(compress: Compressor, run: (memory: Memory, red: ReturnType<typeof image>) => Promise<void>, retryMs?: number) {
+  const dir = mkdtempSync(join(tmpdir(), 'optchat-images-'));
+  const memory = new Memory(dir, compress, () => {}, undefined, undefined, retryMs), red = image(png(2, 2, () => [255, 0, 0]));
+  try { await saveImages(memory.store, [red]); await run(memory, red); } finally { await memory.close(); removeDir(dir); }
+}
+
+test('a short message naming a kept image is summarized with that image; one naming no kept image, or a zoom page, stays word for word', async () => {
+  const inputs: Compression[] = [];
+  await imageMemory(async input => { inputs.push(input); return 'user sent a red square'; }, async (memory, red) => {
+    memory.append('user', textContent([red]));
+    memory.append('user', '[image 0123456789abcdef]');
+    memory.append('echo', `zoom: 0+1|user: ${textContent([red])}`);
+    await memory.settle();
+    assert.deepEqual(inputs.map(input => input.images), [[{ name: /[0-9a-f]{16}/.exec(textContent([red]))?.[0], image: red }]]);
+    assert.deepEqual([0, 1].map(i => memory.summary({ l: 0, i })), ['user sent a red square', 'user: [image 0123456789abcdef]']);
+  });
+});
+
+test('a failed image read leaves the leaf to be built later, with the image', async () => {
+  const inputs: Compression[] = [];
+  await imageMemory(async input => { inputs.push(input); return 'user sent a red square'; }, async (memory, red) => {
+    const read = memory.store.image.bind(memory.store);
+    let down = true;
+    memory.store.image = name => { if (down) throw new Error('image store unavailable'); return read(name); };
+    memory.append('user', textContent([red]));
+    await memory.settle();
+    assert.equal(memory.node({ l: 0, i: 0 }), undefined);
+    assert.match(memory.lastError ?? '', /image store unavailable/);
+    down = false;
+    await memory.settle(undefined, 'tree');
+    assert.deepEqual(inputs.map(input => input.images), [[{ name: /[0-9a-f]{16}/.exec(textContent([red]))?.[0], image: red }]]);
+    assert.equal(memory.summary({ l: 0, i: 0 }), 'user sent a red square');
+  }, 10);
+});
+
+test('a short image message the compactor refuses keeps its words', () => imageMemory(async () => { throw new Refused('no'); }, async (memory, red) => {
+  memory.append('user', textContent([red]));
+  await memory.settle();
+  assert.equal(memory.summary({ l: 0, i: 0 }), `user: ${textContent([red])}`);
 }));

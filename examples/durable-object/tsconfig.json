@@ -1,0 +1,19 @@
+{
+  "compilerOptions": {
+    "target": "ES2023",
+    "module": "ESNext",
+    "moduleResolution": "Bundler",
+    "strict": true,
+    "noEmit": true,
+    "skipLibCheck": true,
+    "types": ["@cloudflare/workers-types"],
+    // pi-optchat links to ../.., whose source would resolve packages from the repo's node_modules; the Worker bundles this folder's, as wrangler.jsonc's aliases say.
+    "paths": {
+      "@earendil-works/pi-ai": ["./node_modules/@earendil-works/pi-ai"],
+      "@earendil-works/pi-durable": ["./node_modules/@earendil-works/pi-durable"],
+      "@earendil-works/pi-durable/*": ["./node_modules/@earendil-works/pi-durable/dist/*"],
+      "typebox": ["./node_modules/typebox"]
+    }
+  },
+  "include": ["src"]
+}

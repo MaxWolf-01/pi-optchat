@@ -6,12 +6,16 @@ import { homedir } from 'node:os';
 import { execFile } from 'node:child_process';
 import { promisify } from 'node:util';
 import { createHash } from 'node:crypto';
-import { getAgentDir, parseSkillBlock } from '@earendil-works/pi-coding-agent';
-import { record } from '../cache.ts';
-import { bytes, type Entry, type Kind, type Origin } from '../memory.ts';
+import { record } from '../core/cache.ts';
+import { bytes, type Kind, type Origin } from '../core/memory.ts';
+import type { ImportedEntry } from '../core/import.ts';
+import { historical, t3Prompt, type Prompt } from './t3.ts';
+import { parseSkillBlocks } from '../skill-tokens.ts';
+export type { ImportedEntry };
 
-export type Source = Origin['source'];
-export type ImportedEntry = Omit<Entry, 'i' | 'size'>;
+/** The histories Pi's OptChat imports, as their entries' `origin.source`. */
+export const SOURCES = ['claude', 'claude-memory', 'codex', 'pi', 'chatgpt'] as const;
+export type Source = typeof SOURCES[number];
 export interface Conversation {
   source: Source; id: string; file: string; title: string; project: string; date: string; size: number;
   exported?: Record<string, unknown>;
@@ -30,8 +34,6 @@ export function timestamp(value: unknown, fallback: string): string {
   const date = new Date(time);
   return Number.isNaN(date.getTime()) ? fallback : date.toISOString();
 }
-/** Header time: minutes are enough to place a message, and the rest of an ISO stamp costs summary bytes. */
-const minute = (date: string) => `${date.slice(0, 16).replace('T', ' ')}Z`;
 function text(value: unknown): string {
   if (typeof value === 'string') return value;
   if (Array.isArray(value)) return value.map(text).filter(Boolean).join('\n');
@@ -57,6 +59,38 @@ function claudeCommand(content: string): string | undefined {
   const name = /<command-name>([^<]*)<\/command-name>/.exec(s)?.[1].trim(), args = /<command-args>([\s\S]*?)<\/command-args>/.exec(s)?.[1].trim();
   return name ? `${name} ${args ?? ''}`.trimEnd() : '';
 }
+/** Claude logs background reports and agent traffic with the same role as a typed message.
+ * Older transcripts lack the origin, but may have the notification envelope or its summary. */
+function claudePrompt(raw: string, origin: unknown): Prompt | undefined {
+  const sender = record(origin) ? origin.kind : undefined;
+  const notification = /^<task-notification>([\s\S]*?)<\/task-notification>/.exec(raw.trimStart())?.[1];
+  const plain = /^(?:Background (?:task|command)|Agent) "[^\n]+" (?:completed|failed|was stopped)\b/.test(raw);
+  if (sender !== 'human' && (sender || notification !== undefined || plain)) {
+    if (notification === undefined) return { kind: 'work', text: raw };
+    const id = /<task-id>([\s\S]*?)<\/task-id>/.exec(notification)?.[1].trim();
+    const summary = /<summary>([\s\S]*?)<\/summary>/.exec(notification)?.[1].trim();
+    const result = /<result>([\s\S]*?)<\/result>/.exec(notification)?.[1].trim();
+    const report = [summary, result].filter(Boolean).join('\n\n') || notification.trim();
+    return { kind: 'work', text: id && report ? `[${id}] ${report}` : report };
+  }
+  return t3Prompt(claudeCommand(raw) ?? raw);
+}
+
+function claudeTitle(v: Record<string, unknown>): string | undefined {
+  if (v.isMeta || v.isCompactSummary || v.forkedFrom) return;
+  const q = v.type === 'attachment' ? v.attachment : undefined;
+  if (record(q) && q.type === 'queued_command' && q.commandMode === 'prompt' && !q.isMeta) {
+    const prompt = claudePrompt(text(q.prompt), q.origin);
+    return prompt?.kind === 'user' ? prompt.text : undefined;
+  }
+  const m = v.message;
+  if (v.type !== 'user' || !record(m) || m.role !== 'user') return;
+  const parts = Array.isArray(m.content) ? m.content.filter(b => record(b) && b.type === 'text') : [m.content];
+  for (const part of parts) {
+    const prompt = claudePrompt(text(part), v.origin);
+    if (prompt?.kind === 'user' && !prompt.text.startsWith('[Request interrupted by user')) return prompt.text;
+  }
+}
 /**
  * Context Codex injects as user messages, as codex-rs recognizes it (core/src/context/contextual_user_message.rs).
  * Codex matches marked fragments ignoring case, but the `<external_…>` context, the internal-context source and the warnings exactly.
@@ -64,8 +98,8 @@ function claudeCommand(content: string): string | undefined {
 const CODEX_MARKED = /^(?:# AGENTS\.md instructions[\s\S]*<\/INSTRUCTIONS>|<(environment_context|user_shell_command|turn_aborted|subagent_notification|skill|agent_message_board_notification|recommended_plugins|goal_context)>[\s\S]*<\/\1>|<hook_prompt hook_run_id="[^"]+">[\s\S]*<\/hook_prompt>)$/i;
 const CODEX_EXACT = /^(?:<external_([^>]+)>[\s\S]*<\/external_\1>|<codex_internal_context source="[a-z][a-z0-9_]*">[\s\S]*<\/codex_internal_context>|Warning: apply_patch was requested via [\s\S]*Use the apply_patch tool instead of exec_command\.|Warning: (?:Your account was flagged for potentially high-risk cyber activity|The maximum number of unified exec processes you can keep open is)[\s\S]*)$/;
 /** What the user typed in a Codex message: every part except the context Codex injected. */
-const codexTyped = (content: unknown) => (Array.isArray(content) ? content : [content]).map(text)
-  .filter(piece => piece && !CODEX_MARKED.test(piece.trim()) && !CODEX_EXACT.test(piece.trim())).join('\n');
+const codexPrompt = (content: unknown) => t3Prompt((Array.isArray(content) ? content : [content]).map(text)
+  .filter(piece => piece && !CODEX_MARKED.test(piece.trim()) && !CODEX_EXACT.test(piece.trim()) && !historical(piece)).join('\n'));
 /**
  * Pi and OMP write the same session format: an id/parentId tree in file order. OMP injects reminders and nudges as user
  * messages it attributes to the agent; the user typed everything else.
@@ -73,15 +107,23 @@ const codexTyped = (content: unknown) => (Array.isArray(content) ? content : [co
 const piTyped = (m: Record<string, unknown>) => m.role === 'user' && m.attribution !== 'agent' && m.synthetic !== true;
 /** OptChat writes `optchat.*` entries into every session it runs; those messages are already in a profile's memory. */
 const optchatEntry = (v: Record<string, unknown>) => v.type === 'custom' && String(v.customType).startsWith('optchat.');
-/** Pi's sessions, then OMP's: its default profile in ~/.omp/agent/sessions, others in ~/.omp/profiles/<name>/agent/sessions. */
-async function piRoots(): Promise<string[]> {
-  const profiles = join(homedir(), '.omp/profiles');
+/**
+ * Where each source keeps its history under `home`: Pi's sessions (in Pi's agent directory, which PI_CODING_AGENT_DIR moves when `home`
+ * is the user's own), then OMP's, its default profile in ~/.omp/agent/sessions and others in ~/.omp/profiles/<name>/agent/sessions. An app
+ * passes another `home` to scan a test's folder instead of the user's. `scanClaudeMemories` takes the one Claude Code root.
+ */
+export async function historyRoots(source: 'claude' | 'claude-memory' | 'codex' | 'pi', home = homedir()): Promise<string[]> {
+  if (source === 'claude' || source === 'claude-memory') return [join(home, '.claude/projects')];
+  if (source === 'codex') return [join(home, '.codex/sessions'), join(home, '.codex/archived_sessions')];
+  const profiles = join(home, '.omp/profiles');
   const entries = await readdir(profiles, { withFileTypes: true }).catch(error => {
     if (missingSource(error)) return [];
     throw error;
   });
   const named = entries.filter(e => e.isDirectory()).map(e => join(profiles, e.name, 'agent/sessions')).sort();
-  return [join(getAgentDir(), 'sessions'), join(homedir(), '.omp/agent/sessions'), ...named];
+  // As Pi's getAgentDir finds it, without loading Pi.
+  const agent = home === homedir() && process.env.PI_CODING_AGENT_DIR ? process.env.PI_CODING_AGENT_DIR.replace(/^~(?=$|[\\/])/, home) : join(home, '.pi/agent');
+  return [join(agent, 'sessions'), join(home, '.omp/agent/sessions'), ...named];
 }
 /** What the user typed for a Pi or OMP session message, or undefined for anything they did not type. */
 function piUserText(v: Record<string, unknown>): string | undefined {
@@ -91,8 +133,15 @@ function piUserText(v: Record<string, unknown>): string | undefined {
     return string(v.details.prompt)?.trim() || `/skill:${v.details.name} ${string(v.details.args) ?? ''}`.trimEnd();
   const m = v.type === 'message' ? v.message : undefined;
   if (!record(m)) return undefined;
-  // Pi expands `/skill:name args` into the skill's body followed by the args.
-  if (piTyped(m)) { const typed = text(m.content), skill = parseSkillBlock(typed); return skill ? `/skill:${skill.name} ${skill.userMessage ?? ''}`.trimEnd() : typed; }
+  // Pi expands `/skill:name args` into the skill's body followed by the args. Since OptChat sessions are skipped during
+  // discovery, a single leading `<skill>` block always preserves Pi's native `/skill:<name> <args>` interpretation.
+  if (piTyped(m)) {
+    const typed = text(m.content), skills = parseSkillBlocks(typed);
+    if (!skills) return typed;
+    const rest = skills.body.trim();
+    if (skills.names.length === 1) return `/skill:${skills.names[0]} ${rest}`.trimEnd();
+    return rest || skills.names.map(name => `/skill:${name}`).join(' ');
+  }
   // `!cmd` and `$code` the user ran: the command as typed, never its output. `!!` and `$$` kept them from the model, so they stay out.
   if (m.excludeFromContext === true) return undefined;
   if (m.role === 'bashExecution' && typeof m.command === 'string') return `!${m.command}`;
@@ -100,23 +149,39 @@ function piUserText(v: Record<string, unknown>): string | undefined {
   return undefined;
 }
 const digest = (s: string) => createHash('sha256').update(s).digest('hex');
-/**
- * A resumed Claude Code session copies the earlier messages into its own file, each with its uuid and text, so a copy
- * matches on those across files. The header line names the file (and its format has changed), and a command stored raw
- * by an older import is read as typed, so entries already in a profile match too. Messages without a uuid never match.
- */
-export function copyKey(e: Pick<ImportedEntry, 'kind' | 'text' | 'origin'>): string | undefined {
-  if (e.origin?.source !== 'claude' || e.origin.message.startsWith('line:')) return undefined;
-  const body = e.text.slice(e.text.indexOf('\n') + 1);
-  return JSON.stringify([e.origin.message, e.kind, claudeCommand(body) || body]);
+/** Resumed Claude sessions keep the UUID; side chats assign a new one per copy. Resolve
+ * the whole selection together: a fork of a fork may arrive before either ancestor. */
+export function copyKeys(existing: readonly ImportedEntry[], incoming: readonly ImportedEntry[]) {
+  const parents = new Map<string, string>();
+  for (const batch of [existing, incoming]) for (const { origin } of batch) {
+    if (origin?.source === 'claude' && origin.forkedFrom) parents.set(origin.message, origin.forkedFrom);
+  }
+  // Resolve paths once, retaining distance as well as the root. If only a fork and its
+  // child were picked, keeping the fork preserves the link to the missing original.
+  const depths = new Map<string, number>();
+  for (const child of parents.keys()) {
+    if (depths.has(child)) continue;
+    const path = new Set<string>();
+    let id = child;
+    while (parents.has(id) && !depths.has(id) && !path.has(id)) { path.add(id); id = parents.get(id)!; }
+    const root = parents.get(id) ?? id;
+    let depth = path.size + (depths.get(id) ?? 0);
+    for (const step of path) { parents.set(step, root); depths.set(step, depth--); }
+  }
+  const depth = ({ origin }: ImportedEntry) => origin?.source === 'claude' ? depths.get(origin.message) ?? 0 : 0;
+  const key = ({ origin, kind, text }: ImportedEntry) => {
+    if (origin?.source !== 'claude' || origin.message.startsWith('line:')) return;
+    // Older imports kept the raw slash-command wrapper. Changed text still counts as a new version.
+    return JSON.stringify([parents.get(origin.message) ?? origin.message, kind, claudeCommand(text) || text]);
+  };
+  return { key, depth };
 }
 function imported(c: Conversation, id: string, kind: Kind, content: string, date: string, identity = content): ImportedEntry | undefined {
   if (!content.trim()) return undefined;
   // Text provenance survives compression. Stable per-message receipts survive moved files and repeated exports.
+  // Memory shows the message as `[IMP <day>]` from its origin and date; its conversation's note says where it came from (#201).
   const origin: Origin = { source: c.source, conversation: c.id, message: id, title: c.title, project: c.project };
-  // The agent reads only text, so the id's first 13 characters stay in it: enough to find a Claude or Codex transcript by
-  // glob. Codex ids are UUIDv7, whose first 8 characters are a coarse timestamp shared by many sessions.
-  return { kind, date, origin, text: `[Historical ${c.source} · ${minute(date)} · ${c.id.slice(0, 13)} · ${c.title}]\n${content}`,
+  return { kind, date, origin, text: content,
     // A Pi or OMP fork copies the earlier entries, ids and dates included, into a new session, so the session id stays out.
     receipt: `import:${digest(JSON.stringify(c.source === 'pi' ? [c.source, id, kind, date, identity] : [c.source, c.id, id, kind, identity]))}` };
 }
@@ -147,9 +212,7 @@ async function filesUnder(path: string, accept: (name: string) => boolean, signa
   return files.sort();
 }
 export async function scanLocal(source: 'claude' | 'codex' | 'pi', roots?: string[], signal?: AbortSignal): Promise<Scan> {
-  const folders = roots ?? (source === 'claude' ? [join(homedir(), '.claude/projects')]
-    : source === 'pi' ? await piRoots()
-    : [join(homedir(), '.codex/sessions'), join(homedir(), '.codex/archived_sessions')]);
+  const folders = roots ?? await historyRoots(source);
   const conversations: Conversation[] = [], warnings: string[] = [];
   let underOptChat = 0;
   // Claude workflow journals contain orchestration events, not conversation messages.
@@ -166,17 +229,17 @@ export async function scanLocal(source: 'claude' | 'codex' | 'pi', roots?: strin
       let named = '', renamed = '';
       let sidechain = false;
       for await (const { value: v, line } of jsonLines(file, warnings, source === 'codex' ? 60 : Infinity, signal)) {
-        // Sidechain and OptChat markers can appear late; picker metadata still comes from the first 60 lines.
+        // Sidechain and OptChat markers can appear late. A side chat's own question can also follow a long copied history.
         if (source === 'claude' && v.isSidechain === true) { sidechain = true; break; }
         if (source === 'pi' && optchatEntry(v)) { sidechain = true; underOptChat++; break; }
         // Pi's `/name` can come at any point; the latest wins.
         if (source === 'pi' && v.type === 'session_info') renamed = string(v.name)?.trim() || renamed;
-        if (line > 60) continue;
+        if (line > 60 && (source !== 'claude' || title)) continue;
         if (source === 'codex' && v.type === 'session_meta' && record(v.payload)) {
           if (codexSubagent(v.payload)) { sidechain = true; break; }
           id = string(v.payload.id) ?? id; project = string(v.payload.cwd) ?? project; date = timestamp(v.payload.timestamp ?? v.timestamp, date);
         }
-        if (source === 'claude') {
+        if (source === 'claude' && line <= 60) {
           id = string(v.sessionId) ?? id;
           project = string(v.cwd) ?? project;
           if (v.type === 'custom-title' || v.type === 'ai-title') title = string(v.customTitle ?? v.aiTitle) ?? title;
@@ -188,11 +251,12 @@ export async function scanLocal(source: 'claude' | 'codex' | 'pi', roots?: strin
             if (!named) named = string(v.title) ?? '';
           }
         }
-        const m = source === 'claude' ? v.message : v.type === 'response_item' ? v.payload : undefined;
-        const user = source === 'pi' || record(m) && m.role === 'user';
-        const first = !user || title ? '' : source === 'pi' ? piUserText(v) ?? '' : !record(m) ? ''
-          : source === 'claude' ? claudeCommand(text(m.content)) ?? text(m.content) : codexTyped(m.content);
-        if (first.trim()) {
+        if (title) continue;
+        const m = v.type === 'response_item' ? v.payload : undefined;
+        const prompt = source === 'codex' && record(m) && m.role === 'user' ? codexPrompt(m.content) : undefined;
+        const first = source === 'pi' ? piUserText(v) : source === 'claude' ? claudeTitle(v)
+          : prompt?.kind === 'user' ? prompt.text : undefined;
+        if (first?.trim()) {
           title = first.replace(/\s+/g, ' ').slice(0, 110);
           date = timestamp(v.timestamp, date);
         }
@@ -270,7 +334,7 @@ export async function scanClaudeMemories(root = join(homedir(), '.claude/project
         const [info, content] = await Promise.all([stat(file), readFile(file, { encoding: 'utf8', signal })]);
         const { fields } = frontmatter(content);
         conversations.push({ source: 'claude-memory', id: `${dir}/${name}`, file, project, size: info.size,
-          title: fields.get('name') ?? basename(name, '.md'), date: timestamp(fields.get('modified'), info.mtime.toISOString()) });
+          title: fields.get('name') ?? basename(name, '.md'), date: memoryDate(fields, info.mtime) });
       } catch (error) {
         signal?.throwIfAborted();
         if (!missingSource(error)) throw error;
@@ -317,7 +381,12 @@ function unquote(value: string): string {
   if (/^'.*'$/.test(value)) return value.slice(1, -1).replaceAll("''", "'");
   return value;
 }
-async function readMemory(c: Conversation, signal?: AbortSignal): Promise<{ entries: ImportedEntry[]; warnings: string[] }> {
+// Claude can edit the note without bumping metadata.modified. Both dates are UTC ISO strings.
+function memoryDate(fields: Map<string, string>, mtime: Date) {
+  const file = mtime.toISOString(), modified = timestamp(fields.get('modified'), file);
+  return modified > file ? modified : file;
+}
+async function readClaudeMemory(c: Conversation, signal?: AbortSignal): Promise<{ entries: ImportedEntry[]; warnings: string[] }> {
   let content: string, modified: Date;
   try { [content, { mtime: modified }] = await Promise.all([readFile(c.file, { encoding: 'utf8', signal }), stat(c.file)]); } catch (error) {
     signal?.throwIfAborted();
@@ -331,10 +400,10 @@ async function readMemory(c: Conversation, signal?: AbortSignal): Promise<{ entr
   // The whole file is the identity, so an edited memory arrives as a newer note and an unchanged one is skipped.
   const hash = digest(content);
   // Date the note from this read, not the earlier scan, in case Claude edited the file meanwhile.
-  const date = timestamp(fields.get('modified'), modified.toISOString());
+  const date = memoryDate(fields, modified);
   return { warnings: [], entries: [{ kind: 'note', date,
     origin: { source: c.source, conversation: c.id, message: hash.slice(0, 16), title: name, project: c.project },
-    text: `[Historical Claude Code memory · ${minute(date)} · project ${c.project}${type ? ` · type ${one(type)}` : ''} · ${name}]\n${description ? one(description) + '\n\n' : ''}${body.trim()}`,
+    text: `[Claude Code memory · project ${c.project}${type ? ` · type ${one(type)}` : ''} · ${name}]\n${description ? one(description) + '\n\n' : ''}${body.trim()}`,
     receipt: `import:${digest(JSON.stringify([c.source, c.id, hash]))}` }] };
 }
 
@@ -355,7 +424,7 @@ async function rewound(file: string, signal?: AbortSignal): Promise<Set<string>>
 }
 export async function readConversation(c: Conversation, signal?: AbortSignal): Promise<{ entries: ImportedEntry[]; warnings: string[] }> {
   signal?.throwIfAborted();
-  if (c.source === 'claude-memory') return readMemory(c, signal);
+  if (c.source === 'claude-memory') return readClaudeMemory(c, signal);
   const entries: ImportedEntry[] = [], warnings: string[] = [];
   const add = (id: string, kind: Kind, value: string, date: string, identity = value) => { const entry = imported(c, id, kind, value, date, identity); if (entry) entries.push(entry); };
   if (c.source === 'chatgpt') {
@@ -420,8 +489,15 @@ export async function readConversation(c: Conversation, signal?: AbortSignal): P
       add('export:selected-branch', 'note', `Selected ChatGPT branch in the ${snapshot} export snapshot ends at message ${String(c.exported?.current_node)}. Other branches are alternatives.`, snapshot);
     }
   } else {
-    let pending: ImportedEntry[] = [];
-    const finish = () => { entries.push(...pending); pending = []; };
+    const forks = new Map<string, string>();
+    let pending: ImportedEntry[] = [], queued: ImportedEntry[] = [];
+    const finish = () => { entries.push(...pending, ...queued); pending = []; queued = []; };
+    // A rewritten prompt still hashes its original role, block id and unmodified content.
+    const promptEntry = (id: string, raw: string, date: string, prompt?: Prompt) => {
+      if (!prompt) return;
+      const entry = imported(c, id, 'user', prompt.text, date, raw);
+      return entry && { ...entry, kind: prompt.kind };
+    };
     const assistant = (parts: { id: string; content: string }[], date: string, final: boolean) => {
       pending = parts.flatMap(part => {
         const entry = imported(c, part.id, 'talk', part.content, date);
@@ -437,12 +513,25 @@ export async function readConversation(c: Conversation, signal?: AbortSignal): P
         if (c.source === 'claude' && v.type === 'system' && v.subtype === 'compact_boundary') { pending = []; continue; }
         if (c.source === 'claude' && (v.isMeta === true || v.isCompactSummary === true)) continue;
         if (c.source === 'claude' && v.isSidechain === true) return { entries: [], warnings };
+        if (c.source === 'claude' && typeof v.uuid === 'string' && record(v.forkedFrom) && typeof v.forkedFrom.messageUuid === 'string')
+          forks.set(v.uuid, v.forkedFrom.messageUuid);
+        // A message typed while Claude works is logged as an attachment and sent with the next request. Only a prompt without
+        // isMeta from a human or no origin passes both of Claude Code's checks for a user's message (its display filter and X4t);
+        // the rest are task and agent notifications.
+        const q = c.source === 'claude' && v.type === 'attachment' ? v.attachment : undefined;
+        if (record(q) && q.type === 'queued_command' && q.commandMode === 'prompt' && q.isMeta !== true
+          && (q.origin === undefined || record(q.origin) && q.origin.kind === 'human')) {
+          const typed = text(q.prompt), entry = promptEntry(string(v.uuid) ?? `line:${line}`, typed, date, claudePrompt(typed, q.origin));
+          if (entry) queued.push(entry);
+        }
         if (c.source === 'claude' && ['user', 'assistant'].includes(String(v.type)) && record(v.message)) {
           const m = v.message, id = string(v.uuid) ?? `line:${line}`;
-          if (m.role === 'user' && typeof m.content === 'string' && /^\[Request interrupted by user(?: for tool use)?\]$/.test(m.content)) { pending = []; continue; }
+          // Claude Code 2.1 writes the marker as a one-block text array, older versions as a string.
+          if (m.role === 'user' && /^\[Request interrupted by user(?: for tool use)?\]$/.test(text(m.content))) { pending = []; queued = []; continue; }
           const blocks = Array.isArray(m.content) ? m.content : [];
           const toolActivity = blocks.some(b => record(b) && (['tool_use', 'server_tool_use', 'tool_result'].includes(String(b.type)) || String(b.type).endsWith('_tool_result')));
           if (toolActivity) pending = [];
+          if (m.role === 'assistant') { entries.push(...queued); queued = []; }
           const parts = typeof m.content === 'string' ? [{ id, content: m.content }] : blocks.flatMap((b, index) => {
             if (!record(b)) return [];
             if (['text', 'image', 'image_url', 'document'].includes(String(b.type))) {
@@ -453,9 +542,13 @@ export async function readConversation(c: Conversation, signal?: AbortSignal): P
               warnings.push(`${c.file}:${line}: unsupported Claude content block ${String(b.type)} skipped`);
             return [];
           });
-          // Receipts keep the raw text, so a command already imported is still recognized.
-          if (m.role === 'user' && parts.length) { finish(); for (const part of parts) add(part.id, 'user', claudeCommand(part.content) ?? part.content, date, part.content); }
-          else if (m.role === 'assistant') {
+          if (m.role === 'user' && parts.length) {
+            finish();
+            for (const part of parts) {
+              const entry = promptEntry(part.id, part.content, date, claudePrompt(part.content, v.origin));
+              if (entry) entries.push(entry);
+            }
+          } else if (m.role === 'assistant') {
             const final = m.stop_reason === 'end_turn' || m.stop_reason === 'stop_sequence';
             if (toolActivity || v.isApiErrorMessage === true || m.stop_reason && !final) pending = [];
             else if (parts.length) assistant(parts, date, final);
@@ -480,8 +573,12 @@ export async function readConversation(c: Conversation, signal?: AbortSignal): P
         }
         if (c.source === 'codex' && v.type === 'response_item' && record(v.payload)) {
           const m = v.payload, id = string(m.id) ?? string(m.call_id) ?? `line:${line}`;
-          if (m.type === 'message' && m.role === 'user') { finish(); add(id, 'user', codexTyped(m.content), date, text(m.content)); }
-          else if (m.type === 'message' && m.role === 'assistant') {
+          if (m.type === 'message' && m.role === 'user') {
+            finish();
+            const entry = promptEntry(id, text(m.content), date, codexPrompt(m.content));
+            if (entry) entries.push(entry);
+          } else if (m.type === 'message' && m.role === 'assistant') {
+            if (historical(text(m.content))) continue;
             pending = [];
             const channel = m.channel ?? m.phase;
             const final = channel === 'final' || channel === 'final_answer';
@@ -491,6 +588,12 @@ export async function readConversation(c: Conversation, signal?: AbortSignal): P
         }
       }
       finish(); // Older exports may omit explicit final markers; retain only the last text reply.
+      // Keep the block index: two images can have identical timestamps and placeholder text.
+      if (forks.size) for (const { origin } of entries) {
+        if (!origin) continue;
+        const uuid = origin.message.split(':', 1)[0], parent = forks.get(uuid);
+        if (parent) origin.forkedFrom = parent + origin.message.slice(uuid.length);
+      }
     } catch (error) {
       signal?.throwIfAborted();
       if (!missingSource(error)) throw error;
@@ -500,4 +603,23 @@ export async function readConversation(c: Conversation, signal?: AbortSignal): P
   }
   const unique = new Map(entries.map(e => [e.receipt, e]));
   return { entries: [...unique.values()], warnings };
+}
+/** `added`, the messages an import adds after deduplication, with one note ahead of each conversation's, so the tree knows what it
+ * was (#201). A conversation with nothing new gets none, and a memory file is a note already. The id's first 13 characters find a
+ * Claude or Codex transcript by glob (Codex ids are UUIDv7: the first 8 are a coarse timestamp). */
+export function withNotes(added: readonly ImportedEntry[]): ImportedEntry[] {
+  const key = (o: Origin) => JSON.stringify([o.source, o.conversation]), conversations = new Map<string, ImportedEntry[]>();
+  for (const e of added) if (e.origin && e.origin.source !== 'claude-memory') {
+    const messages = conversations.get(key(e.origin));
+    if (messages) messages.push(e); else conversations.set(key(e.origin), [e]);
+  }
+  return added.flatMap(e => {
+    const messages = e.origin && conversations.get(key(e.origin));
+    if (!e.origin || messages?.[0] !== e) return [e];
+    const { source, conversation, title, project } = e.origin, dates = messages.map(m => m.date).sort();
+    const [from, to] = [dates[0].slice(0, 10), dates[dates.length - 1].slice(0, 10)];
+    return [{ kind: 'note', date: dates[0], origin: { source, conversation, message: 'conversation', title, project },
+      text: `Imported ${source} conversation "${title}"${project ? ` in ${project}` : ''}, ${from === to ? from : `${from} to ${to}`}, id ${conversation.slice(0, 13)}.`,
+      receipt: `import:${digest(JSON.stringify(['conversation', e.receipt]))}` }, e];
+  });
 }
